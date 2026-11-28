@@ -3,8 +3,9 @@
  * `decisions --consolidate` processes from clobbering pending.json.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, rm, mkdir, writeFile, utimes, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdtemp, rm, mkdir, writeFile, utimes, stat, readFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { tmpdir, hostname } from 'node:os';
 import { join } from 'node:path';
 import { acquireDecisionsLock } from './lock.js';
 import { decisionsDir } from './store.js';
@@ -57,5 +58,57 @@ describe('acquireDecisionsLock', () => {
     const release = await acquireDecisionsLock(root);
     await stat(lockPath); // lock exists again (ours)
     await release();
+  }, 10_000);
+
+  // PDLC-3414: the MCP server kills its consolidation with SIGKILL when it closes, so the
+  // holder leaves a fresh lock behind. The next consolidation must not wait out STALE_MS.
+  it('steals a fresh lock at once when the pid recorded in it is dead on this host', async () => {
+    const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    await new Promise<void>((r) => dead.once('exit', () => r()));
+    const dir = decisionsDir(root);
+    await mkdir(dir, { recursive: true });
+    const lockPath = join(dir, '.consolidate.lock');
+    await writeFile(lockPath, `${dead.pid} ${new Date().toISOString()} ${hostname()}`);
+
+    const t0 = Date.now();
+    const acquired = await Promise.race([acquireDecisionsLock(root), sleep(5000).then(() => null)]);
+    expect(acquired, 'waited on a lock whose holder is dead').not.toBeNull();
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect((await readFile(lockPath, 'utf8')).split(' ')[0]).toBe(String(process.pid));
+    await acquired!();
+  }, 10_000);
+
+  it('does not steal a fresh lock whose recorded holder is alive', async () => {
+    const dir = decisionsDir(root);
+    await mkdir(dir, { recursive: true });
+    const lockPath = join(dir, '.consolidate.lock');
+    const live = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' });
+    try {
+      await writeFile(lockPath, `${live.pid} ${new Date().toISOString()} ${hostname()}`);
+      let acquired = false;
+      const p = acquireDecisionsLock(root).then((r) => { acquired = true; return r; });
+      await sleep(600);
+      expect(acquired).toBe(false);
+      await rm(lockPath);              // the holder releases
+      await (await p)();
+      expect(acquired).toBe(true);
+    } finally {
+      live.kill('SIGKILL');
+    }
+  }, 10_000);
+
+  it('does not judge a pid recorded on another host', async () => {
+    const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    await new Promise<void>((r) => dead.once('exit', () => r()));
+    const dir = decisionsDir(root);
+    await mkdir(dir, { recursive: true });
+    const lockPath = join(dir, '.consolidate.lock');
+    await writeFile(lockPath, `${dead.pid} ${new Date().toISOString()} other-host-${hostname()}`);
+    let acquired = false;
+    const p = acquireDecisionsLock(root).then((r) => { acquired = true; return r; });
+    await sleep(600);
+    expect(acquired).toBe(false);
+    await rm(lockPath);
+    await (await p)();
   }, 10_000);
 });

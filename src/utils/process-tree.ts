@@ -10,7 +10,8 @@
  * the table is read again until a pass finds nobody new. Then every frozen pid gets
  * SIGKILL. A descendant that handles or ignores SIGTERM (an agent CLI) is still killed,
  * and a parent killed first cannot orphan a child the walk has not reached yet.
- * Only the root and processes whose parent chain leads to it are signalled.
+ * Only the root and processes whose parent chain leads to it are signalled. When reading
+ * the table throws, every pid frozen so far still gets SIGKILL before the error goes on.
  *
  * Windows: `taskkill /T /F` on the root, which walks the tree by parent pid.
  */
@@ -57,20 +58,24 @@ export function killProcessTreeSync(rootPid: number): void {
     try { process.kill(pid, 'SIGSTOP'); frozen.add(pid); } catch { /* already gone */ }
   };
   freeze(rootPid);
-  for (let pass = 0; pass < MAX_PASSES && frozen.size > 0; pass++) {
-    const children = readChildren();
-    const before = frozen.size;
-    const queue = [...frozen];
-    while (queue.length) {
-      for (const child of children.get(queue.shift()!) ?? []) {
-        if (frozen.has(child)) continue;
-        freeze(child);
-        if (frozen.has(child)) queue.push(child);
+  try {
+    for (let pass = 0; pass < MAX_PASSES && frozen.size > 0; pass++) {
+      const children = readChildren();
+      const before = frozen.size;
+      const queue = [...frozen];
+      while (queue.length) {
+        for (const child of children.get(queue.shift()!) ?? []) {
+          if (frozen.has(child)) continue;
+          freeze(child);
+          if (frozen.has(child)) queue.push(child);
+        }
       }
+      if (frozen.size === before) break;
     }
-    if (frozen.size === before) break;
-  }
-  for (const pid of frozen) {
-    try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+  } finally {
+    // Also when reading the process table throws (EMFILE): nothing frozen stays stopped.
+    for (const pid of frozen) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
   }
 }

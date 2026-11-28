@@ -9,6 +9,8 @@
  *
  * The core learns whether a binary knows the flag from `openlore mcp --help`, so the
  * flag must be listed there.
+ *
+ * Every scenario keeps a witness process outside the server's tree; it must survive.
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
@@ -45,6 +47,13 @@ const project = (): string => {
   const proj = join(base, 'proj');
   mkdirSync(proj);
   return proj;
+};
+
+/** A process outside the server's tree, in a group of its own: every scenario must leave it alive. */
+const spawnWitness = (): number => {
+  const w = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { detached: true, stdio: 'ignore' });
+  children.push(w);
+  return w.pid!;
 };
 
 const isAlive = (pid: number): boolean => {
@@ -113,6 +122,7 @@ describe('openlore mcp --exit-on-stdin-close', () => {
 
   it('--http: answers while the stdin pipe is open, exits and frees the port once it closes', async () => {
     const proj = project();
+    const witness = spawnWitness();
     const token = randomUUID();
     const { child, port } = await startHttp(proj, token, 'pipe', ['--exit-on-stdin-close']);
     expect(await initialize(port, token)).toBe(200);
@@ -122,10 +132,12 @@ describe('openlore mcp --exit-on-stdin-close', () => {
     child.stdin!.end();
     expect(await exited(child, EXIT_WITHIN_MS), 'still running after stdin closed').toBe(true);
     expect(await portRefuses(port), 'port still taken').toBe(true);
+    expect(isAlive(witness), 'witness outside the tree was hit').toBe(true);
   }, 60_000);
 
   it('--http: exits when the parent that holds the stdin pipe dies from SIGKILL', async () => {
     const proj = project();
+    const witness = spawnWitness();
     const token = randomUUID();
     const log = join(proj, '..', 'server.log');
     // The parent gives the server a stdin pipe and a log file for stderr (not a pipe to
@@ -157,10 +169,12 @@ describe('openlore mcp --exit-on-stdin-close', () => {
     parent.kill('SIGKILL');
     expect(await waitFor(() => !isAlive(serverPid), EXIT_WITHIN_MS), 'server outlived its parent').toBe(true);
     expect(await portRefuses(port), 'port still taken').toBe(true);
+    expect(isAlive(witness), 'witness outside the tree was hit').toBe(true);
   }, 60_000);
 
   it('stdio: answers the client, exits once the client closes stdin', async () => {
     const proj = project();
+    const witness = spawnWitness();
     // --watch keeps the event loop busy, so the exit comes from the flag and not from
     // an event loop that simply ran out of work.
     const child = spawn(process.execPath, [...NODE_CLI, 'mcp', '--exit-on-stdin-close', '--watch', proj, '--root', proj, '--write-root', proj],
@@ -181,14 +195,17 @@ describe('openlore mcp --exit-on-stdin-close', () => {
     expect(child.exitCode, 'exited with stdin still open').toBeNull();
     child.stdin!.end();
     expect(await exited(child, EXIT_WITHIN_MS), `still running after stdin closed:\n${err}`).toBe(true);
+    expect(isAlive(witness), 'witness outside the tree was hit').toBe(true);
   }, 60_000);
 
   it('without the flag: --http with stdin from /dev/null stays up and answers', async () => {
     const proj = project();
+    const witness = spawnWitness();
     const token = randomUUID();
     const { child, port } = await startHttp(proj, token, 'ignore', []);
     await sleep(3000);   // a server with the flag would have exited on the empty stdin at once
     expect(child.exitCode, 'server exited').toBeNull();
     expect(await initialize(port, token)).toBe(200);
+    expect(isAlive(witness), 'witness outside the tree was hit').toBe(true);
   }, 60_000);
 });

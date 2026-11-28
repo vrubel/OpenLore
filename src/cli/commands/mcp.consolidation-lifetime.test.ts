@@ -19,6 +19,11 @@
  * to find. A witness process outside the tree, and a sibling of the server inside the
  * run group, must survive.
  *
+ * The consolidation must also leave the host its own way out: `openlore serve` finishes
+ * its teardown on SIGTERM (exit code 0, serve.json removed), and a stdio server without
+ * --exit-on-stdin-close still exits once its client closes stdin. There the consolidation
+ * is a stand-in in the target's node_modules/.bin.
+ *
  * POSIX only: the stand-in is a shell script, and process groups do not exist on
  * Windows. The Windows path (`taskkill /T`) is not exercised here.
  */
@@ -237,6 +242,135 @@ async function expectReaped(s: Stage, { siblingSurvives }: { siblingSurvives: bo
     expect(isAlive(s.runRoot.pid!), 'run process was hit').toBe(true);
   }
 }
+
+/**
+ * A project whose `openlore` for the consolidation is a stand-in: spawnConsolidateBackground
+ * finds the target's `node_modules/.bin/openlore` first. The stand-in ignores SIGTERM,
+ * starts a child of its own and waits; its pid and the child's land in the returned mark.
+ */
+function standInProject(prefix: string): { proj: string; mark: string } {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  dirs.push(base);
+  const proj = join(base, 'proj');
+  const binDir = join(proj, 'node_modules', '.bin');
+  mkdirSync(join(proj, '.openlore'), { recursive: true });
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(join(proj, '.openlore', 'config.json'), JSON.stringify({ version: '1.0.0', generation: { provider: 'qwen' } }));
+  const mark = join(base, 'consolidation.pids');
+  writeFileSync(join(binDir, 'openlore'), [
+    '#!/bin/sh',
+    "trap '' TERM",
+    'sleep 600 &',
+    `echo "$$ $!" > "${mark}.tmp" && mv "${mark}.tmp" "${mark}"`,
+    'wait',
+    '',
+  ].join('\n'));
+  chmodSync(join(binDir, 'openlore'), 0o755);
+  return { proj, mark };
+}
+
+/** A process outside every tree under test, in a group of its own. */
+function spawnWitness(): number {
+  const witness = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { detached: true, stdio: 'ignore' });
+  spawned.push(witness);
+  ownPids.add(witness.pid!);
+  ownGroups.add(witness.pid!);
+  return witness.pid!;
+}
+
+/** Wait for the stand-in consolidation to start; returns its pid and its child's. */
+async function standInPids(mark: string, log: () => string): Promise<[number, number]> {
+  const reached = await waitFor(() => existsSync(mark), 30_000);
+  expect(reached, `consolidation never started:\n${log()}`).toBe(true);
+  const [consolidation, child] = readFileSync(mark, 'utf8').trim().split(' ').map(Number);
+  ownPids.add(consolidation);
+  ownPids.add(child);
+  expect(isAlive(consolidation) && isAlive(child)).toBe(true);
+  return [consolidation, child];
+}
+
+const exitOf = (child: ChildProcess, ms: number): Promise<{ code: number | null; signal: NodeJS.Signals | null } | null> =>
+  new Promise((res) => {
+    if (child.exitCode !== null || child.signalCode) return res({ code: child.exitCode, signal: child.signalCode });
+    const t = setTimeout(() => res(null), ms);
+    child.once('exit', (code, signal) => { clearTimeout(t); res({ code, signal }); });
+  });
+
+describe.skipIf(process.platform === 'win32')('record_decision: the consolidation leaves the host process its own way out', () => {
+  it('openlore serve: on SIGTERM the daemon finishes its teardown (serve.json removed, exit code 0)', async () => {
+    const { proj, mark } = standInProject('ol-serve-consolidate-');
+    const witness = spawnWitness();
+    const token = randomUUID();
+    const daemon = spawn(process.execPath, ['--import', TSX_LOADER, CLI, 'serve', '-d', proj, '--port', '0', '--token', token, '--idle-timeout', '0'],
+      { cwd: proj, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, OPENLORE_TELEMETRY: '0' } });
+    spawned.push(daemon);
+    ownPids.add(daemon.pid!);
+    let log = '';
+    daemon.stdout!.on('data', (c: Buffer) => { log += c.toString(); });
+    daemon.stderr!.on('data', (c: Buffer) => { log += c.toString(); });
+    // The daemon installs its own SIGTERM handler right after the watcher starts.
+    const ready = await waitFor(() => /\[serve\] (watching|watcher failed)/.test(log), 30_000);
+    expect(ready, `daemon did not start:\n${log}`).toBe(true);
+    const servePath = join(proj, '.openlore', 'serve.json');
+    const { port } = JSON.parse(readFileSync(servePath, 'utf8')) as { port: number };
+    const res = await fetch(`http://127.0.0.1:${port}/tool/record_decision`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-openlore-token': token, connection: 'close' },
+      body: JSON.stringify({ args: { directory: proj, title: 'Store sessions in Redis', rationale: 'The session API contract needs shared state across instances.' } }),
+    });
+    const body = await res.text();
+    expect(res.status, body).toBe(200);
+    const [consolidation, child] = await standInPids(mark, () => log);
+
+    process.kill(daemon.pid!, 'SIGTERM');
+    const exit = await exitOf(daemon, 10_000);
+    expect(exit, `daemon still running:\n${log}`).not.toBeNull();
+    expect(exit, `daemon did not finish its teardown:\n${log}`).toEqual({ code: 0, signal: null });
+    expect(existsSync(servePath), 'serve.json left behind').toBe(false);
+    await waitFor(() => !isAlive(consolidation) && !isAlive(child), 3000);
+    expect([consolidation, child].filter(isAlive), 'consolidation or its child outlived the daemon').toEqual([]);
+    expect(isAlive(witness), 'witness outside the tree was hit').toBe(true);
+  }, 90_000);
+
+  it('stdio without --exit-on-stdin-close: the server exits once the client closes stdin, as before, and takes the consolidation along', async () => {
+    const { proj, mark } = standInProject('ol-stdio-consolidate-');
+    const witness = spawnWitness();
+    // Under --root the watcher stays off, so nothing but stdin keeps the server up.
+    const server = spawn(process.execPath, ['--import', TSX_LOADER, CLI, 'mcp', '--root', proj, '--write-root', proj],
+      { cwd: proj, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, OPENLORE_TELEMETRY: '0' } });
+    spawned.push(server);
+    ownPids.add(server.pid!);
+    let log = '';
+    server.stderr!.on('data', (c: Buffer) => { log += c.toString(); });
+    const replies = new Map<number, unknown>();
+    let out = '';
+    server.stdout!.on('data', (c: Buffer) => {
+      out += c.toString();
+      let nl: number;
+      while ((nl = out.indexOf('\n')) >= 0) {
+        const line = out.slice(0, nl); out = out.slice(nl + 1);
+        try { const m = JSON.parse(line) as { id?: number }; if (typeof m.id === 'number') replies.set(m.id, m); } catch { /* not a frame */ }
+      }
+    });
+    const send = (msg: object): void => { server.stdin!.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n'); };
+    send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'consolidation-lifetime-test', version: '1.0.0' } } });
+    expect(await waitFor(() => replies.has(1), 30_000), `no initialize reply:\n${log}`).toBe(true);
+    send({ method: 'notifications/initialized' });
+    send({ id: 2, method: 'tools/call', params: { name: 'record_decision',
+      arguments: { directory: proj, title: 'Store sessions in Redis', rationale: 'The session API contract needs shared state across instances.' } } });
+    expect(await waitFor(() => replies.has(2), 30_000), `no record_decision reply:\n${log}`).toBe(true);
+    const reply = replies.get(2) as { result?: { isError?: boolean; content?: unknown } };
+    expect(reply.result?.isError, JSON.stringify(reply)).toBeFalsy();
+    const [consolidation, child] = await standInPids(mark, () => log);
+
+    server.stdin!.end();
+    const exit = await exitOf(server, 5000);
+    expect(exit, `server still running after stdin closed:\n${log}`).not.toBeNull();
+    await waitFor(() => !isAlive(consolidation) && !isAlive(child), 3000);
+    expect([consolidation, child].filter(isAlive), 'consolidation or its child outlived the server').toEqual([]);
+    expect(isAlive(witness), 'witness outside the tree was hit').toBe(true);
+  }, 90_000);
+});
 
 describe.skipIf(process.platform === 'win32')('record_decision: consolidation does not outlive the MCP server', () => {
   it('close(): SIGTERM to the server pid, SIGKILL only after the grace', async () => {
