@@ -1,7 +1,7 @@
 /**
  * Cross-process advisory lock for the decision store (Spec 15 dogfood fix).
  *
- * `record_decision` spawns a detached `decisions --consolidate` per call. Under
+ * `record_decision` spawns a background `decisions --consolidate` per call. Under
  * rapid recording, several consolidations run at once; each does a
  * load → mutate → save of `pending.json`, and the later save clobbers the
  * earlier one — silently losing decisions (observed during the spec-15 dogfood:
