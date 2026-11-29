@@ -6,6 +6,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, rm, mkdir, writeFile, utimes, readFile } from 'node:fs/promises';
 import { tmpdir, hostname } from 'node:os';
+import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
 import { acquireDecisionsLock } from './lock.js';
@@ -128,5 +129,28 @@ describe('acquireDecisionsLock — a lock it cannot read or examine', () => {
     expect(await readFile(lockPath, 'utf8'), 'stole a lock it could not judge').toBe(content);
     await got!();
     expect(await readFile(lockPath, 'utf8'), 'best-effort release removed the holder lock').toBe(content);
+  }, 10_000);
+});
+
+describe('acquireDecisionsLock — a system without PID namespaces (not Linux)', () => {
+  it('no namespace in the record nor on this side: a dead holder on this host is robbed at once', async () => {
+    fsHook.before = (op, args) => {
+      if (op === 'stat' && args[0] === '/proc/self/ns/pid') {
+        throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
+      }
+    };
+    vi.resetModules();   // the own namespace is read once per module
+    const fresh = await import('./lock.js');
+    const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    await new Promise<void>((r) => dead.once('exit', () => r()));
+    await writeFile(lockPath, `${dead.pid} ${new Date().toISOString()} ${hostname()}`);
+
+    const t0 = Date.now();
+    const got = await Promise.race([fresh.acquireDecisionsLock(root), sleep(5000).then(() => null)]);
+    expect(got, 'waited on a lock whose holder is dead').not.toBeNull();
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect((await readFile(lockPath, 'utf8')).split(' '), 'recorded a namespace it has not got')
+      .toEqual([String(process.pid), expect.any(String), hostname()]);
+    await got!();
   }, 10_000);
 });

@@ -42,14 +42,18 @@ function ownPidNs(): Promise<string | null> {
  * host in this PID namespace and no longer exists: it was killed with SIGKILL (the MCP
  * server kills its consolidation that way when it closes, PDLC-3414) or crashed, and
  * could not release. A pid means something only in the namespace that wrote it, so a
- * lock from another host or namespace, or one whose namespace cannot be compared (an
- * older writer recorded none, or this system has none to read), is judged by its age alone.
+ * lock from another host or namespace, or one without a namespace read where this system
+ * has one (an older Linux writer), is judged by its age alone. Where neither side has a
+ * namespace (macOS, Windows), host and pid decide.
  */
 async function holderDead(content: string): Promise<boolean> {
   const [pid, , host, ns] = content.trim().split(' ');
   if (host !== hostname() || !/^[1-9]\d*$/.test(pid ?? '')) return false;
   const own = await ownPidNs();
-  if (own === null || ns !== own) return false;
+  // No namespace on either side (not Linux): host and pid decide, as before PDLC-3414's
+  // namespace field. This side has one and the record has none (an older Linux writer)
+  // or another one: the pid cannot be judged here.
+  if (own === null ? ns !== undefined : ns !== own) return false;
   try {
     process.kill(Number(pid), 0);
     return false;
