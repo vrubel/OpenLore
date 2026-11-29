@@ -6,8 +6,8 @@
 
 Сервер `openlore mcp`, запущенный с ключом `--exit-on-stdin-close`, SHALL выходить по закрытию stdin — и в режиме
 stdio, и с `--http`. Так сервер не переживает родителя, погибшего мимо сигнала. Без ключа поведение сервера SHALL
-оставаться прежним: stdin из `/dev/null` (stdio `ignore` у Node, systemd, `nohup`, docker без `-i`) сервер не
-останавливает.
+оставаться прежним: с `--http` или при работающем вотчере stdin из `/dev/null` (stdio `ignore` у Node, systemd,
+`nohup`, docker без `-i`) сервер не останавливает, а сервер stdio без вотчера выходит по концу stdin, как и до ключа.
 
 #### Scenario: Родитель закрыл трубу stdin сервера с --http
 
