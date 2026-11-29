@@ -8,7 +8,9 @@
  * sync_decisions       — write approved decisions to spec.md files
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { killProcessTreeSync } from '../../../utils/process-tree.js';
+import { OWNED_CONSOLIDATION_ENV } from '../../../constants.js';
 import { validateDirectory, sanitizeMcpError, safeOpenspecDir } from './utils.js';
 import { emit } from '../telemetry.js';
 import {
@@ -25,6 +27,75 @@ import { readOpenLoreConfig } from '../config-manager.js';
 import { join } from 'node:path';
 import type { PendingDecision, DecisionScope } from '../../../types/index.js';
 
+// ============================================================================
+// Background consolidation: owned by the process that starts it (PDLC-3414)
+// ============================================================================
+//
+// The consolidation waits for the agent CLI for up to five minutes. It used to be
+// spawned detached and unref'd, so it lived in a group of its own and outlived the
+// server that started it, together with the CLI. Now it stays in the server's process
+// group, so a signal to that group reaches it, and the server kills it and its
+// descendants when it closes: close() of the HTTP server, SIGTERM, SIGINT, exit.
+// Both are needed. On SIGTERM to its own pid the server exits without touching its
+// children, and a consolidation killed by a signal while it waits for the CLI orphans
+// the CLI out of the tree's reach. The consolidation therefore runs with
+// OWNED_CONSOLIDATION_ENV and does not die from SIGTERM/SIGINT while it waits; the
+// server's kill of the whole tree is what ends it.
+// The host keeps its own way out. The child is unref'd, so it never keeps the host up:
+// a stdio server still exits once its client closes stdin, and `exit` kills the
+// consolidation then. The signal hook runs before the host's own handlers, so a host
+// with a handler (`openlore serve`, the watcher's cleanup) finishes its teardown, and a
+// host without one still dies from the signal.
+// Not covered: SIGKILL to the server's pid alone cannot be caught; the consolidation
+// then finishes by itself.
+
+/** Consolidations this process started that have not exited yet. */
+const liveConsolidations = new Set<ChildProcess>();
+let closeHooksInstalled = false;
+
+/**
+ * Kill every background consolidation this process started, with all its descendants.
+ * Synchronous, so it can run from close(), from a signal handler and from `exit`.
+ * Signals no process outside those trees. Never throws: close() and the signal handler
+ * must go on with their own work.
+ */
+export function stopBackgroundConsolidations(): void {
+  for (const child of liveConsolidations) {
+    liveConsolidations.delete(child);
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) continue;
+    try {
+      killProcessTreeSync(child.pid);
+    } catch (err) {
+      // The consolidation itself got SIGKILL all the same; descendants the walk had not
+      // reached yet may be left.
+      process.stderr.write(
+        `[openlore] background decision consolidation ${child.pid}: reading its process tree failed ` +
+        `(${err instanceof Error ? err.message : String(err)}); its descendants may be left running\n`,
+      );
+    }
+  }
+}
+
+function installCloseHooks(): void {
+  if (closeHooksInstalled) return;
+  closeHooksInstalled = true;
+  process.on('exit', stopBackgroundConsolidations);
+  for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+    const onSignal = (): void => {
+      stopBackgroundConsolidations();
+      // Another listener owns the exit (the watcher's cleanup, the teardown of
+      // `openlore serve`). Counted before any of them runs: serve's teardown drops its
+      // own handler first thing, and a count taken after it would find nobody.
+      if (process.listenerCount(signal) > 1) return;
+      // Nobody else listens: the process used to die from this signal, and still does.
+      process.removeListener(signal, onSignal);
+      process.kill(process.pid, signal);
+    };
+    // First in line, whenever the host registered its own handler.
+    process.prependListener(signal, onSignal);
+  }
+}
+
 function spawnConsolidateBackground(rootPath: string): void {
   // Resolve binary: prefer local build over global install (same order as pre-commit hook)
   const localDist = join(rootPath, 'dist', 'cli', 'index.js');
@@ -40,17 +111,23 @@ function spawnConsolidateBackground(rootPath: string): void {
     } else {
       cmd = 'openlore'; args = ['decisions', '--consolidate'];
     }
+    // Not detached: the consolidation belongs to this process and its group (see above).
     const child = spawn(cmd, args, {
       cwd: rootPath,
-      detached: true,
       stdio: 'ignore',
+      env: { ...process.env, [OWNED_CONSOLIDATION_ENV]: '1' },
     });
     // `cmd` is often the bare `openlore` from PATH, which is frequently absent (a
     // test run, a build tree, a container with no global install). A spawn error
     // with no listener is an UNHANDLED rejection — a process-level failure raised by
     // a fire-and-forget consolidation that is explicitly allowed to not happen.
     child.on('error', () => { /* best-effort background consolidation */ });
+    if (child.pid === undefined) return;   // not started; 'error' follows
+    // Unref'd: it does not keep this process up; `exit` kills it (see above).
     child.unref();
+    liveConsolidations.add(child);
+    child.once('exit', () => { liveConsolidations.delete(child); });
+    installCloseHooks();
   }).catch(() => { /* ignore */ });
 }
 

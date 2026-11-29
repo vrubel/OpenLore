@@ -43,6 +43,7 @@ import {
   DECISIONS_DIFF_MAX_CHARS,
   CONSOLIDATION_GRACE_PERIOD_MS,
   GATE_REASONS,
+  OWNED_CONSOLIDATION_ENV,
 } from '../../constants.js';
 import type { PendingDecision } from '../../types/index.js';
 import { runTuiApproval } from '../tui-approval.js';
@@ -559,6 +560,14 @@ Examples:
 
     // ── Consolidate + Verify ─────────────────────────────────────────────────
     if (options.consolidate) {
+      // Started by record_decision: the server that started us kills our whole tree when
+      // it closes. A signal that arrives while we wait for the agent CLI must not kill us
+      // there — the CLI would be orphaned out of that tree. With a listener the signal
+      // waits until the call returns (or the server's kill ends us), then we exit.
+      if (process.env[OWNED_CONSOLIDATION_ENV] === '1') {
+        process.once('SIGTERM', () => process.exit(143));
+        process.once('SIGINT', () => process.exit(130));
+      }
       const openloreConfig = await readOpenLoreConfig(rootPath);
       if (!openloreConfig) {
         logger.error('No openlore configuration found. Run "openlore init" first.');
@@ -566,7 +575,7 @@ Examples:
         return;
       }
 
-      // Serialize consolidation across the detached `--consolidate` processes
+      // Serialize consolidation across the background `--consolidate` processes
       // that record_decision spawns: hold the lock for the whole
       // load → consolidate → save, and re-read the store INSIDE it so concurrent
       // records don't get clobbered (spec-15 dogfood fix).

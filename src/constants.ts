@@ -570,6 +570,15 @@ export const OPENLORE_DECISIONS_SUBDIR = 'decisions';
 /** Filename for the pending decisions store */
 export const DECISIONS_PENDING_FILE = 'pending.json';
 
+/**
+ * Set to "1" in the environment of the background `decisions --consolidate` that
+ * `record_decision` starts. It tells the consolidation that the process which started it
+ * kills its whole tree when it closes, so the consolidation must not die from SIGTERM
+ * or SIGINT while it waits for the agent CLI: dying there would orphan the CLI out of
+ * the tree's reach (PDLC-3414). An older binary ignores the variable.
+ */
+export const OWNED_CONSOLIDATION_ENV = 'OPENLORE_OWNED_CONSOLIDATION';
+
 /** Sub-directory inside OPENLORE_DIR where code-anchored agent memory (notes) is stored */
 export const OPENLORE_MEMORY_SUBDIR = 'memory';
 

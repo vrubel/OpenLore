@@ -86,6 +86,7 @@ import {
   handleSearchSpecs,
 } from '../../core/services/mcp-handlers/semantic.js';
 import { dispatchTool, UnknownToolError } from '../../core/services/tool-dispatch.js';
+import { stopBackgroundConsolidations } from '../../core/services/mcp-handlers/decisions.js';
 import { ensureServeDaemon, callServeTool, type ServeEndpoint } from '../../core/services/serve-client.js';
 import {
   handleAnalyzeCodebase,
@@ -1841,6 +1842,8 @@ interface McpServerOptions {
   // --- Корневой allowlist (периметр ФС сервера) ---
   root?: string[];      // корни, разрешённые на ЧТЕНИЕ (повторяемый --root); default [process.cwd()]
   writeRoot?: string[]; // корни, разрешённые на ЗАПИСЬ (повторяемый --write-root); default: [cwd], если cwd внутри корня чтения, иначе ПУСТО
+  /** --exit-on-stdin-close: выйти, когда stdin закрылся (stdio и --http). Без ключа закрытый stdin сервер не останавливает. */
+  exitOnStdinClose?: boolean;
 }
 
 /**
@@ -2595,6 +2598,8 @@ export async function startHttpMcpServer(options: McpServerOptions = {}): Promis
   await maybeStartWatcher(options);
 
   const close = async (): Promise<void> => {
+    // Консолидация решений, порождённая record_decision, не переживает сервер (PDLC-3414).
+    stopBackgroundConsolidations();
     for (const sid of Object.keys(transports)) {
       const t = transports[sid];
       delete transports[sid];          // снять из реестра ДО close
@@ -2606,9 +2611,34 @@ export async function startHttpMcpServer(options: McpServerOptions = {}): Promis
   return { port: boundPort, close };
 }
 
+/**
+ * --exit-on-stdin-close: сервер выходит, когда кончился stdin — родитель закрыл трубу или погиб, в том
+ * числе от SIGKILL, который не видит ни один обработчик сигнала. Закрытие stdin обрабатывается как
+ * SIGTERM: те же обработчики (вотчер, гашение консолидации решений), а без них — выход с кодом 0.
+ * Без ключа поведение прежнее: stdin из `/dev/null` (systemd, nohup, docker без -i) сервер не
+ * останавливает (PDLC-3414).
+ */
+function exitWhenStdinCloses(): void {
+  let fired = false;
+  const onClosed = (): void => {
+    if (fired) return;
+    fired = true;
+    if (!process.emit('SIGTERM', 'SIGTERM')) process.exit(0);
+  };
+  // stdio: транспорт читает stdin с подключения, и клиент мог закрыть его, пока стартовал вотчер.
+  if (process.stdin.readableEnded || process.stdin.destroyed) { onClosed(); return; }
+  process.stdin.once('end', onClosed);
+  process.stdin.once('close', onClosed);
+  process.stdin.once('error', onClosed);
+  // Поток в текущем режиме: без читателя 'end' не наступает. В stdio читатель уже есть (транспорт
+  // подключён до этого вызова), в --http прочитанное отбрасывается.
+  process.stdin.resume();
+}
+
 async function startMcpServer(options: McpServerOptions = {}): Promise<void> {
-  if (options.http) { await startHttpMcpServer(options); return; }
-  return startStdioMcpServer(options);
+  if (options.http) await startHttpMcpServer(options);
+  else await startStdioMcpServer(options);
+  if (options.exitOnStdinClose) exitWhenStdinCloses();
 }
 
 // ============================================================================
@@ -2635,4 +2665,5 @@ export const mcpCommand = new Command('mcp')
   .option('--token <token>', 'Optional Bearer token for HTTP transport — when set, every request must carry "Authorization: Bearer <token>" (closed-contour isolation)')
   .option('--root <path>', 'Repository root this server may READ. Repeatable. Every tool call is confined to these roots (symlink-resolved), and nothing outside them is read, listed or disclosed. Default: the working directory — a server is always raised FOR something, so the perimeter is closed unless you widen it.', collectPath)
   .option('--write-root <path>', 'Repository root this server may WRITE (analyze, decisions, generated tests, telemetry). Repeatable, and must be inside a --root. Default: the working directory when it lies inside a read root, otherwise NOTHING is writable — a repository you granted for reading is never writable by implication, so serving neighbours with several --root flags cannot silently make them writable.', collectPath)
+  .option('--exit-on-stdin-close', 'Exit when stdin closes (stdio and --http) — the parent closed the pipe or died, even by SIGKILL. Handled as SIGTERM. Without it a closed stdin (/dev/null under systemd, nohup, docker without -i) does not stop the server.')
   .action((options: McpServerOptions) => startMcpServer(options));
