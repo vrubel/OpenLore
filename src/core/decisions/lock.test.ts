@@ -15,7 +15,8 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 let root: string;
 
 // PDLC-3414: a pid is judged only inside the PID namespace that wrote it (Linux: inode of
-// /proc/self/ns/pid). Where there is none to read, a holder is never judged dead by pid.
+// /proc/self/ns/pid). A record without a namespace where this system has one (an older Linux
+// writer) is judged by age alone; where neither side has one (macOS, Windows), host and pid decide.
 const ownNs = (() => { try { return String(statSync('/proc/self/ns/pid').ino); } catch { return null; } })();
 
 async function deadPid(): Promise<number> {
@@ -114,7 +115,7 @@ describe('acquireDecisionsLock', () => {
     await expectWaits(lockPath);
   }, 10_000);
 
-  it('does not judge a dead pid whose PID namespace is not recorded (older writer)', async () => {
+  it.skipIf(ownNs === null)('does not judge a dead pid whose PID namespace is not recorded (older writer)', async () => {
     const pid = await deadPid();
     const dir = decisionsDir(root);
     await mkdir(dir, { recursive: true });

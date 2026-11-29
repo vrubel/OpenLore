@@ -4,8 +4,9 @@
  * A server whose parent died past any signal handler (SIGKILL, out of memory) used to
  * live until reboot: nothing tied it to the parent. With the flag the server exits when
  * its stdin closes — the parent closed the pipe or died — in stdio and in --http mode.
- * Without the flag nothing changes: a stdin from /dev/null (systemd, nohup, docker
- * without -i, `stdio: 'ignore'` in Node) does not stop it.
+ * Without the flag nothing changes: with --http, or while a file watcher runs, a stdin
+ * from /dev/null (systemd, nohup, docker without -i, `stdio: 'ignore'` in Node) does not
+ * stop it; plain stdio without a watcher still exits when stdin ends.
  *
  * The core learns whether a binary knows the flag from `openlore mcp --help`, so the
  * flag must be listed there.
