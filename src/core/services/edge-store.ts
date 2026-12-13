@@ -11,6 +11,7 @@ import type { FileChangeCoupling, CoupledFile, ChangeCouplingResult } from '../p
 import type { DecisionStatus } from '../../types/index.js';
 import { ARTIFACT_CALL_GRAPH_DB, SNAPSHOT_GRAPH } from '../../constants.js';
 import { GraphSnapshot } from './graph-snapshot.js';
+import { generation } from './graph-snapshot-io.js';
 
 const require = createRequire(import.meta.url);
 
@@ -1065,6 +1066,7 @@ class SqliteEdgeStore {
   }
 
   static exists(outputDir: string): boolean {
+    if (SNAPSHOT_GRAPH) return existsSync(outputDir) && !!generation(this.dbPath(outputDir));
     return existsSync(join(outputDir, ARTIFACT_CALL_GRAPH_DB));
   }
 

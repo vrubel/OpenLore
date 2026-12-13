@@ -1,92 +1,65 @@
-/**
- * An analysis artifact, not a second application database. The workspace owner
- * publishes a complete graph by rename. One record per line: the entire graph
- * never has to fit in one V8 string. A reader opens one generation, even if a
- * later analysis replaces the file during the read.
- */
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
-import { StringDecoder } from 'node:string_decoder';
+// The existing EdgeStore has a synchronous API (including transaction callbacks).
+// Run the asynchronous PostgreSQL driver off that thread. No per-query process,
+// temporary data file, or driver import on the standalone path.
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
+import type { Query } from './graph-postgres.js';
 
-const format = 'openlore-graph-v1';
+function connect(url: string, token?: string) {
+  const { port1, port2 } = new MessageChannel();
+  const entry = import.meta.url.endsWith('.ts') ? '../../../dist/core/services/graph-worker.js' : './graph-worker.js';
+  const worker = new Worker(fileURLToPath(new URL(entry, import.meta.url)), {
+    workerData: { port: port2, url, token }, transferList: [port2], execArgv: [],
+  });
+  worker.on('error', () => { if (connection?.worker === worker) connection = undefined; });
+  worker.unref();
+  port1.unref();
+  return { worker, port: port1, url, token };
+}
+let connection: ReturnType<typeof connect> | undefined;
 
-function stamp(stat: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint }): string {
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':');
+export function graphKey(path: string) {
+  const dir = dirname(resolve(path));
+  const canonical = realpathSync(dir);
+  return createHash('sha256').update(canonical).digest('hex');
 }
 
-export function generation(path: string): string | undefined {
-  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  if (!stat) return undefined;
-  if (!stat.isFile()) throw new Error('Expected a regular graph snapshot');
-  return stamp(stat);
-}
-
-export function readSnapshot(path: string, accept: (key: string, value: unknown) => void): string {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile()) throw new Error('Expected a regular graph snapshot');
-    const decoder = new StringDecoder('utf8');
-    const hash = createHash('sha256');
-    const buf = Buffer.allocUnsafe(128 * 1024);
-    let tail = '', header = false, complete = false;
-    for (;;) {
-      const n = readSync(fd, buf, 0, buf.length, null);
-      if (!n) break;
-      const lines = (tail + decoder.write(buf.subarray(0, n))).split('\n');
-      tail = lines.pop()!;
-      for (const line of lines) {
-        if (complete) throw new Error('Unexpected data after graph footer');
-        if (!header) {
-          if (line !== format) throw new Error('Unsupported graph version; run openlore analyze --force');
-          header = true;
-        } else if (line.startsWith('sha256:')) {
-          if (line !== 'sha256:' + hash.digest('hex')) throw new Error('Damaged graph snapshot');
-          complete = true;
-        } else {
-          hash.update(line + '\n');
-          const row = JSON.parse(line);
-          if (!Array.isArray(row) || row.length !== 2) throw new Error('Invalid graph record');
-          accept(row[0], row[1]);
-        }
-      }
-    }
-    if (!complete || tail || decoder.end()) throw new Error('Incomplete graph snapshot');
-    return stamp(stat);
-  } finally { closeSync(fd); }
-}
-
-export function publishSnapshot(path: string, previous: string | undefined, tables: Record<string, unknown[]>): string {
-  const tmp = path + '.' + randomUUID() + '.tmp';
-  const fd = openSync(tmp, 'wx', 0o600);
-  let published = false;
-  try {
-    let next: string;
-    try {
-      const hash = createHash('sha256');
-      let chunk = format + '\n';
-      for (const [table, records] of Object.entries(tables)) {
-        for (const record of records) {
-          const line = JSON.stringify([table, record]) + '\n';
-          hash.update(line);
-          chunk += line;
-          if (chunk.length >= 128 * 1024) {
-            writeFileSync(fd, chunk);
-            chunk = '';
-          }
-        }
-      }
-      writeFileSync(fd, chunk + 'sha256:' + hash.digest('hex') + '\n');
-      fsyncSync(fd);
-      next = stamp(fstatSync(fd, { bigint: true }));
-    } finally { closeSync(fd); }
-    // The workspace lease serializes writers. Never overwrite an unexpected
-    // generation if a second process replaced it during this transaction.
-    if (generation(path) !== previous) throw new Error('Graph changed during update; retry reindex');
-    renameSync(tmp, path);
-    published = true;
-    return next;
-  } finally {
-    if (!published) unlinkSync(tmp);
+function request<T>(query: Query): T {
+  const token = process.env.OPENLORE_GRAPH_TOKEN;
+  const url = token ? process.env.OPENLORE_GRAPH_URL : process.env.OPENLORE_PG_URL;
+  if (!url) throw new Error('OpenLore PostgreSQL: OPENLORE_PG_URL is required in distributed mode');
+  if (connection?.url !== url || connection.token !== token) {
+    if (connection) void connection.worker.terminate();
+    connection = connect(url, token);
   }
+  const ready = new Int32Array(new SharedArrayBuffer(4));
+  const { port, worker } = connection;
+  port.postMessage({ request: query, ready });
+  if (Atomics.wait(ready, 0, 0, 60000) === 'timed-out') {
+    connection = undefined;
+    port.close();
+    void worker.terminate();
+    throw new Error('OpenLore PostgreSQL: graph operation timed out');
+  }
+  const answer = receiveMessageOnPort(port)?.message as { value?: T; error?: string } | undefined;
+  if (!answer || answer.error) throw new Error(answer?.error ?? 'Missing graph response from PostgreSQL');
+  return answer.value as T;
+}
+
+export function generation(path: string) {
+  return request<string | undefined>({ key: graphKey(path), op: 'version' });
+}
+export function readSnapshot(path: string, accept: (key: string, row: unknown) => void) {
+  const snapshot = request<{ version: string; tables: Record<string, unknown[]> }>({ key: graphKey(path), op: 'read' });
+  if (!snapshot) throw new Error('Missing PostgreSQL graph');
+  for (const [part, rows] of Object.entries(snapshot.tables)) {
+    for (const row of rows) accept(part, row);
+  }
+  return snapshot.version;
+}
+export function publishSnapshot(path: string, expected: string | undefined, tables: Record<string, unknown[]>) {
+  return request<string>({ key: graphKey(path), op: 'write', expected, tables });
 }

@@ -7,6 +7,15 @@
 
 ## Requirements
 
+### Requirement: Проверка графа OpenLore (PDLC-4066)
+
+Проверка результатов анализа SHALL использовать тот же источник графа, что и обработчики MCP.
+
+#### Scenario: Повторное открытие из MCP
+- **GIVEN** серверный режим с графом в схеме PostgreSQL `maestro_openlore`
+- **WHEN** проверяется наличие анализа
+- **THEN** проверка MUST искать граф рабочей копии в PostgreSQL, не ожидая файл графа; в автономном режиме остаётся SQLite.
+
 ### Requirement: CoarseToFineMapNavigation
 
 The system SHALL expose a two-tier map of the call graph: a region tier where each community is a

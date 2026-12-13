@@ -8,7 +8,7 @@
  * Exit codes: 0 = fresh, 1 = stale, 2 = error.
  */
 
-import { access } from 'node:fs/promises';
+import { EdgeStore } from '../../core/services/edge-store.js';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { Command } from 'commander';
@@ -16,7 +16,6 @@ import { logger } from '../../utils/logger.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
-  ARTIFACT_CALL_GRAPH_DB,
 } from '../../constants.js';
 import { computeDiff, readGraphFingerprint } from './diff.js';
 import { scoreChangedFiles } from './score.js';
@@ -53,10 +52,8 @@ export async function runPreflight(opts: PreflightOptions): Promise<{
   const threshold = typeof opts.maxStaleness === 'number' ? opts.maxStaleness : DEFAULT_THRESHOLD;
 
   // 1. Graph must exist.
-  const dbPath = join(cwd, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_CALL_GRAPH_DB);
-  try {
-    await access(dbPath);
-  } catch {
+  const analysisDir = join(cwd, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+  if (!EdgeStore.exists(analysisDir)) {
     if (opts.json) {
       process.stdout.write(
         JSON.stringify(
