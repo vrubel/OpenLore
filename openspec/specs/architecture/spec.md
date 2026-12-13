@@ -14,6 +14,23 @@ scalability.
 
 ## Requirements
 
+### Requirement: Хранение графа вызовов (PDLC-4066)
+
+OpenLore SHALL сохранять единый граф анализа для CLI, проверки изменений и MCP.
+Исходники: `src/core/services/edge-store.ts`, `src/core/services/graph-snapshot.ts`,
+`src/core/services/graph-snapshot-io.ts`, `src/cli/preflight/score.ts`.
+
+#### Scenario: Повторное открытие в серверном режиме
+- **GIVEN** `PDLC_TRANSPORT=distributed` и одна рабочая копия с одним владельцем записи
+- **WHEN** анализ или переиндексация публикуют `.openlore/analysis/call-graph.jsonl`
+- **THEN** другой процесс MUST читать тот же граф без SQLite и без реквизитов базы
+- **AND** запись заменяет файл целиком после завершения транзакции; повреждённый снимок можно пересобрать через `analyze --force`.
+
+#### Scenario: Стендалон
+- **GIVEN** локальный запуск и существующий `call-graph.db` из v2.1.3-ru21
+- **WHEN** выполняется чтение или переиндексация
+- **THEN** OpenLore SHALL использовать прежний формат SQLite без конвертации.
+
 ### Requirement: LayeredArchitecture
 
 The system SHALL maintain separation between:

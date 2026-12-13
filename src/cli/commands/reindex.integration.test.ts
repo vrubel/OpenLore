@@ -12,7 +12,7 @@
  * the state reindex assumes.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,7 +84,7 @@ const nodeNamesForFile = (file: string): string[] => {
 };
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), 'ol-reindex-'));
+  root = await mkdtemp(join(await realpath(tmpdir()), 'ol-reindex-'));
   analysisDir = join(root, '.openlore', 'analysis');
   contextPath = join(analysisDir, 'llm-context.json');
   await mkdir(analysisDir, { recursive: true });

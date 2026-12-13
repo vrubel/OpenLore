@@ -19,9 +19,10 @@
  * central module."
  */
 
-import { DatabaseSync } from 'node:sqlite';
+import { createRequire } from 'node:module';
+import { GraphSnapshot } from '../../core/services/graph-snapshot.js';
 import { join } from 'node:path';
-import { OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_CALL_GRAPH_DB } from '../../constants.js';
+import { OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_CALL_GRAPH_DB, SNAPSHOT_GRAPH } from '../../constants.js';
 
 export interface FileScore {
   filePath: string;
@@ -57,17 +58,27 @@ interface NodeRow {
 }
 
 /** Stats keyed by file_path, computed from a single SELECT to keep things fast. */
-function loadFileStats(db: DatabaseSync, files: string[]): Map<string, FileScore> {
-  if (files.length === 0) return new Map();
-  const placeholders = files.map(() => '?').join(',');
-  const rows = db
-    .prepare(
-      // is_test = 0: the store also holds test nodes since PDLC-156, and this
-      // score is about production surface — without the filter a change touching
-      // only tests would start scoring as if it touched the graph.
-      `SELECT file_path, is_hub, fan_in FROM nodes WHERE is_external = 0 AND is_test = 0 AND file_path IN (${placeholders})`
-    )
-    .all(...files) as unknown as NodeRow[];
+function graphRows(path: string, files: string[]): NodeRow[] {
+  if (SNAPSHOT_GRAPH) {
+    const graph = new GraphSnapshot(path, true);
+    try { return graph.fileStats(files); } finally { graph.close(); }
+  }
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const placeholders = files.map(() => '?').join(',');
+    return db
+      .prepare(
+        // is_test = 0: the store also holds test nodes since PDLC-156, and this
+        // score is about production surface — without the filter a change touching
+        // only tests would start scoring as if it touched the graph.
+        `SELECT file_path, is_hub, fan_in FROM nodes WHERE is_external = 0 AND is_test = 0 AND file_path IN (${placeholders})`
+      )
+      .all(...files) as unknown as NodeRow[];
+  } finally { db.close(); }
+}
+
+function loadFileStats(rows: NodeRow[], files: string[]): Map<string, FileScore> {
   const byFile = new Map<string, FileScore>();
   for (const file of files) {
     byFile.set(file, {
@@ -110,22 +121,17 @@ export function scoreChangedFiles(repoRoot: string, changedFiles: string[]): Sco
   };
   if (changedFiles.length === 0) return result;
 
-  const db = new DatabaseSync(dbPath(repoRoot), { readOnly: true });
-  try {
-    const stats = loadFileStats(db, changedFiles);
-    for (const file of changedFiles) {
-      const s = stats.get(file)!;
-      if (!s.inGraph) {
-        result.unknownFiles.push(file);
-        continue;
-      }
-      result.perFile.push(s);
-      result.totalScore += s.weight;
-      if (s.hub) result.hubCount += 1;
-      else result.leafCount += 1;
+  const stats = loadFileStats(graphRows(dbPath(repoRoot), changedFiles), changedFiles);
+  for (const file of changedFiles) {
+    const s = stats.get(file)!;
+    if (!s.inGraph) {
+      result.unknownFiles.push(file);
+      continue;
     }
-  } finally {
-    db.close();
+    result.perFile.push(s);
+    result.totalScore += s.weight;
+    if (s.hub) result.hubCount += 1;
+    else result.leafCount += 1;
   }
   return result;
 }

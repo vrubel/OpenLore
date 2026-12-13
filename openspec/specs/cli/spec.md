@@ -8,6 +8,15 @@ Manages and displays progress indicators for CLI operations, including spinners 
 
 ## Requirements
 
+### Requirement: Одинаковая оценка изменений (PDLC-4066)
+
+Команда `preflight` SHALL выбирать граф тем же способом, что `analyze`, `reindex` и MCP.
+
+#### Scenario: Обновление рабочей копии без SQLite
+- **GIVEN** `PDLC_TRANSPORT=distributed` и снимок анализа
+- **WHEN** изменился исходный файл
+- **THEN** `preflight` MUST считать только внутренние узлы вне тестов, а `reindex` должен обновить их без обращения к SQLite.
+
 ### Requirement: Start
 
 The system SHALL starts a new spinner with a message.

@@ -13,6 +13,8 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { EdgeStore } from './edge-store.js';
+import { GraphSnapshot } from './graph-snapshot.js';
+import { SNAPSHOT_GRAPH } from '../../constants.js';
 import { loadCallGraph, attachCallGraphFromStore } from './call-graph-loader.js';
 import { serializeCallGraph, CallGraphBuilder } from '../analyzer/call-graph.js';
 import { writeEdgesToSQLite } from '../analyzer/artifact-generator.js';
@@ -318,7 +320,7 @@ describe('graph writes are atomic', () => {
     await writeEdgesToSQLite(graph, EdgeStore.dbPath(dir), tmp);
     const before = loadCallGraph(dir)!;
 
-    const spy = vi.spyOn(EdgeStore.prototype, 'insertEdges').mockImplementation(() => {
+    const spy = vi.spyOn(SNAPSHOT_GRAPH ? GraphSnapshot.prototype : EdgeStore.prototype, 'insertEdges').mockImplementation(() => {
       throw new Error('interrupted mid-rebuild');
     });
     await expect(writeEdgesToSQLite(graph, EdgeStore.dbPath(dir), tmp)).rejects.toThrow(/interrupted/);
@@ -345,7 +347,7 @@ describe('readCachedContext', () => {
 
   it('materializes the graph LAZILY — a tool that never reads it pays nothing', async () => {
     const dir = await analysisDirWith(true);
-    const spy = vi.spyOn(EdgeStore.prototype, 'materializeCallGraph');
+    const spy = vi.spyOn(SNAPSHOT_GRAPH ? GraphSnapshot.prototype : EdgeStore.prototype, 'materializeCallGraph');
     _resetContextCacheForTesting();
     const ctx = await readCachedContext(tmp);
     expect(spy).not.toHaveBeenCalled();
