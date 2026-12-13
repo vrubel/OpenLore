@@ -403,7 +403,7 @@ export class AnalysisArtifactGenerator {
     // Ensure output directory exists
     await mkdir(reassertWriteDir(this.options.outputDir), { recursive: true });
 
-    // Write the SQLite graph store FIRST and let it fail loudly. It is no longer
+    // Write the graph store FIRST and let it fail loudly. It is no longer
     // an additive duplicate of what llm-context.json carries — it is the ONLY
     // home of the call graph, so a swallowed failure here would leave an analysis
     // whose graph tools all answer "no call graph" with nothing said about why.
@@ -1407,11 +1407,12 @@ export class AnalysisArtifactGenerator {
 }
 
 // ============================================================================
-// SQLITE GRAPH STORE
+// GRAPH STORE
 // ============================================================================
 
 /**
- * Writes the full call graph (nodes, edges, classes, inheritance) to SQLite.
+ * Writes the full call graph to the selected store. Keep the public function
+ * name for existing consumers of the SQLite version.
  * Full rebuild on every analyze — incremental updates handled by the watcher.
  * Additive alongside llm-context.json; backward compat preserved.
  */
@@ -1422,7 +1423,7 @@ export async function writeEdgesToSQLite(
   cfgs?: Array<{ functionId: string; filePath: string; cfg: import('./cfg.js').FunctionCfg }>,
 ): Promise<void> {
   const { EdgeStore } = await import('../services/edge-store.js');
-  const store = EdgeStore.open(dbPath);
+  const store = EdgeStore.open(dbPath, true);
   try {
 
     // Normalize absolute paths to relative — vector index uses relative IDs; DB must match.
