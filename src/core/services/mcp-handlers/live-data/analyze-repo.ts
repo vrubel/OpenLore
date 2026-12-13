@@ -10,6 +10,7 @@
  */
 
 import { existsSync } from 'node:fs';
+import { EdgeStore } from '../../edge-store.js';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { openloreInit } from '../../../../api/init.js';
@@ -40,7 +41,7 @@ export async function analyzeRepo(dir: string): Promise<void> {
   const result = await openloreAnalyze({ rootPath: dir, force: true });
 
   const analysisDir = join(dir, OPENLORE_ANALYSIS_REL_PATH);
-  const missing = REQUIRED_ARTIFACTS.filter((a) => !existsSync(join(analysisDir, a)));
+  const missing = REQUIRED_ARTIFACTS.filter((a) => a === ARTIFACT_CALL_GRAPH_DB ? !EdgeStore.exists(analysisDir) : !existsSync(join(analysisDir, a)));
   if (missing.length) {
     throw new Error(
       `live-data: analyze produced no ${missing.join(', ')} in ${analysisDir} — analyze step failed for this repo.`,

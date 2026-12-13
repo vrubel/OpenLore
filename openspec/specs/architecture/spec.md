@@ -18,13 +18,13 @@ scalability.
 
 OpenLore SHALL сохранять единый граф анализа для CLI, проверки изменений и MCP.
 Исходники: `src/core/services/edge-store.ts`, `src/core/services/graph-snapshot.ts`,
-`src/core/services/graph-snapshot-io.ts`, `src/cli/preflight/score.ts`.
+`src/core/services/graph-snapshot-io.ts`, `src/core/services/graph-postgres.ts`, `src/core/services/graph-worker.ts`, `src/cli/preflight/score.ts`.
 
 #### Scenario: Повторное открытие в серверном режиме
-- **GIVEN** `PDLC_TRANSPORT=distributed` и одна рабочая копия с одним владельцем записи
-- **WHEN** анализ или переиндексация публикуют `.openlore/analysis/call-graph.jsonl`
-- **THEN** другой процесс MUST читать тот же граф без SQLite и без реквизитов базы
-- **AND** запись заменяет файл целиком после завершения транзакции; повреждённый снимок можно пересобрать через `analyze --force`.
+- **GIVEN** `PDLC_TRANSPORT=distributed` и выделенная схема PostgreSQL `maestro_openlore`
+- **WHEN** анализ или переиндексация фиксируют версию графа рабочей копии
+- **THEN** повторное открытие того же каталога MUST читать этот граф из PostgreSQL. Воркеры работают через защищённый внутренний интерфейс без реквизитов БД.
+- **AND** данные и версия меняются в одной транзакции с проверкой исходной версии. Недоступность БД не переключает на SQLite или файлы.
 
 #### Scenario: Стендалон
 - **GIVEN** локальный запуск и существующий `call-graph.db` из v2.1.3-ru21

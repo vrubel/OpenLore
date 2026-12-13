@@ -78,9 +78,9 @@ export const ARTIFACT_REFACTOR_PRIORITIES = 'refactor-priorities.json';
 /** Filename for the content-hash fingerprint used for cache invalidation */
 export const ARTIFACT_FINGERPRINT = 'fingerprint.json';
 
-/** The two formats never share a filename. CLI and MCP inherit the same transport. */
+/** In distributed mode this is a logical address for root checks, never a graph file. */
 export const SNAPSHOT_GRAPH = process.env.PDLC_TRANSPORT === 'distributed';
-export const ARTIFACT_CALL_GRAPH_DB = SNAPSHOT_GRAPH ? 'call-graph.jsonl' : 'call-graph.db';
+export const ARTIFACT_CALL_GRAPH_DB = SNAPSHOT_GRAPH ? 'call-graph.pg' : 'call-graph.db';
 
 /** Filename for the repository map artifact (saved by RepositoryMapper) */
 export const ARTIFACT_REPOSITORY_MAP = 'repository-map.json';

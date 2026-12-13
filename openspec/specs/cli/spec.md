@@ -13,7 +13,7 @@ Manages and displays progress indicators for CLI operations, including spinners 
 Команда `preflight` SHALL выбирать граф тем же способом, что `analyze`, `reindex` и MCP.
 
 #### Scenario: Обновление рабочей копии без SQLite
-- **GIVEN** `PDLC_TRANSPORT=distributed` и снимок анализа
+- **GIVEN** `PDLC_TRANSPORT=distributed` и граф анализа в PostgreSQL
 - **WHEN** изменился исходный файл
 - **THEN** `preflight` MUST считать только внутренние узлы вне тестов, а `reindex` должен обновить их без обращения к SQLite.
 

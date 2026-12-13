@@ -56,7 +56,7 @@ export class GraphSnapshot implements EdgeStore {
   private index?: { nodes: Ranked[]; ids: Map<string, Ranked> };
   constructor(private readonly path: string, private readonly readonlyMode: boolean, rebuild = false) {
     // A full analysis is also the recovery path for an unreadable old index.
-    // Leave the previous file visible right up to the first successful commit.
+    // Leave the previous generation visible right up to the first successful commit.
     if (rebuild && !readonlyMode) {
       this.version = generation(path);
       return;
