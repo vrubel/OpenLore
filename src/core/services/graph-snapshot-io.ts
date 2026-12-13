@@ -1,8 +1,7 @@
 // The existing EdgeStore has a synchronous API (including transaction callbacks).
 // Run the asynchronous PostgreSQL driver off that thread. No per-query process,
 // temporary data file, or driver import on the standalone path.
-import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { bindGraphKey, legacyGraphKey, savedGraphKey } from './graph-identity.js';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
@@ -21,10 +20,13 @@ function connect(url: string, token?: string) {
 }
 let connection: ReturnType<typeof connect> | undefined;
 
-export function graphKey(path: string) {
+export function graphKey(path: string, create = false) {
   const dir = dirname(resolve(path));
-  const canonical = realpathSync(dir);
-  return createHash('sha256').update(canonical).digest('hex');
+  const saved = savedGraphKey(dir);
+  if (saved) return saved;
+  const old = legacyGraphKey(dir);
+  if (request<string | undefined>({ key: old, op: 'version' })) return bindGraphKey(dir, old);
+  return create ? bindGraphKey(dir) : savedGraphKey(dir) ?? old;
 }
 
 function request<T>(query: Query): T {
@@ -61,5 +63,5 @@ export function readSnapshot(path: string, accept: (key: string, row: unknown) =
   return snapshot.version;
 }
 export function publishSnapshot(path: string, expected: string | undefined, tables: Record<string, unknown[]>) {
-  return request<string>({ key: graphKey(path), op: 'write', expected, tables });
+  return request<string>({ key: graphKey(path, true), op: 'write', expected, tables });
 }
