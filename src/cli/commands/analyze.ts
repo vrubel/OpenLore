@@ -12,7 +12,6 @@ import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration, formatAge, getAnalysisAge, resolvePathArg, displayPathArg } from '../../utils/command-helpers.js';
 import {
   ARTIFACT_DEPENDENCY_GRAPH,
-  ARTIFACT_FINGERPRINT,
   ARTIFACT_REFACTOR_PRIORITIES,
   ARTIFACT_REPO_STRUCTURE,
   DEFAULT_MAX_FILES,
@@ -25,7 +24,7 @@ import {
   OPENLORE_ANALYSIS_REL_PATH,
   OPENLORE_CONFIG_REL_PATH,
 } from '../../constants.js';
-import { computeProjectFingerprint, isCacheFresh } from '../../core/services/mcp-handlers/utils.js';
+import { captureAnalysisFingerprint, isCacheFresh, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
 import { writeUnderApprovedDir } from '../../core/services/write-target.js';
 import type { AnalyzeOptions, OpenLoreConfig } from '../../types/index.js';
 import { readOpenLoreConfig } from '../../core/services/config-manager.js';
@@ -92,23 +91,6 @@ function collect(value: string, previous: string[]): string[] {
 // ============================================================================
 
 /**
- * Capture the short HEAD commit so the confidence-boundary staleness marker can
- * name the index's build commit. Best-effort: null for a non-git directory or any
- * git failure — staleness then degrades to a commit-less "working tree changed".
- */
-async function captureBuildCommit(rootPath: string): Promise<string | null> {
-  try {
-    const { promisify } = await import('node:util');
-    const { execFile } = await import('node:child_process');
-    const { stdout } = await promisify(execFile)('git', ['rev-parse', '--short', 'HEAD'], { cwd: rootPath });
-    const commit = stdout.trim();
-    return commit.length > 0 ? commit : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Create the output directory, failing LOUDLY and by name if it cannot be created.
  *
  * With `--output` finally honouring absolute paths, the target can now sit outside
@@ -163,6 +145,8 @@ export async function runAnalysis(
 
   // Phase 1: Repository Mapping
   logger.analysis('Scanning directory structure...');
+  // Read the basis before replacing any artifacts. A later edit invalidates it.
+  const fingerprintHash = await captureAnalysisFingerprint(rootPath);
 
   const mapper = new RepositoryMapper(rootPath, {
     maxFiles: options.maxFiles,
@@ -254,17 +238,7 @@ export async function runAnalysis(
     })
   );
 
-  // Write the metadata fingerprint (path + mtime + size per source file — not file
-  // bytes) so future runs can skip re-analysis when source files are unchanged
-  // (replaces the 1-hour TTL on a warm cache). The build commit (when this is a git
-  // repo) lets the confidence-boundary staleness marker name "computed against the
-  // index at commit X" — best-effort, null otherwise.
-  const fingerprintHash = await computeProjectFingerprint(rootPath);
-  const buildCommit = await captureBuildCommit(rootPath);
-  await writeFile(
-    writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
-    JSON.stringify({ hash: fingerprintHash, commit: buildCommit, computedAt: new Date().toISOString(), fileCount: repoMap.allFiles.length })
-  );
+  await writeAnalysisFingerprint(rootPath, outputPath, repoMap.allFiles.length, fingerprintHash);
 
   const duration = Date.now() - startTime;
 
@@ -450,12 +424,8 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // ========================================================================
       const analysisAge = await getAnalysisAge(outputPath);
 
-      // Skip re-analysis only when the SOURCE is unchanged since the last run — a
-      // content fingerprint (path+mtime+size of every source file), not a wall-clock
-      // TTL. A committed/edited source change therefore re-analyzes even within the
-      // freshness window; an unchanged tree skips regardless of age. (isCacheFresh
-      // falls back to the TTL only for a legacy analysis written without a fingerprint.)
-      const cacheFresh = analysisAge !== null && (await isCacheFresh(rootPath));
+      // Compare against this output's own source fingerprint, including --output.
+      const cacheFresh = !opts.force && analysisAge !== null && (await isCacheFresh(rootPath, outputPath));
       if (analysisAge !== null && !opts.force) {
         if (cacheFresh) {
           logger.discovery(`Analysis is up to date — source unchanged (${formatAge(analysisAge)})`);

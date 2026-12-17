@@ -4,6 +4,8 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { openloreAnalyze } from './analyze.js';
+import { isCacheFresh, writeAnalysisFingerprint } from '../core/services/mcp-handlers/utils.js';
+import { join } from 'node:path';
 
 // ============================================================================
 // MOCKS
@@ -14,7 +16,6 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     access: vi.fn(),
-    stat: vi.fn(),
     mkdir: vi.fn().mockResolvedValue(undefined),
     readFile: vi.fn(),
     writeFile: vi.fn().mockResolvedValue(undefined),
@@ -23,6 +24,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 vi.mock('../core/services/config-manager.js', () => ({
   readOpenLoreConfig: vi.fn(),
+}));
+
+vi.mock('../core/services/mcp-handlers/utils.js', () => ({
+  isCacheFresh: vi.fn(),
+  captureAnalysisFingerprint: vi.fn().mockResolvedValue('a'.repeat(64)),
+  writeAnalysisFingerprint: vi.fn(),
 }));
 
 vi.mock('../core/analyzer/repository-mapper.js', () => ({
@@ -58,14 +65,13 @@ vi.mock('../core/analyzer/artifact-generator.js', () => ({
   }),
 }));
 
-import { access, stat, readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import { readOpenLoreConfig } from '../core/services/config-manager.js';
 import { RepositoryMapper } from '../core/analyzer/repository-mapper.js';
 import { DependencyGraphBuilder } from '../core/analyzer/dependency-graph.js';
 import { AnalysisArtifactGenerator } from '../core/analyzer/artifact-generator.js';
 
 const mockAccess = vi.mocked(access);
-const mockStat = vi.mocked(stat);
 const mockReadFile = vi.mocked(readFile);
 const mockReadOpenLoreConfig = vi.mocked(readOpenLoreConfig);
 
@@ -90,8 +96,6 @@ const MOCK_ARTIFACTS = {
   repoStructure: { architecture: { pattern: 'layered' }, domains: [] },
   llmContext: { callGraph: null },
 };
-const OLD_MTIME = new Date(Date.now() - 2 * 60 * 60 * 1000); // 2 hours ago
-const RECENT_MTIME = new Date(Date.now() - 5 * 60 * 1000); // 5 minutes ago
 
 function setupMocks() {
   mockReadOpenLoreConfig.mockResolvedValue(
@@ -149,10 +153,10 @@ describe('openloreAnalyze', () => {
     });
   });
 
-  describe('cache hit — recent analysis', () => {
+  describe('cache hit — same source contents', () => {
     beforeEach(() => {
       mockAccess.mockResolvedValue(undefined);
-      mockStat.mockResolvedValue({ mtime: RECENT_MTIME } as Awaited<ReturnType<typeof stat>>);
+      vi.mocked(isCacheFresh).mockResolvedValue(true);
       mockReadFile.mockImplementation((path) => {
         const p = String(path);
         if (p.includes('dependency-graph')) return Promise.resolve(MOCK_DEP_GRAPH);
@@ -160,9 +164,11 @@ describe('openloreAnalyze', () => {
       });
     });
 
-    it('skips mapper when recent cache exists', async () => {
-      await openloreAnalyze({ rootPath: ROOT });
+    it('checks the selected output and reuses matching artifacts without rewriting their fingerprint', async () => {
+      await openloreAnalyze({ rootPath: ROOT, outputPath: 'custom' });
+      expect(isCacheFresh).toHaveBeenCalledWith(ROOT, join(ROOT, 'custom'));
       expect(RepositoryMapper).not.toHaveBeenCalled();
+      expect(writeAnalysisFingerprint).not.toHaveBeenCalled();
     });
 
     it('force=true bypasses cache and runs full analysis', async () => {
@@ -174,7 +180,7 @@ describe('openloreAnalyze', () => {
   describe('cache miss — stale analysis', () => {
     beforeEach(() => {
       mockAccess.mockResolvedValue(undefined);
-      mockStat.mockResolvedValue({ mtime: OLD_MTIME } as Awaited<ReturnType<typeof stat>>);
+      vi.mocked(isCacheFresh).mockResolvedValue(false);
     });
 
     it('runs full analysis pipeline', async () => {
@@ -183,6 +189,7 @@ describe('openloreAnalyze', () => {
       expect(RepositoryMapper).toHaveBeenCalled();
       expect(DependencyGraphBuilder).toHaveBeenCalled();
       expect(AnalysisArtifactGenerator).toHaveBeenCalled();
+      expect(writeAnalysisFingerprint).toHaveBeenCalledWith(ROOT, expect.any(String), 0, 'a'.repeat(64));
     });
   });
 

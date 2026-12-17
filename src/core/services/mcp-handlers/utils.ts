@@ -3,12 +3,13 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
 import { EdgeStore } from '../edge-store.js';
-import { ANALYSIS_STALE_THRESHOLD_MS, ARTIFACT_FINGERPRINT, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
+import { ARTIFACT_FINGERPRINT, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
 
 /** LLMContext with optional SQLite edge store attached (present when call-graph.db exists). */
 export type CachedContext = LLMContext & {
@@ -72,7 +73,7 @@ import { emit } from '../telemetry.js';
 import { redactSecretString } from '../secret-redaction.js';
 import { assertRootAllowed, canonicalPath } from './root-allowlist.js';
 import { openEdgeStoreForPerimeter } from '../edge-store-access.js';
-import { openloreReadTarget } from '../write-target.js';
+import { openloreReadTarget, readTarget, writeUnderApprovedDir } from '../write-target.js';
 
 /**
  * Resolve and validate a caller-supplied project root.
@@ -505,18 +506,16 @@ const FINGERPRINT_SOURCE_EXTS = new Set([
   '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cs',
 ]);
 
-async function walkForFingerprint(
-  dir: string,
-  root: string,
-  out: Array<{ path: string; mtime: number; size: number }>
-): Promise<void> {
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
+const FINGERPRINT_ALGORITHM = 'sha256-path-content-v1';
+
+async function walkForFingerprint(root: string, dir: string, out: string[]): Promise<void> {
+  // An unreadable subtree cannot prove freshness. Let the caller treat an
+  // incomplete walk as a miss instead of silently hashing a smaller tree.
+  const entries = await readdir(readTarget(root, dir), { withFileTypes: true });
   for (const entry of entries) {
+    // Build a portable relative path from actual names. A literal backslash
+    // on POSIX is part of the name, not a separator.
+    const path = dir ? dir + '/' + entry.name : entry.name;
     if (entry.isDirectory()) {
       // Skip the static skip set AND every OpenLore-managed dir (any `.openlore`
       // prefix: `.openlore` analysis output, `.openlore-live-cache` cloned
@@ -524,46 +523,80 @@ async function walkForFingerprint(
       // them makes the content-hash flap, so isCacheFresh would force needless
       // re-analysis whenever the live-data fixture cache is refreshed.
       if (!FINGERPRINT_SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.openlore')) {
-        await walkForFingerprint(join(dir, entry.name), root, out);
+        await walkForFingerprint(root, path, out);
       }
     } else if (entry.isFile() && FINGERPRINT_SOURCE_EXTS.has(extname(entry.name))) {
-      try {
-        const s = await stat(join(dir, entry.name));
-        out.push({ path: relative(root, join(dir, entry.name)), mtime: s.mtimeMs, size: s.size });
-      } catch {
-        // skip unreadable
-      }
+      out.push(path);
     }
   }
 }
 
-/** Compute a SHA-256 fingerprint of all source file mtimes+sizes under rootDir. */
+/**
+ * SHA-256 of the algorithm name and JSON [path, SHA-256(raw bytes)] records.
+ * Each UTF-8 line ends in LF, including the header for an empty source tree.
+ * Default string sort compares UTF-16 code units independently of the locale.
+ */
 export async function computeProjectFingerprint(rootDir: string): Promise<string> {
-  const files: Array<{ path: string; mtime: number; size: number }> = [];
-  await walkForFingerprint(rootDir, rootDir, files);
-  files.sort((a, b) => a.path.localeCompare(b.path));
-  const payload = files.map(f => `${f.path}:${f.mtime}:${f.size}`).join('\n');
-  return createHash('sha256').update(payload).digest('hex');
+  const files: string[] = [];
+  await walkForFingerprint(rootDir, '', files);
+  const hash = createHash('sha256').update(FINGERPRINT_ALGORITHM + '\n');
+  for (const path of files.sort()) {
+    const content = createHash('sha256');
+    for await (const bytes of createReadStream(readTarget(rootDir, path))) {
+      content.update(bytes);
+    }
+    hash.update(JSON.stringify([path, content.digest('hex')]) + '\n');
+  }
+  return hash.digest('hex');
 }
 
 /**
- * Returns true if the cached analysis matches the current source files.
- * Uses content-hash fingerprint when available; falls back to TTL check.
+ * A source outside the mapper's scope can be inaccessible or disappear while
+ * walking. Allow a full analysis to finish in that case, without certifying a
+ * partial fingerprint. Perimeter refusals and storage errors still propagate.
  */
-export async function isCacheFresh(directory: string): Promise<boolean> {
-  const fingerprintPath = openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_FINGERPRINT);
+export async function captureAnalysisFingerprint(root: string): Promise<string | null> {
   try {
-    const stored = JSON.parse(await readFile(fingerprintPath, 'utf-8')) as { hash: string };
-    const current = await computeProjectFingerprint(directory);
-    return current === stored.hash;
+    return await computeProjectFingerprint(root);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code && ['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(code)) return null;
+    throw error;
+  }
+}
+
+/** The build commit anchors reindex and confidence reports, never the source hash. */
+async function captureBuildCommit(rootPath: string): Promise<string | null> {
+  try {
+    const { promisify } = await import('node:util');
+    const { execFile } = await import('node:child_process');
+    const { stdout } = await promisify(execFile)('git', ['rev-parse', '--verify', 'HEAD'], { cwd: rootPath });
+    return stdout.trim() || null;
   } catch {
-    // No fingerprint yet — fall back to TTL
-    try {
-      const s = await stat(openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_LLM_CONTEXT));
-      return Date.now() - s.mtimeMs < ANALYSIS_STALE_THRESHOLD_MS;
-    } catch {
-      return false;
-    }
+    return null;
+  }
+}
+
+/** Publish only after a full analysis. Incremental updates leave summaries unchanged. */
+export async function writeAnalysisFingerprint(root: string, outputPath: string, fileCount: number, hash: string | null): Promise<void> {
+  const commit = await captureBuildCommit(root);
+  await writeFile(
+    writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
+    JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash, commit, computedAt: new Date().toISOString(), fileCount })
+  );
+}
+
+/** A legacy, partial or missing fingerprint permits a normal rebuild on a cache miss. */
+export async function isCacheFresh(directory: string, outputPath?: string): Promise<boolean> {
+  const fingerprintPath = outputPath
+    ? readTarget(outputPath, ARTIFACT_FINGERPRINT)
+    : openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_FINGERPRINT);
+  try {
+    const stored = JSON.parse(await readFile(fingerprintPath, 'utf-8'));
+    return stored?.algorithm === FINGERPRINT_ALGORITHM &&
+      typeof stored.hash === 'string' && stored.hash === await computeProjectFingerprint(directory);
+  } catch {
+    return false;
   }
 }
 

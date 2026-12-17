@@ -11,7 +11,7 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { DEFAULT_MAX_FILES, DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_COMPAT_MODEL, DEFAULT_COPILOT_MODEL, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, OPENLORE_LOGS_SUBDIR, OPENLORE_CONFIG_REL_PATH, OPENLORE_GENERATION_SUBDIR, OPENLORE_RUNS_SUBDIR, DEFAULT_OPENSPEC_PATH, ARTIFACT_REPO_STRUCTURE, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_LLM_CONTEXT } from '../constants.js';
 import { stringifyArtifact } from '../core/analyzer/artifact-json.js';
 import { fileExists, readJsonFile } from '../utils/command-helpers.js';
-import { isCacheFresh } from '../core/services/mcp-handlers/utils.js';
+import { captureAnalysisFingerprint, isCacheFresh, writeAnalysisFingerprint } from '../core/services/mcp-handlers/utils.js';
 import {
   detectProjectType,
   getProjectTypeName,
@@ -140,7 +140,7 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
   const analysisPath = join(rootPath, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
   let analyzeResult: AnalyzeResult;
 
-  // Check for existing fresh analysis (content-hash or TTL)
+  // Check for a full analysis of the current source contents.
   const repoStructurePath = join(analysisPath, ARTIFACT_REPO_STRUCTURE);
   let useExisting = false;
 
@@ -168,10 +168,11 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
       artifacts: await loadCachedArtifacts(analysisPath, repoStructure),
       duration: 0,
     };
-    progress(onProgress, 'Analysis', 'skip', 'Recent analysis exists');
+    progress(onProgress, 'Analysis', 'skip', 'Source unchanged since analysis');
   } else {
     await mkdir(analysisPath, { recursive: true });
 
+    const fingerprintHash = await captureAnalysisFingerprint(rootPath);
     const mapper = new RepositoryMapper(rootPath, { maxFiles });
     const repoMap = await mapper.map();
 
@@ -196,6 +197,7 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
       })
     );
 
+    await writeAnalysisFingerprint(rootPath, analysisPath, repoMap.allFiles.length, fingerprintHash);
     analyzeResult = {
       repoMap,
       depGraph,

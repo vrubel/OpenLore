@@ -3,7 +3,11 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { runCommand } from './run.js';
+import { computeProjectFingerprint, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
 
 vi.mock('../../utils/logger.js', () => ({
   logger: {
@@ -17,6 +21,7 @@ vi.mock('../../utils/logger.js', () => ({
     inference: vi.fn(),
     blank: vi.fn(),
     debug: vi.fn(),
+    discovery: vi.fn(),
     listItem: vi.fn(),
   },
 }));
@@ -220,44 +225,37 @@ describe('run command', () => {
       expect(shouldRunInit).toBe(true);
     });
 
-    it('should skip analysis when recent (< 1 hour)', () => {
-      const analysisAge = 30 * 60 * 1000; // 30 minutes
-      const oneHour = 60 * 60 * 1000;
-      const reanalyze = false;
-      const force = false;
-
-      const shouldSkipAnalysis = analysisAge < oneHour && !reanalyze && !force;
-      expect(shouldSkipAnalysis).toBe(true);
-    });
-
-    it('should run analysis when old (> 1 hour)', () => {
-      const analysisAge = 2 * 60 * 60 * 1000; // 2 hours
-      const oneHour = 60 * 60 * 1000;
-      const reanalyze = false;
-      const force = false;
-
-      const shouldSkipAnalysis = analysisAge < oneHour && !reanalyze && !force;
-      expect(shouldSkipAnalysis).toBe(false);
-    });
-
-    it('should run analysis with --reanalyze', () => {
-      const analysisAge = 30 * 60 * 1000; // 30 minutes
-      const oneHour = 60 * 60 * 1000;
-      const reanalyze = true;
-      const force = false;
-
-      const shouldSkipAnalysis = analysisAge < oneHour && !reanalyze && !force;
-      expect(shouldSkipAnalysis).toBe(false);
-    });
-
-    it('should run analysis with --force', () => {
-      const analysisAge = 30 * 60 * 1000; // 30 minutes
-      const oneHour = 60 * 60 * 1000;
-      const reanalyze = false;
-      const force = true;
-
-      const shouldSkipAnalysis = analysisAge < oneHour && !reanalyze && !force;
-      expect(shouldSkipAnalysis).toBe(false);
+    it.each([
+      { scenario: 'old but matching', args: [], reuse: true },
+      { scenario: 'recent but changed', args: [], reuse: false },
+      { scenario: 'explicit reanalysis', args: ['--reanalyze'], reuse: false },
+      { scenario: 'forced run', args: ['--force'], reuse: false },
+    ])('checks the analysis in a dry run ($scenario)', async ({ args, reuse }) => {
+      const root = await mkdtemp(join(tmpdir(), 'ol-run-cache-'));
+      const output = join(root, '.openlore', 'analysis');
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(root);
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const previousCode = process.exitCode;
+      vi.stubEnv('ANTHROPIC_API_KEY', 'offline-dry-run');
+      try {
+        process.exitCode = undefined;
+        await mkdir(output, { recursive: true });
+        const structure = join(output, 'repo-structure.json');
+        await writeFile(structure, JSON.stringify({ domains: [], statistics: { analyzedFiles: 1 } }));
+        await writeFile(join(root, 'app.ts'), 'one');
+        await writeAnalysisFingerprint(root, output, 1, await computeProjectFingerprint(root));
+        if (reuse) await utimes(structure, 1, 1);
+        if (!reuse && args.length === 0) await writeFile(join(root, 'app.ts'), 'two');
+        await runCommand.parseAsync(['--dry-run', ...args], { from: 'user' });
+        expect(process.exitCode ?? 0).toBe(0);
+        expect(log).toHaveBeenCalledWith(expect.stringContaining(reuse ? 'Using existing analysis' : 'Would scan codebase'));
+      } finally {
+        process.exitCode = previousCode;
+        vi.unstubAllEnvs();
+        log.mockRestore();
+        cwd.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
     });
   });
 

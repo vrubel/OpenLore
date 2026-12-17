@@ -105,10 +105,12 @@ vi.mock('../core/generator/adr-generator.js', () => ({
 
 vi.mock('../core/services/mcp-handlers/utils.js', () => ({
   isCacheFresh: vi.fn(),
+  captureAnalysisFingerprint: vi.fn().mockResolvedValue('a'.repeat(64)),
+  writeAnalysisFingerprint: vi.fn(),
 }));
 
 import { access, stat, readFile } from 'node:fs/promises';
-import { isCacheFresh } from '../core/services/mcp-handlers/utils.js';
+import { isCacheFresh, writeAnalysisFingerprint } from '../core/services/mcp-handlers/utils.js';
 import { detectProjectType, getProjectTypeName } from '../core/services/project-detector.js';
 import { getDefaultConfig, readOpenLoreConfig, writeOpenLoreConfig, openloreConfigExists, openspecDirExists, createOpenSpecStructure } from '../core/services/config-manager.js';
 import { gitignoreExists, isInGitignore, addToGitignore, ensureGitignored } from '../core/services/gitignore-manager.js';
@@ -292,6 +294,7 @@ describe('openloreRun', () => {
 
       expect(result.analysis.duration).toBe(0);
       expect(RepositoryMapper).not.toHaveBeenCalled();
+      expect(writeAnalysisFingerprint).not.toHaveBeenCalled();
     });
 
     it('runs full analysis when cache is stale', async () => {
@@ -301,6 +304,7 @@ describe('openloreRun', () => {
       expect(RepositoryMapper).toHaveBeenCalled();
       expect(DependencyGraphBuilder).toHaveBeenCalled();
       expect(AnalysisArtifactGenerator).toHaveBeenCalled();
+      expect(writeAnalysisFingerprint).toHaveBeenCalledWith(ROOT, expect.any(String), 0, 'a'.repeat(64));
     });
 
     it('reanalyze=true bypasses fresh cache', async () => {

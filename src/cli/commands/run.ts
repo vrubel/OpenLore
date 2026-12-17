@@ -11,7 +11,6 @@ import { join, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import { formatDuration, formatAge, readJsonFile, resolveLLMProvider, getAnalysisAge, estimateCost } from '../../utils/command-helpers.js';
 import {
-  ANALYSIS_REUSE_THRESHOLD_MS,
   DEFAULT_MAX_FILES,
   DEFAULT_ANTHROPIC_MODEL,
   OPENLORE_DIR,
@@ -42,6 +41,7 @@ import {
 } from '../../core/services/config-manager.js';
 import { ensureGitignored } from '../../core/services/gitignore-manager.js';
 import { runAnalysis } from './analyze.js';
+import { isCacheFresh } from '../../core/services/mcp-handlers/utils.js';
 import {
   createLLMService,
   type LLMService,
@@ -202,7 +202,7 @@ export const runCommand = new Command('run')
   )
   .option(
     '--reanalyze',
-    'Force fresh analysis even if recent exists',
+    'Force fresh analysis even when the source is unchanged',
     false
   )
   .option(
@@ -244,7 +244,7 @@ Examples:
 
 Smart Defaults:
   - Skips init if .openlore/config.json exists
-  - Skips analyze if recent analysis exists (< 1 hour old)
+  - Skips analyze if the source fingerprint matches the previous full analysis
   - Always runs generate (the main purpose)
   - Detects and works with existing openspec/ setup
 
@@ -380,9 +380,9 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
         age: number;
       } | null = null;
 
-      if (analysisAge !== null && analysisAge < ANALYSIS_REUSE_THRESHOLD_MS && !opts.reanalyze && !opts.force) {
+      if (analysisAge !== null && !opts.reanalyze && !opts.force && await isCacheFresh(rootPath)) {
         // Use existing analysis
-        console.log(`   ✓ Recent analysis found (${formatAge(analysisAge)})`);
+        console.log(`   ✓ Source unchanged since analysis (${formatAge(analysisAge)})`);
 
         analysisData = await loadAnalysis(analysisPath);
         if (analysisData) {
@@ -391,7 +391,7 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
           console.log(`   Detected domains: ${repoStructure.domains.map(d => d.name).join(', ') || 'None'}`);
           metadata.steps.analyze = {
             status: 'skipped',
-            reason: `Recent analysis (${formatAge(analysisAge)})`,
+            reason: `Source unchanged since analysis (${formatAge(analysisAge)})`,
             filesAnalyzed: repoStructure.statistics.analyzedFiles,
           };
         }
