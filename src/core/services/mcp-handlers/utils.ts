@@ -651,11 +651,12 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
   const { hash, sourceStamps } = typeof value === 'string' || value === null
     ? { hash: value, sourceStamps: undefined } : value;
   const commit = await captureBuildCommit(root);
+  const walked = await FileWalker.pathFilter(root);
+  const { ignoreRulesSha256 } = walked;
   // A later checkout may have neither the local edits nor the untracked
   // modules we indexed. Git no longer lists them in the recipient's status.
-  const dirty = commit ? await dirtyPaths(root).then(async paths => {
+  const dirty = commit ? await dirtyPaths(root).then(paths => {
     if (!paths.length) return [];
-    const walked = await FileWalker.pathFilter(root);
     // A full CLI build also indexes uncommitted documentation. Remember it
     // even if a later restore makes the worktree clean before reindex.
     return paths.filter(path => fingerprintSource(path) || walked(path));
@@ -665,14 +666,14 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
   const records = JSON.stringify({ sourceStamps, dirty: dirty ?? [] });
   const recordsSha256 = createHash('sha256').update(records).digest('hex');
   const computedAt = new Date().toISOString();
-  await carrySearchDelta(outputPath, root, { commit, computedAt, dirty, hash });
+  await carrySearchDelta(outputPath, root, { commit, computedAt, dirty, hash, ignoreRulesSha256 });
   await writeFile(writeUnderApprovedDir(outputPath, ARTIFACT_SOURCE_STAMPS), records);
   await writeFile(
     writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
     JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, recordsSha256, commit,
       truncated: value && typeof value !== 'string' ? value.truncated ?? false : undefined,
       inputsSha256: value && typeof value !== 'string' ? value.inputsSha256 : undefined,
-      computedAt, fileCount })
+      computedAt, fileCount, ignoreRulesSha256 })
   );
 }
 

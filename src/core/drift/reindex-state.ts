@@ -4,6 +4,7 @@ import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import { readTarget, writeUnderApprovedDir } from '../services/write-target.js';
 import { hasStoredVectorIndex } from '../analyzer/vector-store.js';
+import { ROOT_IGNORE_FILES } from '../analyzer/file-walker.js';
 import { committedPaths } from './index-worktree.js';
 import { ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS } from '../../constants.js';
 
@@ -35,6 +36,7 @@ export async function readState(outputPath: string, name = REINDEX_STATE_FILE): 
 // Analysis describes the graph. The search tables can still be on an earlier commit.
 interface AnalysisBase {
   algorithm?: string;
+  ignoreRulesSha256?: string;
   hash?: string | null;
   sourceStamps?: string[];
   commit?: string;
@@ -77,10 +79,12 @@ export async function writeState(outputPath: string, name: string, state: Omit<R
 // the diff now also handles a later checkout back to the old search commit.
 export async function carrySearchDelta(
   output: string, root: string,
-  { commit, computedAt, dirty, hash }: { commit: string | null; computedAt: string; dirty: string[] | null; hash: string | null },
+  { commit, computedAt, dirty, hash, ignoreRulesSha256 }: {
+    commit: string | null; computedAt: string; dirty: string[] | null; hash: string | null; ignoreRulesSha256: string;
+  },
 ): Promise<void> {
-  if (!hasStoredVectorIndex(join(output, 'vector-index'), 'functions') &&
-      !hasStoredVectorIndex(join(output, 'text-line-index'), 'text_lines')) {
+  const textIndex = hasStoredVectorIndex(join(output, 'text-line-index'), 'text_lines');
+  if (!textIndex && !hasStoredVectorIndex(join(output, 'vector-index'), 'functions')) {
     await clearDelta(output);
     return;
   }
@@ -97,8 +101,12 @@ export async function carrySearchDelta(
         ...(state?.dirty ?? previous.dirty ?? []), ...(pending?.dirty ?? []),
         ...await committedPaths(root, base, commit), ...dirty,
       ])];
+      // Graph-only builds replace the fingerprint but leave search on the
+      // old rules. For indexes without a rule digest use the Git delta.
+      if (textIndex && (previous.ignoreRulesSha256 ? previous.ignoreRulesSha256 !== ignoreRulesSha256
+        : paths.some(path => ROOT_IGNORE_FILES.includes(path)))) paths = undefined;
       // Clean Git status alone does not prove identical bytes after checkout.
-      if (!paths.length && !state?.incremental && (!hash || hash !== previous.hash)) paths = undefined;
+      else if (!paths.length && !state?.incremental && (!hash || hash !== previous.hash)) paths = undefined;
     }
   } catch {
     // Corrupt markers or an unreachable base must not prevent a full rebuild.

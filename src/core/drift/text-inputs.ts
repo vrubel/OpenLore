@@ -1,6 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { sep } from 'node:path';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { join, sep } from 'node:path';
+import { regularFile } from './index-worktree.js';
 import { promisify } from 'node:util';
 
 // status can hide assume-unchanged, skip-worktree or filtered content. Compare
@@ -16,6 +19,21 @@ export async function textInputProof(root: string, commit: string) {
   }
   const hashes = new Map<string, string>();
   const format = commit.length === 64 ? 'sha256' : 'sha1';
+  // A flagged file might not reach FileWalker at all (deleted, replaced by
+  // a symlink or grown beyond the text size limit). Verify just those entries
+  // independently, including ignore rules that can change the whole walk.
+  const { stdout: flags } = await promisify(execFile)('git', ['ls-files', '-v', '-z'],
+    { cwd: root, maxBuffer: 64 * 1024 * 1024 });
+  for (const row of flags.split('\0')) {
+    if (!/^[a-zS] /.test(row)) continue;
+    const name = row.slice(2);
+    if (!blobs.has(name)) continue;
+    if (!await regularFile(root, name)) return;
+    const file = join(root, name);
+    const hash = createHash(format).update('blob ' + (await stat(file)).size + '\0');
+    for await (const chunk of createReadStream(file)) hash.update(chunk);
+    if (hash.digest('hex') !== blobs.get(name)) return;
+  }
   let valid = true;
   return {
     add(path: string, bytes: Buffer) {

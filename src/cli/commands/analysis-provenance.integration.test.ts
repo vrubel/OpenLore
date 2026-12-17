@@ -167,6 +167,14 @@ it('certifies the bytes indexed for README even when Git hides local edits', () 
   analyze('--force');
   expect(fingerprint().cleanBuildCommit).toBeUndefined();
   expect(TextLineIndex.exists(output)).toBe(true);
+  rmSync(file);
+  expect(git('status', '--porcelain')).toBe('');
+  analyze('--force');
+  expect(fingerprint().cleanBuildCommit).toBeUndefined();
+  writeFileSync(file, Buffer.alloc(2_000_001, 0x61));
+  expect(git('status', '--porcelain')).toBe('');
+  analyze('--force');
+  expect(fingerprint().cleanBuildCommit).toBeUndefined();
   writeFileSync(file, 'shared words\n');
   analyze('--force');
   expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));

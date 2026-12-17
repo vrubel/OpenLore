@@ -38,7 +38,7 @@ import {
   ARTIFACT_LLM_CONTEXT,
 } from '../../constants.js';
 import { EdgeStore } from '../../core/services/edge-store.js';
-import { FileWalker } from '../../core/analyzer/file-walker.js';
+import { FileWalker, ROOT_IGNORE_FILES } from '../../core/analyzer/file-walker.js';
 import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
 import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vector-index.js';
 import { configuredEmbedder } from '../../core/analyzer/index-capabilities.js';
@@ -209,8 +209,11 @@ export const reindexCommand = new Command('reindex')
       // The full CLI text index covers all walked files, including README,
       // templates and manifests. Do not send those files through the graph.
       const walked = TextLineIndex.exists(outputPath) ? await FileWalker.pathFilter(rootPath) : null;
+      const rulesChanged = 'Root .gitignore or .openlore-ignore rules changed. Run "openlore analyze --force" to rebuild.';
+      if (walked && fp.ignoreRulesSha256 && walked.ignoreRulesSha256 !== fp.ignoreRulesSha256) throw new Error(rulesChanged);
       const textOnly = new Set<string>();
       const { changed, deleted, dirty } = await indexWorktreeDelta(rootPath, base, head, priorDirty, path => {
+        if (walked && !fp.ignoreRulesSha256 && ROOT_IGNORE_FILES.includes(path)) throw new Error(rulesChanged);
         if (isIndexable(path)) return true;
         if (!walked?.(path)) return false;
         textOnly.add(join(rootPath, path));

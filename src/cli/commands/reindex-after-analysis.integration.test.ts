@@ -77,9 +77,64 @@ it.each([true, false])('refreshes README text without adding it to the graph (gr
   await checkSearch('oldSymbol');
 });
 
+it('requires a full rebuild when root ignore rules hide or reveal an unchanged README', async () => {
+  const search = () => TextLineIndex.searchText(output, 'obsoletequartz', { filePath: 'README.md' });
+  const marker = join(output, 'reindex-state.json');
+  const rules = join(root, '.gitignore');
+  expect(update()).toMatchObject({ upToDate: true });
+  const before = readFileSync(marker, 'utf8');
+  writeFileSync(rules, '.openlore/\nREADME.md\n');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qam', 'hide README');
+  expect(update).toThrow(/openlore analyze --force/);
+  expect(readFileSync(marker, 'utf8')).toBe(before);
+  // The incoming search index may predate the rule digest. Its Git delta
+  // still proves that the rules changed, even if README was untouched.
+  const fingerprint = join(output, 'fingerprint.json');
+  const prior = JSON.parse(readFileSync(fingerprint, 'utf8'));
+  delete prior.ignoreRulesSha256;
+  writeFileSync(fingerprint, JSON.stringify(prior));
+  expect(update).toThrow(/openlore analyze --force/);
+  await graphOnly();
+  expect(update).toThrow(/openlore analyze --force/);
+  cli('analyze', '--force', '--no-embed');
+  expect(await search()).toHaveLength(0);
+
+  writeFileSync(rules, '.openlore/\n');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qam', 'show README');
+  await openloreAnalyze({ rootPath: root, force: true });
+  const pending = join(output, 'reindex-pending.json');
+  const retained = readFileSync(pending, 'utf8');
+  expect(update).toThrow(/openlore analyze --force/);
+  expect(readFileSync(pending, 'utf8')).toBe(retained);
+  cli('analyze', '--force', '--no-embed');
+  expect(await search()).toHaveLength(1);
+  expect(update()).toMatchObject({ upToDate: true });
+});
+
+it('keeps a deleted README pending across a rule change and accepts freshly built local ignore rules', async () => {
+  const rules = join(root, '.openlore-ignore');
+  writeFileSync(rules, 'README.md\n');
+  git('rm', '-q', 'README.md');
+  git('add', '.openlore-ignore');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'hide and delete README');
+  expect(update).toThrow(/openlore analyze --force/);
+  expect(existsSync(join(output, 'reindex-state.json'))).toBe(false);
+  writeFileSync(rules, '.openlore-ignore\nREADME.md\n');
+  cli('analyze', '--force', '--no-embed');
+  expect(await TextLineIndex.searchText(output, 'obsoletequartz')).toHaveLength(0);
+  expect(update()).toMatchObject({ upToDate: true });
+  git('update-index', '--assume-unchanged', '.openlore-ignore');
+  writeFileSync(rules, '.openlore-ignore\n');
+  expect(git('status', '--porcelain', '--', '.openlore-ignore').length).toBe(0);
+  expect(update).toThrow(/openlore analyze --force/);
+});
+
 it('replays text-only worktree edits, removals and size limits alongside source changes', async () => {
   const readme = join(root, 'README.md');
   const search = (term: string) => TextLineIndex.searchText(output, term);
+  writeFileSync(join(root, '.openlore-ignore'), 'skip.md\n');
+  git('add', '.openlore-ignore');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'exclude skip.md');
   writeFileSync(readme, '# transientopal\n');
   cli('analyze', '--force', '--no-embed');
   expect(await search('transientopal')).toHaveLength(1);
@@ -94,7 +149,6 @@ it('replays text-only worktree edits, removals and size limits alongside source 
   expect(await search('oversizedtopaz')).toHaveLength(0);
 
   git('restore', 'README.md');
-  writeFileSync(join(root, '.openlore-ignore'), 'skip.md\n');
   writeFileSync(join(root, 'skip.md'), 'skipzircon\n');
   writeFileSync(join(root, 'extra.txt'), 'onlycitrine\n');
   edit('newSymbol');
