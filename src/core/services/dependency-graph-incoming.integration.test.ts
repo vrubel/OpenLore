@@ -193,9 +193,18 @@ describe('incoming edges in a portable delta', () => {
     await update(root, ['lib.go']);
     expect(await links(root, 'main.go')).toEqual(expected);
 
-    // A matching filename and function name in another package are insufficient.
-    await writeFile(join(source, 'lib.go'), lib.replace('package main', 'package other'));
-    await update(source, ['lib.go']);
-    expect((await links(source, 'main.go')).calls).toEqual([]);
+    // An incomplete restoration is followed by an edit, not another add.
+    for (const interim of [lib.replace('package main', 'package other'), lib.replace('calculate', 'different')]) {
+      const checkout = await createRoot();
+      await cp(source, checkout, { recursive: true });
+      await writeFile(join(checkout, 'lib.go'), interim);
+      await update(checkout, ['lib.go']);
+      expect((await links(checkout, 'main.go')).calls).toEqual([]);
+      expect(await readFile(graphFile(checkout), 'utf8')).toContain('missingGoCalls');
+      await writeFile(join(checkout, 'lib.go'), lib);
+      await update(checkout, ['lib.go']);
+      expect(await links(checkout, 'main.go')).toEqual(expected);
+      expect(await readFile(graphFile(checkout), 'utf8')).not.toContain('missingGoCalls');
+    }
   });
 });
