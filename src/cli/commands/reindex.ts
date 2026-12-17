@@ -41,6 +41,7 @@ import { EdgeStore } from '../../core/services/edge-store.js';
 import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vector-index.js';
 import { configuredEmbedder } from '../../core/analyzer/index-capabilities.js';
 import { IndexUnavailable } from '../../core/analyzer/vector-store.js';
+import { computeProjectFingerprint } from '../../core/services/mcp-handlers/utils.js';
 import { McpWatcher, SOURCE_EXTENSIONS, HTML_EXTENSIONS, isIgnoredRelPath } from '../../core/services/mcp-watcher.js';
 import {
   isGitRepository,
@@ -205,6 +206,15 @@ export const reindexCommand = new Command('reindex')
       if (changed.length === 0 && deleted.length === 0) {
         if (blocker) {
           failVectorIndex(blocker.detail, false, { base, changed: 0, deleted: 0 });
+          return;
+        }
+        // The same Git tree can materialize different bytes on another machine
+        // (e.g. end-of-line filters). A clean Git status alone cannot attest a
+        // copied full analysis. Partial indexes intentionally use a newer basis.
+        if (!state?.incremental && fp.algorithm && fp.hash && fp.commit === head &&
+            fp.hash !== await computeProjectFingerprint(rootPath)) {
+          logger.error('The checkout differs from the saved source fingerprint despite a clean Git delta. Run "openlore analyze --force" locally.');
+          process.exitCode = 1;
           return;
         }
         if (jsonOnly) {

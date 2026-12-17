@@ -48,6 +48,17 @@ it('navigates and updates a relocated index like a clean build', async () => {
     utimesSync(join(receiver, 'entry.ts'), 1000, 1000);
     expect(await isCacheFresh(receiver)).toBe(true);
     expect(results(receiver, 'invoiceTotal')).toEqual(before);
+    // Git treats this checkout as clean even with different bytes.
+    git(receiver, 'config', 'core.autocrlf', 'true');
+    const entry = join(receiver, 'entry.ts');
+    rmSync(entry);
+    git(receiver, 'checkout-index', '-u', '--', 'entry.ts');
+    expect(readFileSync(entry, 'utf8')).toContain('\r\n');
+    expect(git(receiver, 'status', '--porcelain', '--', 'entry.ts').toString()).toBe('');
+    expect(update).toThrow(/analyze --force/);
+    git(receiver, 'config', 'core.autocrlf', 'false');
+    rmSync(entry);
+    git(receiver, 'checkout-index', '-u', '--', 'entry.ts');
     expect(update()).toMatchObject({ changed: 0, deleted: 0, upToDate: true });
     const ids = graph();
     writeFileSync(join(receiver, 'billing.ts'), 'export function invoiceDiscount(x: number) { return x * 3; }\n');

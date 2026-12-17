@@ -31,6 +31,7 @@ export async function readState(outputPath: string, name = REINDEX_STATE_FILE): 
 // A fresh full analysis supersedes any old reindex marker, even on the same commit.
 interface AnalysisBase {
   algorithm?: string;
+  hash?: string | null;
   commit?: string;
   computedAt?: string;
   dirty?: string[];
