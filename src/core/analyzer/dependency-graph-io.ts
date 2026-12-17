@@ -37,7 +37,8 @@ function relativeFile(path: string, root: string): string {
   }
   const name = posix.normalize(path);
   const rel = name.startsWith(root) ? name.slice(root.length) : name;
-  if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || /^(?:\/|[A-Za-z]:)/.test(rel)) {
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || rel.startsWith('/') ||
+      (sep === '\\' && /^[A-Za-z]:/.test(rel))) {
     throw new Error('Dependency graph contains a non-project file ID. Re-run openlore analyze --force.');
   }
   return rel;

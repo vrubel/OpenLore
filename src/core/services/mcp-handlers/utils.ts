@@ -541,7 +541,7 @@ async function walkForFingerprint(root: string, dir: string, out: string[]): Pro
  * Each UTF-8 line ends in LF, including the header for an empty source tree.
  * Default string sort compares UTF-16 code units independently of the locale.
  */
-export async function computeProjectFingerprint(rootDir: string): Promise<string> {
+export async function computeProjectFingerprint(rootDir: string, visit?: (path: string, stamp: string) => void): Promise<string> {
   const files: string[] = [];
   await walkForFingerprint(rootDir, '', files);
   const hash = createHash('sha256').update(FINGERPRINT_ALGORITHM + '\n');
@@ -550,7 +550,9 @@ export async function computeProjectFingerprint(rootDir: string): Promise<string
     for await (const bytes of createReadStream(readTarget(rootDir, path))) {
       content.update(bytes);
     }
-    hash.update(JSON.stringify([path, content.digest('hex')]) + '\n');
+    const line = JSON.stringify([path, content.digest('hex')]) + '\n';
+    hash.update(line);
+    if (visit) visit(path, createHash('sha256').update(line).digest('base64'));
   }
   return hash.digest('hex');
 }
@@ -560,9 +562,15 @@ export async function computeProjectFingerprint(rootDir: string): Promise<string
  * walking. Allow a full analysis to finish in that case, without certifying a
  * partial fingerprint. Perimeter refusals and storage errors still propagate.
  */
-export async function captureAnalysisFingerprint(root: string): Promise<string | null> {
+interface FullFingerprint { hash: string; sourceStamps: string[] }
+
+export async function captureAnalysisFingerprint(root: string): Promise<FullFingerprint | null> {
   try {
-    return await computeProjectFingerprint(root);
+    // Retain hashes of the path/content records, never an inventory of private
+    // names. The first incremental pass can validate the *unchanged* files too.
+    const sourceStamps: string[] = [];
+    const hash = await computeProjectFingerprint(root, (_, stamp) => sourceStamps.push(stamp));
+    return { hash, sourceStamps };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code && ['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(code)) return null;
@@ -583,14 +591,16 @@ async function captureBuildCommit(rootPath: string): Promise<string | null> {
 }
 
 /** Publish only after a full analysis. Incremental updates leave summaries unchanged. */
-export async function writeAnalysisFingerprint(root: string, outputPath: string, fileCount: number, hash: string | null): Promise<void> {
+export async function writeAnalysisFingerprint(root: string, outputPath: string, fileCount: number, value: FullFingerprint | string | null): Promise<void> {
+  const { hash, sourceStamps } = typeof value === 'string' || value === null
+    ? { hash: value, sourceStamps: undefined } : value;
   const commit = await captureBuildCommit(root);
   // A later checkout may have neither the local edits nor the untracked
   // modules we indexed. Git no longer lists them in the recipient's status.
   const dirty = commit ? await dirtyPaths(root).then(paths => paths.filter(fingerprintSource)).catch(() => null) : [];
   await writeFile(
     writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
-    JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, commit,
+    JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, sourceStamps, commit,
       computedAt: new Date().toISOString(), fileCount, ...(dirty?.length ? { dirty } : {}) })
   );
   // A full build also recovers from an interrupted or unreadable delta marker.

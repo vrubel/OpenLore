@@ -203,18 +203,28 @@ export const reindexCommand = new Command('reindex')
       const { changed, deleted, dirty } = await indexWorktreeDelta(rootPath, base, head,
         priorDirty, isIndexable);
 
+      // Git may report a clean checkout with different bytes after line-ending
+      // conversion. Check even when the recipient already edited a file.
+      let verifiedHash: string | undefined;
+      if (!state?.incremental && fp.algorithm && fp.hash) {
+        const untouched = new Set(fp.sourceStamps);
+        const delta = new Set(changed);
+        let incompatible = false;
+        verifiedHash = await computeProjectFingerprint(rootPath, (path, stamp) => {
+          if (fp.sourceStamps && isIndexable(path) && !delta.has(join(rootPath, path)) && !untouched.has(stamp)) {
+            incompatible = true;
+          }
+        });
+        if (incompatible || (!changed.length && !deleted.length && fp.commit === head && verifiedHash !== fp.hash)) {
+          logger.error('Source bytes outside the Git delta differ from the saved analysis. Run "openlore analyze --force" locally.');
+          process.exitCode = 1;
+          return;
+        }
+      }
+
       if (changed.length === 0 && deleted.length === 0) {
         if (blocker) {
           failVectorIndex(blocker.detail, false, { base, changed: 0, deleted: 0 });
-          return;
-        }
-        // The same Git tree can materialize different bytes on another machine
-        // (e.g. end-of-line filters). A clean Git status alone cannot attest a
-        // copied full analysis. Partial indexes intentionally use a newer basis.
-        if (!state?.incremental && fp.algorithm && fp.hash && fp.commit === head &&
-            fp.hash !== await computeProjectFingerprint(rootPath)) {
-          logger.error('The checkout differs from the saved source fingerprint despite a clean Git delta. Run "openlore analyze --force" locally.');
-          process.exitCode = 1;
           return;
         }
         if (jsonOnly) {
@@ -237,7 +247,7 @@ export const reindexCommand = new Command('reindex')
       }
 
       const watcher = new McpWatcher({ rootPath, outputPath, embed });
-      const applied = await watcher.reindexDelta({ changed, deleted });
+      const applied = await watcher.reindexDelta({ changed, deleted }, verifiedHash);
       const durationMs = Date.now() - startTime;
 
       // The semantic index refused part of the delta (or was blocked up front):

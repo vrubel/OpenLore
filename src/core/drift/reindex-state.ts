@@ -32,6 +32,7 @@ export async function readState(outputPath: string, name = REINDEX_STATE_FILE): 
 interface AnalysisBase {
   algorithm?: string;
   hash?: string | null;
+  sourceStamps?: string[];
   commit?: string;
   computedAt?: string;
   dirty?: string[];

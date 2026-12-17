@@ -80,7 +80,7 @@ describe('portable dependency graph', () => {
   });
 
   it.skipIf(sep === '\\')('keeps POSIX backslashes distinct from separators through encode and rebase', () => {
-    const names = ['src/a/b.ts', 'src/a\\b.ts', 'src/a\\b/file.ts'];
+    const names = ['src/a/b.ts', 'src/a\\b.ts', 'src/a\\b/file.ts', 'a:file.ts'];
     const source = resolve('original\\checkout');
     const ids = names.map(name => join(source, name));
     const graph = parseDependencyGraph(JSON.stringify({

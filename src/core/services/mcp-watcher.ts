@@ -484,7 +484,7 @@ export class McpWatcher {
     return true;
   }
 
-  async reindexDelta(delta: { changed?: string[]; deleted?: string[] }): Promise<{ changed: number; deleted: number }> {
+  async reindexDelta(delta: { changed?: string[]; deleted?: string[] }, verifiedHash?: string): Promise<{ changed: number; deleted: number }> {
     const deleted = delta.deleted ?? [];
     const changed = delta.changed ?? [];
     await rememberDelta(this.rootPath, this.resolveOutputPath(), [...deleted, ...changed]);
@@ -492,7 +492,7 @@ export class McpWatcher {
     this.vectorPublished = false;
     // Bind all search tables in this delta to the same source snapshot.
     // A full analysis has its own fingerprint and is deliberately not advanced.
-    let basis: Promise<string> | undefined;
+    let basis: Promise<string> | undefined = verifiedHash ? Promise.resolve(verifiedHash) : undefined;
     const opts = {
       strict: true, syncFlush: true,
       fingerprint: () => basis ??= computeProjectFingerprint(this.rootPath),

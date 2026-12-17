@@ -56,6 +56,9 @@ it('navigates and updates a relocated index like a clean build', async () => {
     expect(readFileSync(entry, 'utf8')).toContain('\r\n');
     expect(git(receiver, 'status', '--porcelain', '--', 'entry.ts').toString()).toBe('');
     expect(update).toThrow(/analyze --force/);
+    writeFileSync(join(receiver, 'local.ts'), 'export const local = 1;\n');
+    expect(update).toThrow(/analyze --force/);
+    rmSync(join(receiver, 'local.ts'));
     git(receiver, 'config', 'core.autocrlf', 'false');
     rmSync(entry);
     git(receiver, 'checkout-index', '-u', '--', 'entry.ts');
