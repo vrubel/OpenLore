@@ -22,6 +22,7 @@ import {
   isCacheFresh,
   computeProjectFingerprint,
   writeAnalysisFingerprint,
+  transferInputsDigest,
   loadMappingIndex,
   clearMappingCache,
   specsForFile,
@@ -373,6 +374,22 @@ describe('isCacheFresh', () => {
 
   afterEach(async () => {
     await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('binds offline reuse to effective analysis options and the checked out OpenSpec bytes', async () => {
+    const settings = ['nodejs', './openspec', 100000, [], []];
+    const a = join(tmpDir, 'a'), b = join(tmpDir, 'новое место');
+    const file = join('openspec', 'specs', 'billing', 'spec.md');
+    for (const root of [a, b]) {
+      await mkdir(join(root, 'openspec', 'specs', 'billing'), { recursive: true });
+      await writeFile(join(root, file), '# Test\n');
+    }
+    const digest = await transferInputsDigest(a, settings);
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(await transferInputsDigest(b, settings)).toEqual(digest);
+    expect(await transferInputsDigest(b, ['nodejs', './openspec', 2, [], []])).not.toEqual(digest);
+    await writeFile(join(b, file), 'version https://git-lfs.github.com/spec/v1\n');
+    expect(await transferInputsDigest(b, settings)).not.toEqual(digest);
   });
 
   it('returns false when llm-context.json does not exist', async () => {

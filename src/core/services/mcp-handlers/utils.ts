@@ -562,7 +562,35 @@ export async function computeProjectFingerprint(rootDir: string, visit?: (path: 
  * walking. Allow a full analysis to finish in that case, without certifying a
  * partial fingerprint. Perimeter refusals and storage errors still propagate.
  */
-interface FullFingerprint { hash: string; sourceStamps: string[] }
+interface FullFingerprint { hash: string; sourceStamps: string[]; inputsSha256?: string }
+
+/** Bind the optional offline transfer to the effective mapper options and
+ * OpenSpec bytes seen during analysis. This is independent of code freshness. */
+export async function transferInputsDigest(root: string, settings: unknown[]): Promise<string | undefined> {
+  const digest = createHash('sha256').update(JSON.stringify(settings) + '\n');
+  async function visit(dir: string): Promise<void> {
+    const entries = await readdir(readTarget(root, dir), { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+      if (dir === OPENSPEC_DIR && !['decisions', 'specs'].includes(entry.name)) continue;
+      const rel = dir + '/' + entry.name;
+      if (entry.isDirectory()) { await visit(rel); continue; }
+      if (!entry.isFile()) throw new Error('Non-regular OpenSpec input');
+      const content = createHash('sha256');
+      for await (const bytes of createReadStream(readTarget(root, rel))) content.update(bytes);
+      digest.update(JSON.stringify([rel, content.digest('hex')]) + '\n');
+    }
+  }
+  try {
+    const entries = await readdir(readTarget(root, '.'), { withFileTypes: true });
+    const spec = entries.find(entry => entry.name === OPENSPEC_DIR);
+    if (spec && !spec.isDirectory()) return undefined;
+    if (spec) await visit(OPENSPEC_DIR);
+    return digest.digest('hex');
+  } catch {
+    // A local analysis can still be useful without a transferable snapshot.
+    return undefined;
+  }
+}
 
 export async function captureAnalysisFingerprint(root: string): Promise<FullFingerprint | null> {
   try {
@@ -606,6 +634,7 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
   await writeFile(
     writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
     JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, recordsSha256, commit,
+      inputsSha256: value && typeof value !== 'string' ? value.inputsSha256 : undefined,
       computedAt: new Date().toISOString(), fileCount })
   );
   // A full build also recovers from an interrupted or unreadable delta marker.

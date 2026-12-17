@@ -25,7 +25,7 @@ import {
   OPENLORE_ANALYSIS_REL_PATH,
   OPENLORE_CONFIG_REL_PATH,
 } from '../../constants.js';
-import { captureAnalysisFingerprint, isCacheFresh, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
+import { captureAnalysisFingerprint, isCacheFresh, transferInputsDigest, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
 import { writeUnderApprovedDir } from '../../core/services/write-target.js';
 import type { AnalyzeOptions, OpenLoreConfig } from '../../types/index.js';
 import { readOpenLoreConfig } from '../../core/services/config-manager.js';
@@ -148,6 +148,11 @@ export async function runAnalysis(
   logger.analysis('Scanning directory structure...');
   // Read the basis before replacing any artifacts. A later edit invalidates it.
   const fingerprintHash = await captureAnalysisFingerprint(rootPath);
+  if (fingerprintHash && openloreConfig) {
+    fingerprintHash.inputsSha256 = await transferInputsDigest(rootPath, [
+      openloreConfig.projectType, openloreConfig.openspecPath, options.maxFiles, mergedInclude, mergedExclude,
+    ]);
+  }
 
   const mapper = new RepositoryMapper(rootPath, {
     maxFiles: options.maxFiles,
@@ -164,6 +169,7 @@ export async function runAnalysis(
   // signal of its own. Silence here reads as "the whole repository was analysed",
   // when in fact everything past the cutoff is missing from every artifact.
   if (repoMap.summary.analyzedFiles >= options.maxFiles) {
+    if (fingerprintHash) delete fingerprintHash.inputsSha256;
     logger.warning(
       `Stopped at the ${options.maxFiles}-file cap: this analysis is a PARTIAL slice, cut off in ` +
       `traversal order, not a view of the whole repository. Raise --max-files (or analysis.maxFiles ` +
