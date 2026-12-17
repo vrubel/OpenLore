@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import { ARTIFACT_FINGERPRINT } from '../../constants.js';
@@ -57,7 +58,7 @@ export async function writeState(outputPath: string, name: string, state: Omit<R
 // Retain all touched paths until a successful Git catch-up. Watcher events can
 // outlive their working-tree changes, as can the first writes of a failed batch.
 export async function rememberDelta(root: string, outputPath: string, paths: string[]): Promise<void> {
-  if (!paths.length) return;
+  if (!paths.length || !existsSync(outputPath)) return;
   const fp = await analysisBase(outputPath);
   const pending = await readState(outputPath, PENDING_FILE);
   const dirty = new Set(pending?.analysis === fp.computedAt ? pending?.dirty : []);
