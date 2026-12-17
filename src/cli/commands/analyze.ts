@@ -981,7 +981,10 @@ async function runTextLineIndexing(rootPath: string, outputPath: string, analysi
     const files: { filePath: string; content: string }[] = [];
     await Promise.all(
       walk.files.map(async (f) => {
-        if (f.size > TEXT_INDEX_MAX_FILE_BYTES) return;
+        if (f.size > TEXT_INDEX_MAX_FILE_BYTES) {
+          proof?.oversized(f.path);
+          return;
+        }
         try {
           const bytes = await read(f.absolutePath);
           files.push({ filePath: f.path, content: bytes.toString('utf8') });

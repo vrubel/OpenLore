@@ -179,3 +179,12 @@ it('certifies the bytes indexed for README even when Git hides local edits', () 
   analyze('--force');
   expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
 });
+
+it('binds the size cutoff for a tracked text file without indexing its lines', () => {
+  writeFileSync(join(root, 'bulk.md'), 'abcde\n'.repeat(340_000));
+  save();
+  analyze('--force');
+  expect(json('text-sources.json')).toContain('bulk.md');
+  expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
+  expect(TextLineIndex.exists(output)).toBe(true);
+});

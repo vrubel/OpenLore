@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
-import { regularFile } from './index-worktree.js';
 import { promisify } from 'node:util';
+import { regularFile } from './index-worktree.js';
 
 // status can hide assume-unchanged, skip-worktree or filtered content. Compare
 // the actual buffers passed to the line index with the blobs of one Git tree.
@@ -36,6 +36,13 @@ export async function textInputProof(root: string, commit: string) {
   }
   let valid = true;
   return {
+    // A clean checkout can cross the limit after LF/CRLF or LFS conversion.
+    // Bind the decision, not the contents of files excluded by size.
+    oversized(path: string) {
+      const name = path.split(sep).join('/');
+      if (!blobs.has(name) || hashes.has(name)) { valid = false; return; }
+      hashes.set(name, 'over-limit');
+    },
     add(path: string, bytes: Buffer) {
       if (!valid) return;
       const name = path.split(sep).join('/');
