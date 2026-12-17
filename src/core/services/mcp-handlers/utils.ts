@@ -9,6 +9,7 @@ import { extname, join, resolve, sep } from 'node:path';
 import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
 import { EdgeStore } from '../edge-store.js';
+import { dirtyPaths } from '../../drift/index-worktree.js';
 import { ARTIFACT_FINGERPRINT, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
 
 /** LLMContext with optional SQLite edge store attached (present when call-graph.db exists). */
@@ -503,8 +504,12 @@ const FINGERPRINT_SKIP_DIRS = new Set([
 const FINGERPRINT_SOURCE_EXTS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
   '.py', '.go', '.rs', '.rb', '.java', '.kt', '.swift',
-  '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cs',
+  '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cs', '.php',
 ]);
+
+function fingerprintSource(path: string): boolean {
+  return FINGERPRINT_SOURCE_EXTS.has(extname(path)) || /\.html?$/i.test(path);
+}
 
 const FINGERPRINT_ALGORITHM = 'sha256-path-content-v1';
 
@@ -525,7 +530,7 @@ async function walkForFingerprint(root: string, dir: string, out: string[]): Pro
       if (!FINGERPRINT_SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.openlore')) {
         await walkForFingerprint(root, path, out);
       }
-    } else if (entry.isFile() && FINGERPRINT_SOURCE_EXTS.has(extname(entry.name))) {
+    } else if (entry.isFile() && fingerprintSource(entry.name)) {
       out.push(path);
     }
   }
@@ -580,9 +585,13 @@ async function captureBuildCommit(rootPath: string): Promise<string | null> {
 /** Publish only after a full analysis. Incremental updates leave summaries unchanged. */
 export async function writeAnalysisFingerprint(root: string, outputPath: string, fileCount: number, hash: string | null): Promise<void> {
   const commit = await captureBuildCommit(root);
+  // A later checkout may have neither the local edits nor the untracked
+  // modules we indexed. Git no longer lists them in the recipient's status.
+  const dirty = commit ? await dirtyPaths(root).then(paths => paths.filter(fingerprintSource)).catch(() => null) : [];
   await writeFile(
     writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
-    JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash, commit, computedAt: new Date().toISOString(), fileCount })
+    JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, commit,
+      computedAt: new Date().toISOString(), fileCount, ...(dirty?.length ? { dirty } : {}) })
   );
 }
 
@@ -593,6 +602,15 @@ export async function isCacheFresh(directory: string, outputPath?: string): Prom
     : openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_FINGERPRINT);
   try {
     const stored = JSON.parse(await readFile(fingerprintPath, 'utf-8'));
+    const directoryPath = outputPath ?? openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR);
+    for (const name of ['reindex-pending.json', 'reindex-state.json']) {
+      try {
+        const state = JSON.parse(await readFile(readTarget(directoryPath, name), 'utf8'));
+        if (state.analysis === stored.computedAt && state.incremental) return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      }
+    }
     return stored?.algorithm === FINGERPRINT_ALGORITHM &&
       typeof stored.hash === 'string' && stored.hash === await computeProjectFingerprint(directory);
   } catch {
