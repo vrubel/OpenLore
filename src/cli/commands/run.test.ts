@@ -21,7 +21,6 @@ vi.mock('../../utils/logger.js', () => ({
     inference: vi.fn(),
     blank: vi.fn(),
     debug: vi.fn(),
-    discovery: vi.fn(),
     listItem: vi.fn(),
   },
 }));
