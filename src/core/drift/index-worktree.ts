@@ -16,9 +16,15 @@ export async function dirtyPaths(root: string): Promise<string[]> {
   return entries.map(line => line.slice(3)).filter(name => !name.startsWith('.openlore/'));
 }
 
+function safeRelativeName(rel: string): boolean {
+  return typeof rel === 'string' && !rel.includes('\0') && !(sep === '\\' && rel.includes('\\')) &&
+    !parse(rel).root && !rel.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git');
+}
+
 // A persisted marker can come from another checkout. Never follow its symlinks
 // or let a path from that document escape the local repository.
 async function regularFile(root: string, rel: string): Promise<boolean> {
+  if (!safeRelativeName(rel)) return false;
   let current = root;
   const parts = rel.split('/');
   for (const [i, part] of parts.entries()) {
@@ -53,8 +59,7 @@ export async function indexWorktreeDelta(
   // A formerly dirty file may have been restored or an untracked file removed.
   // Such paths disappear from git status but are still present in the index.
   for (const rel of new Set([...committed, ...dirty, ...previous])) {
-    if (typeof rel !== 'string' || rel.includes('\0') || (sep === '\\' && rel.includes('\\')) || parse(rel).root ||
-        rel.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git') || !include(rel)) continue;
+    if (!safeRelativeName(rel) || !include(rel)) continue;
     const group = (!visible || visible.has(rel)) && await regularFile(root, rel) ? changed : deleted;
     group.push(join(root, rel));
   }
