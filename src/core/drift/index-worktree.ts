@@ -42,13 +42,17 @@ export async function regularFile(root: string, rel: string): Promise<boolean> {
   return false;
 }
 
+export async function committedPaths(root: string, base: string, head: string | null): Promise<string[]> {
+  if (!head || base === head) return [];
+  return names(root, ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', '--end-of-options', base, head, '--']);
+}
+
 export async function indexWorktreeDelta(
   root: string, base: string, head: string | null, previous: string[], include: (path: string) => boolean,
 ): Promise<{ changed: string[]; deleted: string[]; dirty: string[] }> {
   // Compare the two trees directly, including after switching branches. A
   // merge-base diff misses files present only in the old checkout.
-  const committed = !head || base === head ? [] : await names(root,
-    ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, head, '--']);
+  const committed = await committedPaths(root, base, head);
   const dirty = (await dirtyPaths(root)).filter(include);
   const changed: string[] = [], deleted: string[] = [];
   // A marker can also mention a now-ignored file. Only allow current Git entries

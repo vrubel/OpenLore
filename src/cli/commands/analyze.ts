@@ -26,6 +26,7 @@ import {
   OPENLORE_CONFIG_REL_PATH,
 } from '../../constants.js';
 import { captureAnalysisFingerprint, isCacheFresh, transferInputsDigest, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
+import { clearDelta } from '../../core/drift/reindex-state.js';
 import { writeUnderApprovedDir } from '../../core/services/write-target.js';
 import type { AnalyzeOptions, OpenLoreConfig } from '../../types/index.js';
 import { readOpenLoreConfig } from '../../core/services/config-manager.js';
@@ -874,7 +875,12 @@ async function runEmbedStep(
     const sigs = llmContext!.signatures ?? [];
 
     if (!cg || cg.nodes.length === 0) {
-      console.log('    ⚠ No call graph data — function index skipped');
+      if (VectorIndex.exists(outputPath)) {
+        // A project can lose its last function. Retire the previous generation.
+        await VectorIndex.build(outputPath, [], sigs, new Set(), new Set(), null, undefined, false, analysisFingerprint);
+      } else {
+        console.log('    ⚠ No call graph data — function index skipped');
+      }
     } else {
       const hubIds = new Set(cg.hubFunctions.map(f => f.id));
       const entryIds = new Set(cg.entryPoints.map(f => f.id));
@@ -925,7 +931,7 @@ async function runEmbedStep(
     // Build the literal-text line index (BM25-only, separate from the symbol
     // index) so literal strings in markup/text — UI copy, error messages — are
     // findable even when they extract no symbols. Non-fatal.
-    await runTextLineIndexing(rootPath, outputPath, analysisFingerprint);
+    if (await runTextLineIndexing(rootPath, outputPath, analysisFingerprint)) await clearDelta(outputPath);
 
     // Also index specs if they exist
     await runSpecIndexing(rootPath, outputPath, openloreConfig, keywordOnly, analysisFingerprint);
@@ -948,7 +954,7 @@ const TEXT_INDEX_MAX_FILE_BYTES = 2_000_000;
  * each file, and indexes its non-blank lines. Non-fatal: a failure here never
  * breaks `analyze`.
  */
-async function runTextLineIndexing(rootPath: string, outputPath: string, analysisFingerprint: string | null): Promise<void> {
+async function runTextLineIndexing(rootPath: string, outputPath: string, analysisFingerprint: string | null): Promise<boolean> {
   try {
     const { FileWalker } = await import('../../core/analyzer/file-walker.js');
     const { TextLineIndex } = await import('../../core/analyzer/text-line-index.js');
@@ -970,8 +976,10 @@ async function runTextLineIndexing(rootPath: string, outputPath: string, analysi
     const { lines, files: indexedFiles } = await TextLineIndex.build(outputPath, files, analysisFingerprint);
     console.log(`    ✓ Text line index built (${lines} lines across ${indexedFiles} files)`);
     console.log(`    → ${displayPathArg(rootPath, outputPath)}text-line-index/`);
+    return true;
   } catch (err) {
     console.log(`    ⚠ Text line index skipped: ${(err as Error).message}`);
+    return false;
   }
 }
 

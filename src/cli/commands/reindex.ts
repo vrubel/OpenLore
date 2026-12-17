@@ -186,9 +186,13 @@ export const reindexCommand = new Command('reindex')
       const saved = await readState(outputPath);
       const state = saved?.analysis === fp.computedAt || (!fp.algorithm && !saved?.analysis) ? saved : null;
       const pending = await readState(outputPath, PENDING_FILE);
+      if (pending?.searchRebuildRequired) {
+        throw new Error('The saved search baseline could not be recovered. Run "openlore analyze --force" to rebuild.');
+      }
       const priorDirty = [
         ...(state?.dirty ?? fp.dirty ?? []),
-        ...(pending?.analysis === fp.computedAt ? pending?.dirty ?? [] : []),
+        // A crash can separate the pending write from the new fingerprint.
+        ...(pending?.dirty ?? []),
       ];
       const baseRef = options.since ?? state?.baseRef ?? fp.commit ?? 'HEAD';
       const baseSource = options.since ? '--since' : state ? 'last reindex' : fp.commit ? 'analyze commit' : 'working tree';

@@ -4,11 +4,12 @@
 
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
 import { EdgeStore } from '../edge-store.js';
+import { carrySearchDelta } from '../../drift/reindex-state.js';
 import { dirtyPaths } from '../../drift/index-worktree.js';
 import { ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
 
@@ -630,17 +631,15 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
   // The sidecar is for Git catch-up only. Bind it to this exact analysis.
   const records = JSON.stringify({ sourceStamps, dirty: dirty ?? [] });
   const recordsSha256 = createHash('sha256').update(records).digest('hex');
+  const computedAt = new Date().toISOString();
+  await carrySearchDelta(outputPath, root, { commit, computedAt, dirty, hash });
   await writeFile(writeUnderApprovedDir(outputPath, ARTIFACT_SOURCE_STAMPS), records);
   await writeFile(
     writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
     JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, recordsSha256, commit,
       inputsSha256: value && typeof value !== 'string' ? value.inputsSha256 : undefined,
-      computedAt: new Date().toISOString(), fileCount })
+      computedAt, fileCount })
   );
-  // A full build also recovers from an interrupted or unreadable delta marker.
-  for (const name of ['reindex-pending.json', 'reindex-state.json']) {
-    await rm(writeUnderApprovedDir(outputPath, name), { force: true });
-  }
 }
 
 /** A legacy, partial or missing fingerprint permits a normal rebuild on a cache miss. */

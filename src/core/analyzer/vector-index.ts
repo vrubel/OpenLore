@@ -330,7 +330,7 @@ export class VectorIndex {
     incremental = false,
     analysisFingerprint: string | null = null,
   ): Promise<{ embedded: number; reused: number; total: number; hasEmbeddings: boolean }> {
-    if (nodes.length === 0) {
+    if (nodes.length === 0 && (embedSvc || !VectorIndex.exists(outputDir))) {
       throw new Error('No functions to index');
     }
 
@@ -636,7 +636,8 @@ export class VectorIndex {
     } else {
       // A keyword-only index stays keyword-only.
       records = [...survivors, ...candidates].map(row => {
-        const { vector: _vector, ...text } = row as VectorRecord;
+        const text: Partial<VectorRecord> = { ...row };
+        delete text.vector;
         return text as VectorRecord;
       });
     }

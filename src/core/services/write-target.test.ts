@@ -87,6 +87,7 @@ function isReadOnlyDbOpen(src: string, at: number): boolean {
  */
 const PERIMETER_GATED = new Set([
   'core/services/write-target.ts',
+  'core/drift/reindex-state.ts',
   'core/services/edge-store-access.ts',
   'core/services/telemetry.ts',
   'core/services/mcp-handlers/utils.ts',
@@ -357,8 +358,8 @@ const DERIVATION_EXCEPTIONS: Record<string, { sites: number; why: string }> = {
       'spawn or delegate to a daemon, so that body never executes behind this boundary.',
   },
   'core/services/mcp-watcher.ts': {
-    sites: 4,
-    why: 'One string COMPARISON (usesStandardLayout), not a path that is opened, plus three ' +
+    sites: 3,
+    why: 'One string COMPARISON (usesStandardLayout), not a path that is opened, plus two ' +
       '`configPath:` strings stamped into artifact headers. The watcher derives its real target ' +
       'through ensureWriteDir, once per cycle.',
   },
