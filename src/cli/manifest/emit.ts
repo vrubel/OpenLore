@@ -111,7 +111,7 @@ function loadExportsByFile(analysisDir: string): Map<string, ExportEntry[]> {
   try {
     const data = JSON.parse(readFileSync(file, 'utf-8')) as { nodes?: DependencyGraphNode[] };
     for (const node of data.nodes ?? []) {
-      const path = node.file?.path;
+      const path = node.file?.path?.replace(/\\/g, '/');
       if (path && Array.isArray(node.exports)) map.set(path, node.exports);
     }
   } catch {

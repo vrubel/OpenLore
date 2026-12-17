@@ -47,6 +47,8 @@ import {
   OPENLORE_CONFIG_REL_PATH,
 } from '../../constants.js';
 import { stringifyArtifact } from '../analyzer/artifact-json.js';
+import { encodeDependencyGraph, parseDependencyGraph, refreshGraphCounts } from '../analyzer/dependency-graph-io.js';
+import type { DependencyGraphResult, DependencyNode } from '../analyzer/dependency-graph.js';
 import { attachCallGraphFromStore } from './call-graph-loader.js';
 import { ensureWriteDir } from './write-target.js';
 
@@ -919,89 +921,67 @@ export class McpWatcher {
    * in/out-degree. HTTP- and call-graph-synthesized edges are preserved (the
    * watcher does not rebuild them). Global metrics (pageRank, betweenness,
    * clusters) are O(graph) and deliberately left to the next full `analyze`.
-   * No-op when no dependency graph exists. Never throws into the batch loop.
+   * No-op when no dependency graph exists. Never throws into the watch loop.
    */
-  private async updateDependencyGraph(changedFiles: ChangedFile[]): Promise<void> {
+  private async updateDependencyGraph(changedFiles: ChangedFile[], strict = false): Promise<void> {
+    await this.patchDependencyGraph(strict, async (graph) => {
+      const { ImportExportParser } = await import('../analyzer/import-parser.js');
+      const { computeFileImportEdges } = await import('../analyzer/dependency-graph.js');
+      const parser = new ImportExportParser();
+      const analyses = await parser.parseFiles(changedFiles.map(f => join(this.rootPath, f.rel)));
+      const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+
+      // Register the entire batch before resolving imports. A renamed/new file
+      // can be a dependency of a file listed earlier in the same Git delta.
+      for (const [abs, analysis] of analyses) {
+        const node = nodes.get(abs);
+        if (node) {
+          node.exports = analysis.exports;
+          continue;
+        }
+        // As before, newly watched files acquire full scoring on the next analyze.
+        graph.nodes.push({
+          id: abs,
+          file: { path: relative(this.rootPath, abs), absolutePath: abs } as DependencyNode['file'],
+          exports: analysis.exports,
+          metrics: { inDegree: 0, outDegree: 0, betweenness: 0, pageRank: 0 },
+        });
+      }
+
+      const fileSet = new Set(graph.nodes.map(n => n.id));
+      graph.edges = graph.edges.filter(e => !analyses.has(e.source) || e.httpEdge || e.isCallEdge);
+      for (const [abs, analysis] of analyses) {
+        graph.edges.push(...await computeFileImportEdges(abs, analysis, fileSet, this.rootPath));
+      }
+      return analyses.size > 0;
+    });
+  }
+
+  /** Share the same rebase and atomic persistence for adds, edits and deletes. */
+  private async patchDependencyGraph(
+    strict: boolean,
+    patch: (graph: DependencyGraphResult) => boolean | Promise<boolean>,
+  ): Promise<void> {
     const graphPath = join(this.outputPath, ARTIFACT_DEPENDENCY_GRAPH);
     try {
       let raw: string;
       try {
         raw = await readFile(graphPath, 'utf-8');
-      } catch {
-        return; // no dependency graph yet — nothing to keep fresh
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return; // optional artifact
+        throw err;
       }
-      // Narrow view for the fields we touch. We MUTATE the parsed object in place
-      // and re-serialize it, so untyped node fields not modeled here (file,
-      // exports, cluster, metrics.pageRank/betweenness) survive the round-trip.
-      const graph = JSON.parse(raw) as {
-        nodes: Array<{ id: string; file?: { path: string; absolutePath: string }; exports?: unknown[]; metrics?: Record<string, number> }>;
-        edges: Array<{ source: string; target: string; httpEdge?: unknown; isCallEdge?: boolean }>;
-      };
-      if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) return;
-
-      const { ImportExportParser } = await import('../analyzer/import-parser.js');
-      const { computeFileImportEdges } = await import('../analyzer/dependency-graph.js');
-      const fileSet = new Set(graph.nodes.map((n) => n.id)); // absolute paths
-      const parser = new ImportExportParser();
-      let changed = false;
-
-      for (const f of changedFiles) {
-        const abs = join(this.rootPath, f.rel);
-        let analysis;
-        try {
-          analysis = await parser.parseFile(abs);
-        } catch {
-          continue;
-        }
-        if (!fileSet.has(abs)) {
-          // New file (watch 'add'): create a node so its OUTGOING imports are
-          // tracked. Added AFTER a successful parse so a parse failure can't leave
-          // a bogus edgeless node. Incoming edges (importers of this file) refresh
-          // when those importers are next touched, or on the next full analyze.
-          graph.nodes.push({ id: abs, file: { path: f.rel, absolutePath: abs }, exports: [], metrics: { inDegree: 0, outDegree: 0 } });
-          fileSet.add(abs);
-        }
-        const newEdges = await computeFileImportEdges(abs, analysis, fileSet, this.rootPath);
-        // Drop this file's previous IMPORT edges (keep HTTP / call-synthesized
-        // edges, which the watcher does not rebuild), then splice in the fresh set.
-        graph.edges = graph.edges.filter(
-          (e) => e.source !== abs || e.httpEdge !== undefined || e.isCallEdge === true,
-        );
-        graph.edges.push(...(newEdges as typeof graph.edges));
-        changed = true;
-      }
-      if (!changed) return;
-
-      // Recompute file-level in/out degree from the patched edge set (cheap).
-      const out = new Map<string, Set<string>>();
-      const inn = new Map<string, Set<string>>();
-      for (const n of graph.nodes) {
-        out.set(n.id, new Set());
-        inn.set(n.id, new Set());
-      }
-      for (const e of graph.edges) {
-        out.get(e.source)?.add(e.target);
-        inn.get(e.target)?.add(e.source);
-      }
-      for (const n of graph.nodes) {
-        if (!n.metrics) n.metrics = {};
-        n.metrics.outDegree = out.get(n.id)?.size ?? 0;
-        n.metrics.inDegree = inn.get(n.id)?.size ?? 0;
-      }
-
-      // Atomic write (tmp + rename) so a concurrent MCP read never sees a torn
-      // JSON — matching the watcher's "readers never see a torn graph" invariant.
+      const graph = parseDependencyGraph(raw, this.rootPath);
+      if (!await patch(graph)) return;
+      const stored = encodeDependencyGraph(graph, this.rootPath);
+      refreshGraphCounts(stored);
       const tmp = `${graphPath}.${process.pid}.tmp`;
-      await writeFile(tmp, stringifyArtifact(graph, ARTIFACT_DEPENDENCY_GRAPH, {
+      await writeFile(tmp, stringifyArtifact(stored, ARTIFACT_DEPENDENCY_GRAPH, {
         configPath: join(this.rootPath, OPENLORE_CONFIG_REL_PATH),
       }));
       await rename(tmp, graphPath);
-      if (this.debug) {
-        process.stderr.write(
-          `[mcp-watcher] dependency graph: patched import edges for ${changedFiles.length} file(s)\n`,
-        );
-      }
     } catch (err) {
+      if (strict) throw err;
       process.stderr.write(`[mcp-watcher] dependency-graph error: ${(err as Error).message}\n`);
     }
   }
@@ -1091,46 +1071,15 @@ export class McpWatcher {
    * Remove deleted files' nodes and any edge referencing them from
    * dependency-graph.json, recompute degrees, and persist atomically.
    */
-  private async removeFromDependencyGraph(absPaths: string[]): Promise<void> {
-    const graphPath = join(this.outputPath, ARTIFACT_DEPENDENCY_GRAPH);
-    try {
-      let raw: string;
-      try {
-        raw = await readFile(graphPath, 'utf-8');
-      } catch {
-        return;
-      }
-      const graph = JSON.parse(raw) as {
-        nodes: Array<{ id: string; metrics?: Record<string, number> }>;
-        edges: Array<{ source: string; target: string }>;
-      };
-      if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) return;
-
+  private async removeFromDependencyGraph(absPaths: string[], strict = false): Promise<void> {
+    await this.patchDependencyGraph(strict, (graph) => {
       const removed = new Set(absPaths);
-      const nodesBefore = graph.nodes.length;
-      graph.nodes = graph.nodes.filter((n) => !removed.has(n.id));
-      const edgesBefore = graph.edges.length;
-      graph.edges = graph.edges.filter((e) => !removed.has(e.source) && !removed.has(e.target));
-      if (graph.nodes.length === nodesBefore && graph.edges.length === edgesBefore) return;
-
-      const out = new Map<string, Set<string>>();
-      const inn = new Map<string, Set<string>>();
-      for (const n of graph.nodes) { out.set(n.id, new Set()); inn.set(n.id, new Set()); }
-      for (const e of graph.edges) { out.get(e.source)?.add(e.target); inn.get(e.target)?.add(e.source); }
-      for (const n of graph.nodes) {
-        if (!n.metrics) n.metrics = {};
-        n.metrics.outDegree = out.get(n.id)?.size ?? 0;
-        n.metrics.inDegree = inn.get(n.id)?.size ?? 0;
-      }
-
-      const tmp = `${graphPath}.${process.pid}.tmp`;
-      await writeFile(tmp, stringifyArtifact(graph, ARTIFACT_DEPENDENCY_GRAPH, {
-        configPath: join(this.rootPath, OPENLORE_CONFIG_REL_PATH),
-      }));
-      await rename(tmp, graphPath);
-    } catch (err) {
-      process.stderr.write(`[mcp-watcher] delete (dep-graph) error: ${(err as Error).message}\n`);
-    }
+      const before = graph.nodes.length;
+      // Encoding keeps only references to live nodes, including non-import
+      // edges, cluster members, rankings, and cycles.
+      graph.nodes = graph.nodes.filter(n => !removed.has(n.id));
+      return graph.nodes.length !== before;
+    });
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────────────

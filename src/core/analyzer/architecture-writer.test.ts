@@ -190,6 +190,15 @@ describe('buildArchitectureOverview', () => {
     expect(overview.summary.cycles).toBe(2);
   });
 
+  it('matches native Windows cluster paths with portable entry point paths', () => {
+    const graph = makeDepGraph({
+      clusters: [makeCluster({ id: 'c1', files: ['C:\\work\\src\\main.ts'] })],
+    });
+    const ctx = makeCtx(makeCallGraph([makeFn('main', 'src/main.ts')]));
+    const overview = buildArchitectureOverview(graph, ctx, 'C:\\work');
+    expect(overview.clusters[0].keyFiles).toEqual(['src/main.ts']);
+  });
+
   it('normalizes absolute file paths in clusters to relative', () => {
     const graph = makeDepGraph({
       clusters: [makeCluster({ id: 'c1', name: 'Core', files: [`${ROOT}/src/index.ts`, `${ROOT}/src/util.ts`] })],

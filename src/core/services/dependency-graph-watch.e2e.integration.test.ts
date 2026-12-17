@@ -10,7 +10,7 @@
  * asset reference.
  */
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runAnalysis } from '../../cli/commands/analyze.js';
@@ -33,6 +33,52 @@ describe('E2E: dependency graph stays live in watch mode', () => {
     for (const d of dirs) await rm(d, { recursive: true, force: true });
     dirs.length = 0;
   });
+
+  it('rebases a copied index before an edit, rename and add in a single reindex delta', async () => {
+    const source = await mkdtemp(join(tmpdir(), 'ol-graph-source-'));
+    const root = await mkdtemp(join(tmpdir(), 'ol-graph-receiver-'));
+    dirs.push(source, root);
+    const out = join('.openlore', 'analysis');
+    const artifact = join(out, 'dependency-graph.json');
+    await mkdir(join(source, 'src'));
+    await writeFile(join(source, 'src', 'a.ts'), "import { b } from './b';\nexport const a = b;\n");
+    await writeFile(join(source, 'src', 'b.ts'), 'export const b = 1;\n');
+    await writeFile(join(source, 'src', 'keep.ts'), "import { a } from './a';\nexport const keep = a;\n");
+    await runAnalysis(source, join(source, out), { maxFiles: 100, include: [], exclude: [] });
+
+    const original = await readFile(join(source, artifact), 'utf-8');
+    expect(original).not.toContain(source);
+    expect(original).not.toContain('absolutePath');
+    await cp(source, root, { recursive: true });
+    expect(importTargets(await handleGetFileDependencies(root, 'src\\a.ts'))).toEqual(['src/b.ts']);
+    expect(await readFile(join(root, artifact), 'utf-8')).toBe(original);
+
+    const a = join(root, 'src', 'a.ts');
+    const b = join(root, 'src', 'b.ts');
+    const moved = join(root, 'src', 'moved.ts');
+    const added = join(root, 'src', 'added.ts');
+    await rename(b, moved);
+    await writeFile(a, "import { b } from './moved';\nexport const a = b;\n");
+    await writeFile(moved, "import { value } from './added';\nexport const b = value;\n");
+    await writeFile(added, 'export const value = 42;\n');
+    const watcher = new McpWatcher({ rootPath: root, outputPath: join(root, out), embed: false });
+    await watcher.reindexDelta({ changed: [a, moved, added], deleted: [b] });
+
+    const updated = await readFile(join(root, artifact), 'utf-8');
+    expect(updated).not.toContain(source);
+    expect(updated).not.toContain(root);
+    expect(updated).not.toContain('absolutePath');
+    expect(updated).not.toContain('src/b.ts');
+    const data = JSON.parse(updated);
+    expect(data.nodes.map((n: { id: string }) => n.id).sort()).toEqual([
+      'src/a.ts', 'src/added.ts', 'src/keep.ts', 'src/moved.ts',
+    ]);
+    expect(data.statistics).toMatchObject({ nodeCount: 4, edgeCount: 3 });
+    expect(importTargets(await handleGetFileDependencies(root, a))).toEqual(['src/moved.ts']);
+    expect(importTargets(await handleGetFileDependencies(root, 'src/moved.ts'))).toEqual(['src/added.ts']);
+    expect(importTargets(await handleGetFileDependencies(root, 'src/keep.ts'))).toEqual(['src/a.ts']);
+    expect(await readFile(join(source, artifact), 'utf-8')).toBe(original);
+  }, 30_000);
 
   it('reflects a re-pointed import through analyze → watch → get_file_dependencies', async () => {
     const root = await mkdtemp(join(tmpdir(), 'ol-depwatch-e2e-'));

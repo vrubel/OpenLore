@@ -40,6 +40,7 @@ import { type Reversal, collectReversals, fileScope, supersededDecisionIds } fro
 import { getSourceRoots, moduleFromPath } from './epistemic-lease.js';
 import { readHotspotArtifact, hotspotsForModules } from './behavioral-hotspots.js';
 import { openloreReadTarget } from '../write-target.js';
+import { parseDependencyGraph } from '../../analyzer/dependency-graph-io.js';
 import { configuredEmbedder, searchWithStatus, type IndexCapability } from '../../analyzer/index-capabilities.js';
 
 // ============================================================================
@@ -625,7 +626,7 @@ export async function handleOrient(
     if (rules.rules.length > 0 && relevantFiles.length > 0) {
       const depRaw = await readFile(join(outputDir, 'dependency-graph.json'), 'utf-8').catch(() => null);
       if (depRaw) {
-        const depGraph = JSON.parse(depRaw);
+        const depGraph = parseDependencyGraph(depRaw, absDir);
         const norm = (p: string) => p.replace(/\\/g, '/').replace(/^\.\//, '');
         const rels = relevantFiles.map(norm);
         const involvesRelevant = (vf: string) => {

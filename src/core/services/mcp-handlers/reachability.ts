@@ -117,7 +117,7 @@ async function loadDepSignals(absDir: string): Promise<DepSignals | null> {
       edges?: Array<{ target?: string; importedNames?: string[] }>;
     };
     const names = new Set<string>();
-    const idToPath = new Map((g.nodes ?? []).map(n => [n.id, n.file?.path ?? '']));
+    const idToPath = new Map((g.nodes ?? []).map(n => [n.id, n.file?.path?.replace(/\\/g, '/') ?? '']));
     const files = new Set<string>();
     for (const e of g.edges ?? []) {
       for (const n of e.importedNames ?? []) names.add(n);
@@ -133,7 +133,7 @@ async function loadDepSignals(absDir: string): Promise<DepSignals | null> {
 /** A candidate's module is imported somewhere → tolerant path match against the dep-graph file set. */
 function fileImported(filePath: string, importedFiles: Set<string>): boolean {
   if (importedFiles.has(filePath)) return true;
-  const a = filePath.replace(/^\/+/, '');
+  const a = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
   for (const f of importedFiles) {
     const b = f.replace(/^\/+/, '');
     if (a === b || a.endsWith('/' + b) || b.endsWith('/' + a)) return true;

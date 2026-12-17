@@ -10,6 +10,7 @@ import { stat, mkdir, writeFile } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import { formatDuration, formatAge, readJsonFile, resolveLLMProvider, getAnalysisAge, estimateCost } from '../../utils/command-helpers.js';
+import { hydrateDependencyGraph } from '../../core/analyzer/dependency-graph-io.js';
 import {
   DEFAULT_MAX_FILES,
   DEFAULT_ANTHROPIC_MODEL,
@@ -103,7 +104,7 @@ interface RunMetadata {
 /**
  * Load analysis data from disk
  */
-async function loadAnalysis(analysisPath: string): Promise<{
+async function loadAnalysis(analysisPath: string, rootPath: string): Promise<{
   repoStructure: RepoStructure;
   llmContext: LLMContext;
   depGraph?: DependencyGraphResult;
@@ -123,7 +124,7 @@ async function loadAnalysis(analysisPath: string): Promise<{
       phase3_validation: { purpose: 'Validation', files: [], totalTokens: 0 },
     };
 
-    const depGraph = await readJsonFile<DependencyGraphResult>(depGraphPath, ARTIFACT_DEPENDENCY_GRAPH) ?? undefined;
+    const depGraph = hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(depGraphPath, ARTIFACT_DEPENDENCY_GRAPH), rootPath) ?? undefined;
 
     const stats = await stat(repoStructurePath);
     const age = Date.now() - stats.mtime.getTime();
@@ -384,7 +385,7 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
         // Use existing analysis
         console.log(`   ✓ Source unchanged since analysis (${formatAge(analysisAge)})`);
 
-        analysisData = await loadAnalysis(analysisPath);
+        analysisData = await loadAnalysis(analysisPath, rootPath);
         if (analysisData) {
           const { repoStructure } = analysisData;
           console.log(`   Using existing analysis: ${repoStructure.statistics.analyzedFiles} files, ${repoStructure.domains.length} domains`);

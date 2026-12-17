@@ -7,6 +7,7 @@
 
 import { Command } from 'commander';
 import { readFile } from 'node:fs/promises';
+import { encodeDependencyGraph } from '../../core/analyzer/dependency-graph-io.js';
 import { fileExists } from '../../utils/command-helpers.js';
 import { join, resolve, sep } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -145,7 +146,7 @@ export const viewCommand = new Command('view')
                   const json = await readFile(graphPath, 'utf-8');
                   res.setHeader('Content-Type', 'application/json; charset=utf-8');
                   res.statusCode = 200;
-                  res.end(json);
+                  res.end(JSON.stringify(encodeDependencyGraph(JSON.parse(json), rootPath)));
                 } catch (err) {
                   res.statusCode = 500;
                   res.end(JSON.stringify({ error: sanitizeErrorMessage((err as Error).message) }));
@@ -458,13 +459,11 @@ export const viewCommand = new Command('view')
                   // Raw dependency-graph.json nodes have the shape { id, file: { path } }.
                   // Tool results return paths relative to rootPath or absolute -- normalise both.
                   const normalise = (p: string) =>
-                    p.startsWith(rootPath) ? p.slice(rootPath.length).replace(/^\/+/, '') : p.replace(/^\/+/, '');
+                    (p.startsWith(rootPath) ? p.slice(rootPath.length) : p).replace(/\\/g, '/').replace(/^\/+/, '');
                   const pathToNodeId: Map<string, string> = new Map();
                   try {
                     const graphRaw = await readFile(graphPath, 'utf-8');
-                    const graph = JSON.parse(graphRaw) as {
-                      nodes?: Array<{ id?: string; file?: { path?: string } }>;
-                    };
+                    const graph = encodeDependencyGraph(JSON.parse(graphRaw), rootPath);
                     for (const n of graph.nodes ?? []) {
                       if (!n.id || !n.file?.path) continue;
                       pathToNodeId.set(normalise(n.file.path), n.id);

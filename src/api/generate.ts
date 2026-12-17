@@ -7,6 +7,7 @@
 
 import { join } from 'node:path';
 import { readJsonFile } from '../utils/command-helpers.js';
+import { hydrateDependencyGraph } from '../core/analyzer/dependency-graph-io.js';
 import {
   readOpenLoreConfig,
   readOpenSpecConfig,
@@ -57,7 +58,7 @@ interface AnalysisData {
   refactorReport?: RefactorReport;
 }
 
-async function loadAnalysisData(analysisPath: string): Promise<AnalysisData | null> {
+async function loadAnalysisData(analysisPath: string, rootPath: string): Promise<AnalysisData | null> {
   const repoStructure = await readJsonFile<RepoStructure>(
     join(analysisPath, ARTIFACT_REPO_STRUCTURE),
     ARTIFACT_REPO_STRUCTURE,
@@ -73,10 +74,10 @@ async function loadAnalysisData(analysisPath: string): Promise<AnalysisData | nu
     phase3_validation: { purpose: 'Validation', files: [], totalTokens: 0 },
   };
 
-  const depGraph = await readJsonFile<DependencyGraphResult>(
+  const depGraph = hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(
     join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH),
     ARTIFACT_DEPENDENCY_GRAPH,
-  ) ?? undefined;
+  ), rootPath) ?? undefined;
 
   const refactorReport = await readJsonFile<RefactorReport>(
     join(analysisPath, ARTIFACT_REFACTOR_PRIORITIES),
@@ -116,7 +117,7 @@ export async function openloreGenerate(options: GenerateApiOptions = {}): Promis
 
   // Load analysis
   progress(onProgress, 'Loading analysis', 'start');
-  const analysisData = await loadAnalysisData(analysisPath);
+  const analysisData = await loadAnalysisData(analysisPath, rootPath);
   if (!analysisData) {
     throw new Error('No analysis found. Run openloreAnalyze() first.');
   }

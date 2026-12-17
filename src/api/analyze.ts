@@ -10,6 +10,7 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { DEFAULT_MAX_FILES, OPENLORE_ANALYSIS_REL_PATH, ARTIFACT_REPO_STRUCTURE, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_LLM_CONTEXT, OPENLORE_CONFIG_REL_PATH, OPENSPEC_DIR } from '../constants.js';
 import { stringifyArtifact } from '../core/analyzer/artifact-json.js';
 import { fileExists, readJsonFile } from '../utils/command-helpers.js';
+import { hydrateDependencyGraph, encodeDependencyGraph } from '../core/analyzer/dependency-graph-io.js';
 import { readOpenLoreConfig } from '../core/services/config-manager.js';
 import { captureAnalysisFingerprint, isCacheFresh, writeAnalysisFingerprint } from '../core/services/mcp-handlers/utils.js';
 import { RepositoryMapper } from '../core/analyzer/repository-mapper.js';
@@ -93,10 +94,10 @@ export async function openloreAnalyze(options: AnalyzeApiOptions = {}): Promise<
           throw new Error(`Failed to load ${ARTIFACT_REPO_STRUCTURE} — run openlore analyze --force to regenerate`);
         }
 
-        const depGraph = await readJsonFile<DependencyGraphResult>(
+        const depGraph = hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(
           join(outputPath, ARTIFACT_DEPENDENCY_GRAPH),
           ARTIFACT_DEPENDENCY_GRAPH,
-        ) ?? undefined;
+        ), rootPath) ?? undefined;
 
         return {
           repoMap: repoStructureToRepoMap(repoStructure),
@@ -178,7 +179,7 @@ export async function openloreAnalyze(options: AnalyzeApiOptions = {}): Promise<
   // analyze_codebase MCP tool, so it must not drift back to pretty-printing.
   await writeFile(
     join(outputPath, ARTIFACT_DEPENDENCY_GRAPH),
-    stringifyArtifact(depGraph, ARTIFACT_DEPENDENCY_GRAPH, {
+    stringifyArtifact(encodeDependencyGraph(depGraph, rootPath), ARTIFACT_DEPENDENCY_GRAPH, {
       scale: `${depGraph.statistics.nodeCount} node(s) / ${depGraph.statistics.edgeCount} edge(s)`,
       configPath: join(rootPath, OPENLORE_CONFIG_REL_PATH),
     })

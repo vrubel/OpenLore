@@ -10,6 +10,7 @@ import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration, formatAge, getAnalysisAge, resolvePathArg, displayPathArg } from '../../utils/command-helpers.js';
+import { encodeDependencyGraph } from '../../core/analyzer/dependency-graph-io.js';
 import {
   ARTIFACT_DEPENDENCY_GRAPH,
   ARTIFACT_REFACTOR_PRIORITIES,
@@ -232,7 +233,7 @@ export async function runAnalysis(
   );
   await writeFile(
     writeUnderApprovedDir(outputPath, ARTIFACT_DEPENDENCY_GRAPH),
-    stringifyArtifact(depGraph, ARTIFACT_DEPENDENCY_GRAPH, {
+    stringifyArtifact(encodeDependencyGraph(depGraph, rootPath), ARTIFACT_DEPENDENCY_GRAPH, {
       scale: `${depGraph.statistics.nodeCount} node(s) / ${depGraph.statistics.edgeCount} edge(s)`,
       configPath: join(rootPath, OPENLORE_CONFIG_REL_PATH),
     })

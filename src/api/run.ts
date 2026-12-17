@@ -12,6 +12,7 @@ import { DEFAULT_MAX_FILES, DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAU
 import { stringifyArtifact } from '../core/analyzer/artifact-json.js';
 import { fileExists, readJsonFile } from '../utils/command-helpers.js';
 import { captureAnalysisFingerprint, isCacheFresh, writeAnalysisFingerprint } from '../core/services/mcp-handlers/utils.js';
+import { hydrateDependencyGraph, encodeDependencyGraph } from '../core/analyzer/dependency-graph-io.js';
 import {
   detectProjectType,
   getProjectTypeName,
@@ -153,10 +154,10 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
     if (!repoStructure) {
       throw new Error(`Failed to load ${ARTIFACT_REPO_STRUCTURE} — run openlore analyze to regenerate`);
     }
-    const depGraph = await readJsonFile<DependencyGraphResult>(
+    const depGraph = hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(
       join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH),
       ARTIFACT_DEPENDENCY_GRAPH,
-    ) ?? undefined;
+    ), rootPath) ?? undefined;
 
     analyzeResult = {
       repoMap: repoStructureToRepoMap(repoStructure),
@@ -191,7 +192,7 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
     // artifact (CLI analyze, api/analyze, the watcher).
     await writeFile(
       join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH),
-      stringifyArtifact(depGraph, ARTIFACT_DEPENDENCY_GRAPH, {
+      stringifyArtifact(encodeDependencyGraph(depGraph, rootPath), ARTIFACT_DEPENDENCY_GRAPH, {
         scale: `${depGraph.statistics.nodeCount} node(s) / ${depGraph.statistics.edgeCount} edge(s)`,
         configPath: join(rootPath, OPENLORE_CONFIG_REL_PATH),
       })

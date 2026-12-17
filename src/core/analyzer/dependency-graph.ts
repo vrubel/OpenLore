@@ -41,7 +41,8 @@ const CLUSTER_PALETTE = [
 // ============================================================================
 
 /**
- * Node in the dependency graph
+ * Node in the dependency graph. IDs are native absolute paths in memory.
+ * Persist and load the graph through dependency-graph-io to rebase all references.
  */
 export interface DependencyNode {
   id: string;
@@ -555,7 +556,7 @@ export class DependencyGraphBuilder {
     const dirGroups = new Map<string, string[]>();
     for (const nodeId of nodeIds) {
       const node = this.nodes.get(nodeId)!;
-      const dir = node.file.directory || '(root)';
+      const dir = node.file.directory?.replace(/\\/g, '/') || '(root)';
 
       if (!dirGroups.has(dir)) {
         dirGroups.set(dir, []);

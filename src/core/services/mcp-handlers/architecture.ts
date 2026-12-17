@@ -17,6 +17,7 @@ import type { ArchitectureRule } from '../../architecture/rules.js';
 import { scanViolations, canImport } from '../../architecture/check.js';
 import type { DependencyGraphResult } from '../../analyzer/dependency-graph.js';
 import { openloreReadTarget } from '../write-target.js';
+import { parseDependencyGraph } from '../../analyzer/dependency-graph-io.js';
 
 const VIOLATION_REPORT_CAP = 200;
 
@@ -26,7 +27,7 @@ async function loadDepGraph(absDir: string): Promise<DependencyGraphResult | nul
       openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH),
       'utf-8',
     );
-    return JSON.parse(raw) as DependencyGraphResult;
+    return parseDependencyGraph(raw, absDir);
   } catch {
     return null;
   }
