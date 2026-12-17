@@ -161,6 +161,36 @@ describe('reindex — incremental delta lands in graph + signatures (real stores
 });
 
 describe('reindex command — fail-loud edges + accurate counts', () => {
+  it('keeps navigation in sync when a local edit is reverted and an untracked file disappears', async () => {
+    await seedAnalyzed([{ path: 'a.ts', names: ['foo'] }]);
+    const name = 'карта с пробелом.ts';
+    await writeFile(join(root, name), 'export function localDraft() {}\n');
+    await writeFile(join(root, 'a.ts'), 'export function localEdit() {}\n');
+    expect((await runReindexCmd(['--no-embed'])).exitCode).toBe(0);
+    expect((await onDiskSigPaths()).get(name)).toContain('localDraft');
+    expect((await onDiskSigPaths()).get('a.ts')).toContain('localEdit');
+    await rm(join(root, name));
+    git(['restore', 'a.ts']);
+    expect((await runReindexCmd(['--no-embed'])).exitCode).toBe(0);
+    const after = await onDiskSigPaths();
+    expect(after.has(name)).toBe(false);
+    expect(after.get('a.ts')).toEqual(['foo']);
+  });
+
+  it('removes paths unique to the previous branch, including after a rename', async () => {
+    const base = await seedAnalyzed([{ path: 'a.ts', names: ['foo'] }]);
+    await writeFile(join(analysisDir, 'fingerprint.json'), JSON.stringify({ commit: base }));
+    git(['mv', 'a.ts', 'страница.ts']);
+    git(['commit', '-m', 'Переименовать модуль']);
+    expect((await runReindexCmd(['--no-embed'])).exitCode).toBe(0);
+    expect((await onDiskSigPaths()).has('страница.ts')).toBe(true);
+    git(['checkout', '--detach', base]);
+    expect((await runReindexCmd(['--no-embed'])).exitCode).toBe(0);
+    const after = await onDiskSigPaths();
+    expect(after.has('страница.ts')).toBe(false);
+    expect(after.get('a.ts')).toEqual(['foo']);
+  });
+
   it('refuses a base ref that does not resolve — exit 1, no marker written (no silent stale index)', async () => {
     await seedAnalyzed([{ path: 'a.ts', names: ['foo'] }]);
     const bogus = '0000000000000000000000000000000000000000'; // valid syntax, unreachable

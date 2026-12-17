@@ -42,13 +42,13 @@ import {
 import { EdgeStore } from '../../core/services/edge-store.js';
 import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vector-index.js';
 import { configuredEmbedder } from '../../core/analyzer/index-capabilities.js';
-import { McpWatcher, SOURCE_EXTENSIONS, HTML_EXTENSIONS } from '../../core/services/mcp-watcher.js';
+import { McpWatcher, SOURCE_EXTENSIONS, HTML_EXTENSIONS, isIgnoredRelPath } from '../../core/services/mcp-watcher.js';
 import {
-  getChangedFiles,
   isGitRepository,
   isSkippableFile,
   classifyFile,
 } from '../../core/drift/git-diff.js';
+import { indexWorktreeDelta } from '../../core/drift/index-worktree.js';
 import type { ChangedFile } from '../../types/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -60,6 +60,8 @@ interface ReindexState {
   /** Git ref (commit SHA) the index was last brought up to. */
   baseRef: string;
   updatedAt: string;
+  dirty?: string[];
+  analysis?: string;
 }
 
 async function readState(outputPath: string): Promise<ReindexState | null> {
@@ -70,24 +72,30 @@ async function readState(outputPath: string): Promise<ReindexState | null> {
   }
 }
 
-/**
- * The commit `analyze` last ran at, recorded in fingerprint.json ({hash, commit,
- * computedAt, fileCount}). Used as the default base for the FIRST reindex after
- * an analyze — the delta is everything committed since then. No `analyze` change
- * needed: it already stamps the commit.
- */
-async function analysisCommit(outputPath: string): Promise<string | null> {
+// A fresh full analysis supersedes any old reindex marker, even on the same commit.
+interface AnalysisBase {
+  algorithm?: string;
+  commit?: string;
+  computedAt?: string;
+  dirty?: string[];
+}
+
+async function analysisBase(outputPath: string): Promise<AnalysisBase> {
   try {
-    const fp = JSON.parse(await readFile(join(outputPath, ARTIFACT_FINGERPRINT), 'utf-8')) as { commit?: string };
-    return fp.commit && fp.commit.trim() ? fp.commit.trim() : null;
+    return JSON.parse(await readFile(join(outputPath, ARTIFACT_FINGERPRINT), 'utf-8')) ?? {};
   } catch {
-    return null;
+    return {};
   }
 }
 
-async function writeState(outputPath: string, baseRef: string): Promise<void> {
-  const state: ReindexState = { baseRef, updatedAt: new Date().toISOString() };
+async function writeState(outputPath: string, baseRef: string, dirty: string[], analysis?: string): Promise<void> {
+  const state: ReindexState = { baseRef, updatedAt: new Date().toISOString(), dirty, analysis };
   await writeFile(join(outputPath, REINDEX_STATE_FILE), JSON.stringify(state, null, 2), 'utf-8');
+}
+
+function isIndexable(p: string): boolean {
+  return !isIgnoredRelPath(p) && !isSkippableFile(p) && !classifyFile(p).isTest &&
+    (SOURCE_EXTENSIONS.test(p) || HTML_EXTENSIONS.test(p));
 }
 
 /**
@@ -98,27 +106,17 @@ async function writeState(outputPath: string, baseRef: string): Promise<void> {
  * newPath-changed (add == delete-then-add in the incremental pipeline).
  */
 export function splitDelta(files: ChangedFile[], rootPath: string): { changed: string[]; deleted: string[] } {
-  // Never re-index openlore's own analysis output (.openlore/ — call-graph.db,
-  // llm-context.json, …): if the tree isn't gitignoring it, it would otherwise
-  // leak into the delta. (git emits '/'-separated paths on every platform.)
-  const inOpenlore = (p: string) => p === OPENLORE_DIR || p.startsWith(OPENLORE_DIR + '/');
-  // Keep ONLY files the incremental pipeline actually acts on (graphable source +
-  // HTML) — the same gate the watcher uses. Without this, non-source noise
-  // (.md/.json/…) that git reports but handleBatch silently drops would inflate
-  // the reported/`--json` counts (they must be applied, not merely submitted).
-  const isSource = (p: string) => SOURCE_EXTENSIONS.test(p) || HTML_EXTENSIONS.test(p);
-  const keep = (p: string) => !inOpenlore(p) && !isSkippableFile(p) && !classifyFile(p).isTest && isSource(p);
   const changedRel = new Set<string>();
   const deletedRel = new Set<string>();
   for (const f of files) {
     if (f.status === 'deleted') {
-      if (keep(f.path)) deletedRel.add(f.path);
+      if (isIndexable(f.path)) deletedRel.add(f.path);
     } else if (f.status === 'renamed') {
-      if (f.oldPath && keep(f.oldPath)) deletedRel.add(f.oldPath);
-      if (keep(f.path)) changedRel.add(f.path);
+      if (f.oldPath && isIndexable(f.oldPath)) deletedRel.add(f.oldPath);
+      if (isIndexable(f.path)) changedRel.add(f.path);
     } else {
       // added | modified
-      if (keep(f.path)) changedRel.add(f.path);
+      if (isIndexable(f.path)) changedRel.add(f.path);
     }
   }
   return {
@@ -137,13 +135,12 @@ async function currentHead(rootPath: string): Promise<string | null> {
   }
 }
 
-/** True iff `ref` resolves to a real commit in this repo (no fallback). */
-async function refResolves(rootPath: string, ref: string): Promise<boolean> {
+async function resolveCommit(rootPath: string, ref: string): Promise<string | null> {
   try {
-    await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: rootPath });
-    return true;
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}'], { cwd: rootPath });
+    return stdout.trim() || null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -221,45 +218,41 @@ export const reindexCommand = new Command('reindex')
       // ── Compute the delta ──────────────────────────────────────────────────
       // Base ref precedence: explicit --since > last reindex marker > the commit
       // `analyze` recorded in fingerprint.json > HEAD (working-tree-only fallback).
-      const state = await readState(outputPath);
-      const fpCommit = await analysisCommit(outputPath);
-      const baseRef = options.since ?? state?.baseRef ?? fpCommit ?? 'HEAD';
-      const baseSource = options.since ? '--since' : state ? 'last reindex' : fpCommit ? 'analyze commit' : 'working tree';
-      // Verify the chosen base BEFORE diffing. getChangedFiles → resolveBaseRef
-      // silently falls back (main → master → HEAD~1 → empty-tree) for an
-      // unresolvable ref, which would diff against the WRONG base and leave a
-      // stale index while reporting success — exactly the failure this tool
-      // exists to prevent. An explicit/persisted base MUST resolve (a shallow
-      // clone, rebase, or gc can orphan it); only the implicit HEAD default is
-      // allowed to pass through. Fail loud, no silent fallback.
-      if (baseRef !== 'HEAD' && !(await refResolves(rootPath, baseRef))) {
+      const fp = await analysisBase(outputPath);
+      const saved = await readState(outputPath);
+      const state = saved?.analysis === fp.computedAt || (!fp.algorithm && !saved?.analysis) ? saved : null;
+      const priorDirty = state?.dirty ?? fp.dirty;
+      const baseRef = options.since ?? state?.baseRef ?? fp.commit ?? 'HEAD';
+      const baseSource = options.since ? '--since' : state ? 'last reindex' : fp.commit ? 'analyze commit' : 'working tree';
+      const head = await currentHead(rootPath);
+      const resolvedBase = baseRef === 'HEAD' ? head : await resolveCommit(rootPath, baseRef);
+      if (baseRef !== 'HEAD' && !resolvedBase) {
         logger.error(`Base ref "${baseRef}" (${baseSource}) does not resolve to a commit here — a shallow clone, rebase, or gc can orphan it. Run a full "openlore analyze", or pass --since <reachable-ref>. Refusing to diff against a silent fallback (it would leave a stale index).`);
         process.exitCode = 1;
         return;
       }
-      const diff = await getChangedFiles({ rootPath, baseRef, includeUnstaged: true });
-
-      const { changed, deleted } = splitDelta(diff.files, rootPath);
-      const head = await currentHead(rootPath);
+      const base = resolvedBase ?? 'HEAD';
+      const { changed, deleted, dirty } = await indexWorktreeDelta(rootPath, base, head,
+        Array.isArray(priorDirty) ? priorDirty : [], isIndexable);
 
       if (changed.length === 0 && deleted.length === 0) {
         if (blocker) {
-          failVectorIndex(blocker.detail, false, { base: diff.resolvedBase, changed: 0, deleted: 0 });
+          failVectorIndex(blocker.detail, false, { base, changed: 0, deleted: 0 });
           return;
         }
         if (jsonOnly) {
-          process.stdout.write(JSON.stringify({ base: diff.resolvedBase, changed: 0, deleted: 0, upToDate: true }) + '\n');
+          process.stdout.write(JSON.stringify({ base, changed: 0, deleted: 0, upToDate: true }) + '\n');
         } else {
-          logger.success(`Index is up to date — no source changes since ${diff.resolvedBase.slice(0, 12)}.`);
+          logger.success(`Index is up to date — no source changes since ${base.slice(0, 12)}.`);
         }
-        if (head) await writeState(outputPath, head); // advance marker even on a no-op
+        if (head) await writeState(outputPath, head, dirty, fp.computedAt); // advance marker even on a no-op
         return;
       }
 
       // ── Apply the incremental update ───────────────────────────────────────
       if (!jsonOnly) {
         logger.section('Incremental re-index');
-        logger.info('Base', `${diff.resolvedBase.slice(0, 12)} (${baseSource})`);
+        logger.info('Base', `${base.slice(0, 12)} (${baseSource})`);
         logger.info('Changed/added files', String(changed.length));
         logger.info('Deleted files', String(deleted.length));
         logger.blank();
@@ -275,18 +268,18 @@ export const reindexCommand = new Command('reindex')
       const refusal = watcher.vectorRebuildRequired ?? blocker?.detail;
       if (refusal) {
         failVectorIndex(refusal, watcher.vectorIndexPublished, {
-          base: diff.resolvedBase, changed: applied.changed, deleted: applied.deleted,
+          base, changed: applied.changed, deleted: applied.deleted,
           embed: options.embed ?? true, durationMs,
         });
         return;
       }
 
       // Advance the marker to the current HEAD so the next reindex diffs from here.
-      if (head) await writeState(outputPath, head);
+      if (head) await writeState(outputPath, head, dirty, fp.computedAt);
 
       if (jsonOnly) {
         process.stdout.write(JSON.stringify({
-          base: diff.resolvedBase,
+          base,
           changed: applied.changed,
           deleted: applied.deleted,
           embed: options.embed ?? true,
