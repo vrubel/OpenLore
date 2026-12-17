@@ -1613,6 +1613,29 @@ Function type for cleanup operations during shutdown.
 
 ## Requirements
 
+### Requirement: Portable full analysis
+
+OpenLore SHALL store dependency graph file IDs relative to the repository with `/` separators and resolve them against the receiving checkout when loading the graph.
+
+For `sha256-path-content-v1`, the analyzer SHALL hash the UTF-8 algorithm name followed by LF, then one compact JSON `[relativePath, sha256OfRawBytes]` record followed by LF per selected source file. Both hashes use SHA-256 with lowercase hexadecimal output. Paths use `/` and sort by UTF-16 code unit. The selection includes `.php`, `.html` and `.htm` and excludes OpenLore-managed directories. The full Git commit, when available, is recorded separately in `fingerprint.json` as the initial revision for incremental updates.
+
+#### Scenario: Relocate a matching full build
+- **GIVEN** A complete trusted analysis and identical source paths and bytes in a fresh clone
+- **WHEN** Only the checkout root or file timestamps change
+- **THEN** The source fingerprint stays equal and graph references resolve locally
+
+#### Scenario: Rebuild an unverified cache
+- **GIVEN** A legacy, missing or unreadable fingerprint, a null hash or an edit to a selected source preserving size and timestamp
+- **WHEN** The caller checks whether to reuse a full analysis
+- **THEN** The cache check fails and a normal analysis can rebuild it regardless of cache age
+
+#### Scenario: Retry a partial incremental update
+- **GIVEN** `openlore reindex` records affected paths in `reindex-pending.json` before applying a delta
+- **WHEN** An update fails after changing one index
+- **THEN** The next attempt revisits those paths even if the edits were reverted
+- **AND** A successful update with a Git HEAD advances `reindex-state.json` and clears the pending marker
+- **AND** An incremental or pending marker tied to the current full analysis prevents reuse of its repository summaries until a new full analysis supersedes it
+
 ### Requirement: LanguageBreakdownValidation
 
 The system SHALL validate LanguageBreakdown according to these rules:
