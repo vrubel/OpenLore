@@ -23,7 +23,7 @@ function safeRelativeName(rel: string): boolean {
 
 // A persisted marker can come from another checkout. Never follow its symlinks
 // or let a path from that document escape the local repository.
-async function regularFile(root: string, rel: string): Promise<boolean> {
+export async function regularFile(root: string, rel: string): Promise<boolean> {
   if (!safeRelativeName(rel)) return false;
   let current = root;
   const parts = rel.split('/');

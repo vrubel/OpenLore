@@ -20,12 +20,13 @@
 
 import { readFile, writeFile, readdir, rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { join, relative } from 'node:path';
+import { basename, dirname, extname, join, relative, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import chokidar, { type FSWatcher } from 'chokidar';
 import { extractSignatures, detectLanguage } from '../analyzer/signature-extractor.js';
 import type { FunctionNode } from '../analyzer/call-graph.js';
 import { isTestFile } from '../analyzer/test-file.js';
+import { regularFile } from '../drift/index-worktree.js';
 import { EdgeStore } from './edge-store.js';
 import { computeProjectFingerprint, primeContextCache, type CachedContext } from './mcp-handlers/utils.js';
 import { rememberDelta } from '../drift/reindex-state.js';
@@ -953,22 +954,52 @@ export class McpWatcher {
 
   /**
    * Incrementally patch dependency-graph.json's file→file import edges for the
-   * changed files. `get_file_dependencies` reads that static artifact, so without
-   * this an import edit goes stale until a full `analyze`. O(change): re-resolve
-   * each changed file's imports (reusing the builder's `computeFileImportEdges`,
-   * so resolution can't drift), replace that file's import edges, and recompute
+   * changed files and their affected importers. Reuse the full builder's
+   * resolver for both existing edges and imports that had no target. Recompute
    * in/out-degree. HTTP- and call-graph-synthesized edges are preserved (the
    * watcher does not rebuild them). Global metrics (pageRank, betweenness,
    * clusters) are O(graph) and deliberately left to the next full `analyze`.
    * No-op when no dependency graph exists. Never throws into the watch loop.
    */
-  private async updateDependencyGraph(changedFiles: ChangedFile[], strict = false): Promise<void> {
+  private async updateDependencyGraph(changedFiles: ChangedFile[], strict = false, removed = new Set<string>()): Promise<void> {
     await this.patchDependencyGraph(strict, async (graph) => {
       const { ImportExportParser } = await import('../analyzer/import-parser.js');
-      const { computeFileImportEdges } = await import('../analyzer/dependency-graph.js');
-      const parser = new ImportExportParser();
-      const analyses = await parser.parseFiles(changedFiles.map(f => join(this.rootPath, f.rel)));
+      const { computeFileImportEdges, importStems } = await import('../analyzer/dependency-graph.js');
       const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+      const changed = new Set(changedFiles.map(f => join(this.rootPath, f.rel)));
+      const added = new Set([...changed].filter(abs => !nodes.has(abs)));
+      const recheck = new Set(changed);
+      if (removed.size) {
+        // Remember importers even when the input graph predates importStems.
+        // Re-resolution also discovers a fallback file (e.g. lib/index.ts).
+        for (const e of graph.edges) {
+          if (!e.httpEdge && !e.isCallEdge && removed.has(e.target) && !removed.has(e.source)) recheck.add(e.source);
+        }
+        graph.nodes = graph.nodes.filter(n => !removed.has(n.id));
+      }
+      if (added.size) {
+        const stems = new Set<string>();
+        for (const abs of added) {
+          const name = basename(abs, extname(abs));
+          stems.add(name);
+          if (name === 'index' || name === '__init__') {
+            stems.add(basename(dirname(abs)));
+            stems.add('*');
+          }
+        }
+        for (const n of graph.nodes) {
+          if (n.importStems?.some(s => stems.has(s))) recheck.add(n.id);
+        }
+      }
+      // Candidates from a transferred graph must still be local regular files.
+      // Split only on native separators. On POSIX a backslash is literal data.
+      for (const abs of recheck) {
+        if (changed.has(abs)) continue;
+        const parts = relative(this.rootPath, abs).split(sep);
+        if (parts.some(p => !p || p === '..' || p === '.' || p.toLowerCase() === '.git') ||
+            !await regularFile(this.rootPath, parts.join('/'))) recheck.delete(abs);
+      }
+      const analyses = await new ImportExportParser().parseFiles([...recheck]);
 
       // Register the entire batch before resolving imports. A renamed/new file
       // can be a dependency of a file listed earlier in the same Git delta.
@@ -976,6 +1007,7 @@ export class McpWatcher {
         const node = nodes.get(abs);
         if (node) {
           node.exports = analysis.exports;
+          node.importStems = importStems(analysis);
           continue;
         }
         // As before, newly watched files acquire full scoring on the next analyze.
@@ -983,17 +1015,64 @@ export class McpWatcher {
           id: abs,
           file: { path: relative(this.rootPath, abs), absolutePath: abs } as DependencyNode['file'],
           exports: analysis.exports,
+          importStems: importStems(analysis),
           metrics: { inDegree: 0, outDegree: 0, betweenness: 0, pageRank: 0 },
         });
       }
 
       const fileSet = new Set(graph.nodes.map(n => n.id));
-      graph.edges = graph.edges.filter(e => !analyses.has(e.source) || e.httpEdge || e.isCallEdge);
+      const previousTargets = new Map<string, Set<string>>();
+      graph.edges = graph.edges.filter(e => {
+        if (!analyses.has(e.source) || e.httpEdge || e.isCallEdge) return true;
+        const targets = previousTargets.get(e.source) ?? new Set<string>();
+        targets.add(e.target);
+        previousTargets.set(e.source, targets);
+        return false;
+      });
+      const relink = new Map<string, Set<string>>();
       for (const [abs, analysis] of analyses) {
-        graph.edges.push(...await computeFileImportEdges(abs, analysis, fileSet, this.rootPath));
+        const imports = await computeFileImportEdges(abs, analysis, fileSet, this.rootPath);
+        graph.edges.push(...imports);
+        const targets = imports.filter(e => added.has(e.target) ||
+          (removed.size > 0 && !previousTargets.get(abs)?.has(e.target)))
+          .map(e => relative(this.rootPath, e.target));
+        if (targets.length) relink.set(relative(this.rootPath, abs), new Set(targets));
       }
-      return analyses.size > 0;
+      await this.relinkIncomingCalls(relink);
+      return analyses.size > 0 || graph.nodes.length !== nodes.size;
     });
+  }
+
+  /** The reverse SQL lookup is empty after a delete or a previously unresolved
+   * import. Revisit only matching callers against the now-complete batch. */
+  private async relinkIncomingCalls(importers: Map<string, Set<string>>): Promise<void> {
+    if (!importers.size || !EdgeStore.exists(this.outputPath)) return;
+    const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
+    try {
+      const known = store.getAllInternalNodes();
+      for (const [rel, targets] of importers) {
+        if (isTestFile(rel) || !store.getNodesForFile(rel).length) continue;
+        const content = await readFile(join(this.rootPath, rel), 'utf-8');
+        // Prefer nodes from the resolved module over homonyms in unrelated
+        // files. A restored module is usually last in the database.
+        const seeds = known.filter(n => targets.has(n.filePath));
+        for (const n of known) if (!targets.has(n.filePath)) seeds.push(n);
+        const { edges } = await buildGraphSubset(rel, content, [], this.rootPath, seeds);
+        const restored = edges.filter(e => e.callerId.startsWith(rel + '::') && targets.has(e.calleeId.split('::')[0]));
+        if (!restored.length) continue;
+        // Keep other outgoing calls, including synthesized cross-file links.
+        // Replace a stale external:: call at the same site instead of duplicating it.
+        const site = (e: (typeof edges)[number]) => JSON.stringify([e.callerId, e.calleeName, e.line, e.callType]);
+        const replaced = new Set(restored.map(site));
+        const keep = store.getEdgesForFile(rel).outgoing.filter(old => old.synthesizedBy || !replaced.has(site(old)));
+        store.transaction(() => {
+          store.deleteOutgoingEdgesForFile(rel);
+          store.insertEdges([...keep, ...restored]);
+        });
+      }
+    } finally {
+      store.close();
+    }
   }
 
   /** Share the same rebase and atomic persistence for adds, edits and deletes. */
@@ -1120,14 +1199,8 @@ export class McpWatcher {
    * dependency-graph.json, recompute degrees, and persist atomically.
    */
   private async removeFromDependencyGraph(absPaths: string[], strict = false): Promise<void> {
-    await this.patchDependencyGraph(strict, (graph) => {
-      const removed = new Set(absPaths);
-      const before = graph.nodes.length;
-      // Encoding keeps only references to live nodes, including non-import
-      // edges, cluster members, rankings, and cycles.
-      graph.nodes = graph.nodes.filter(n => !removed.has(n.id));
-      return graph.nodes.length !== before;
-    });
+    // Encoding prunes non-import edges, rankings and cycles touching removed nodes.
+    await this.updateDependencyGraph([], strict, new Set(absPaths));
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────────────

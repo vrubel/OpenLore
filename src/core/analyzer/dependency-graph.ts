@@ -6,6 +6,7 @@
  * Detects clusters, cycles, and special nodes (centers, leaves, bridges, orphans).
  */
 
+import { posix } from 'node:path';
 import { ImportExportParser, resolveImport, type ExportInfo, type FileAnalysis } from './import-parser.js';
 import { extractAllHttpEdges, type HttpEdge } from './http-route-parser.js';
 import { deriveDomainFromPath } from './domain-naming.js';
@@ -48,6 +49,8 @@ export interface DependencyNode {
   id: string;
   file: ScoredFile;
   exports: ExportInfo[];
+  /** Module basenames, including imports with no current target. No checkout paths. */
+  importStems?: string[];
   metrics: {
     inDegree: number;
     outDegree: number;
@@ -156,6 +159,24 @@ export interface DependencyGraphOptions {
 // ============================================================================
 
 /**
+ * Cheap reverse lookup for file additions. A missing target has no edge and a
+ * deleted edge carries no information about the importing file. Matching stems
+ * only selects candidates. The normal resolver still decides the actual edges.
+ */
+export function importStems(analysis: FileAnalysis): string[] | undefined {
+  const dotted = /\.(pyw?|java)$/.test(analysis.filePath);
+  const names = new Set<string>();
+  for (const imp of analysis.imports) {
+    if (!imp.isRelative && (!dotted || imp.isBuiltin)) continue;
+    const source = dotted ? imp.source.replaceAll('.', '/') : imp.source.replaceAll('\\', '/');
+    const name = posix.basename(source, posix.extname(source));
+    // Directory-only imports ('.', '..') may acquire an index module.
+    names.add(!name || name === '.' || name === '..' ? '*' : name);
+  }
+  return names.size ? [...names] : undefined;
+}
+
+/**
  * Compute the outgoing dependency edges for a single file from its parsed
  * imports. The canonical edge-resolution logic, shared by the full-build
  * `buildEdges` and the watcher's incremental `dependency-graph.json` update so
@@ -253,6 +274,7 @@ export class DependencyGraphBuilder {
         id: file.absolutePath,
         file,
         exports: analysis?.exports ?? [],
+        importStems: analysis && importStems(analysis),
         metrics: {
           inDegree: 0,
           outDegree: 0,
