@@ -28,8 +28,7 @@
 
 import { Command } from 'commander';
 import { execFile } from 'node:child_process';
-import { readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { join, relative, sep } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration } from '../../utils/command-helpers.js';
@@ -37,7 +36,6 @@ import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
   ARTIFACT_LLM_CONTEXT,
-  ARTIFACT_FINGERPRINT,
 } from '../../constants.js';
 import { EdgeStore } from '../../core/services/edge-store.js';
 import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vector-index.js';
@@ -50,55 +48,12 @@ import {
   classifyFile,
 } from '../../core/drift/git-diff.js';
 import { indexWorktreeDelta } from '../../core/drift/index-worktree.js';
+import {
+  analysisBase, PENDING_FILE, readState, REINDEX_STATE_FILE, writeState,
+} from '../../core/drift/reindex-state.js';
 import type { ChangedFile } from '../../types/index.js';
 
 const execFileAsync = promisify(execFile);
-
-/** Marker persisted under .openlore/analysis so the next reindex knows the base. */
-const REINDEX_STATE_FILE = 'reindex-state.json';
-const PENDING_FILE = 'reindex-pending.json';
-
-interface ReindexState {
-  /** Git ref (commit SHA) the index was last brought up to. */
-  baseRef: string;
-  updatedAt: string;
-  dirty?: string[];
-  analysis?: string;
-  incremental?: boolean;
-}
-
-async function readState(outputPath: string, name = REINDEX_STATE_FILE): Promise<ReindexState | null> {
-  try {
-    return JSON.parse(await readFile(join(outputPath, name), 'utf-8')) as ReindexState;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw new Error(`Cannot read ${name}. Run "openlore analyze --force" to rebuild.`);
-  }
-}
-
-// A fresh full analysis supersedes any old reindex marker, even on the same commit.
-interface AnalysisBase {
-  algorithm?: string;
-  commit?: string;
-  computedAt?: string;
-  dirty?: string[];
-}
-
-async function analysisBase(outputPath: string): Promise<AnalysisBase> {
-  try {
-    return JSON.parse(await readFile(join(outputPath, ARTIFACT_FINGERPRINT), 'utf-8')) ?? {};
-  } catch {
-    return {};
-  }
-}
-
-async function writeState(outputPath: string, name: string, state: Omit<ReindexState, 'updatedAt'>): Promise<void> {
-  const path = join(outputPath, name);
-  const tmp = path + '.' + process.pid + '.tmp';
-  await writeFile(tmp, JSON.stringify({ ...state, updatedAt: new Date().toISOString() }, null, 2), { flag: 'wx' });
-  await rename(tmp, path);
-  if (name === REINDEX_STATE_FILE) await rm(join(outputPath, PENDING_FILE), { force: true });
-}
 
 function isIndexable(p: string): boolean {
   return !isIgnoredRelPath(p) && !isSkippableFile(p) && !classifyFile(p).isTest &&
@@ -230,7 +185,10 @@ export const reindexCommand = new Command('reindex')
       const saved = await readState(outputPath);
       const state = saved?.analysis === fp.computedAt || (!fp.algorithm && !saved?.analysis) ? saved : null;
       const pending = await readState(outputPath, PENDING_FILE);
-      const priorDirty = pending && pending.analysis === fp.computedAt ? pending.dirty : state?.dirty ?? fp.dirty;
+      const priorDirty = [
+        ...(state?.dirty ?? fp.dirty ?? []),
+        ...(pending?.analysis === fp.computedAt ? pending?.dirty ?? [] : []),
+      ];
       const baseRef = options.since ?? state?.baseRef ?? fp.commit ?? 'HEAD';
       const baseSource = options.since ? '--since' : state ? 'last reindex' : fp.commit ? 'analyze commit' : 'working tree';
       const head = await currentHead(rootPath);
@@ -242,7 +200,7 @@ export const reindexCommand = new Command('reindex')
       }
       const base = resolvedBase ?? 'HEAD';
       const { changed, deleted, dirty } = await indexWorktreeDelta(rootPath, base, head,
-        Array.isArray(priorDirty) ? priorDirty : [], isIndexable);
+        priorDirty, isIndexable);
 
       if (changed.length === 0 && deleted.length === 0) {
         if (blocker) {
@@ -268,12 +226,6 @@ export const reindexCommand = new Command('reindex')
         logger.blank();
       }
 
-      // A partial update may already have changed one of the stores. Remember
-      // those paths until every store succeeds, even if the user undoes edits.
-      await writeState(outputPath, PENDING_FILE, {
-        baseRef: base, analysis: fp.computedAt, incremental: true,
-        dirty: [...changed, ...deleted].map(p => relative(rootPath, p).split(sep).join('/')),
-      });
       const watcher = new McpWatcher({ rootPath, outputPath, embed });
       const applied = await watcher.reindexDelta({ changed, deleted });
       const durationMs = Date.now() - startTime;

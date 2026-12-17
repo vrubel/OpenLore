@@ -275,7 +275,7 @@ describe('readCachedContext', () => {
     expect(result).not.toBeNull();
     expect(result!.edgeStore).toBeDefined();
     // Clean up
-    result!.edgeStore?.close();
+    _resetContextCacheForTesting();
   });
 
   it('edgeStore is absent when call-graph.db does not exist', async () => {

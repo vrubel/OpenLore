@@ -63,13 +63,19 @@ it('navigates and updates a relocated index like a clean build', async () => {
     expect(renamed).toContain('prices.ts:invoiceDiscount');
     expect(renamed).not.toContain('billing.ts:invoiceDiscount');
     const movedIds = graph();
+    for (const marker of ['reindex-pending.json', 'reindex-state.json']) {
+      writeFileSync(join(receiver, '.openlore/analysis', marker), '{');
+    }
+    expect(update).toThrow(/analyze --force/);
     analyze(receiver);
+    expect(await isCacheFresh(receiver)).toBe(true);
     expect(results(receiver, 'invoiceDiscount')).toEqual(renamed);
     expect(graph()).toEqual(movedIds);
     git(receiver, 'reset', '--hard', 'HEAD');
     update();
     expect(results(receiver, 'invoiceTotal')).toContain('billing.ts:invoiceTotal');
     expect(graph()).toEqual(ids);
+    expect(await isCacheFresh(receiver)).toBe(false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -4,7 +4,7 @@
 
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
@@ -593,6 +593,10 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
     JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, commit,
       computedAt: new Date().toISOString(), fileCount, ...(dirty?.length ? { dirty } : {}) })
   );
+  // A full build also recovers from an interrupted or unreadable delta marker.
+  for (const name of ['reindex-pending.json', 'reindex-state.json']) {
+    await rm(writeUnderApprovedDir(outputPath, name), { force: true });
+  }
 }
 
 /** A legacy, partial or missing fingerprint permits a normal rebuild on a cache miss. */

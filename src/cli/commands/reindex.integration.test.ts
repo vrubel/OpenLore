@@ -161,6 +161,44 @@ describe('reindex — incremental delta lands in graph + signatures (real stores
 });
 
 describe('reindex command — fail-loud edges + accurate counts', () => {
+  it('catches an undo after a watcher shutdown on a clean checkout', async () => {
+    await seedAnalyzed([{ path: 'a.ts', names: ['foo'] }]);
+    const watcher = new McpWatcher({ rootPath: root, embed: false });
+    await writeFile(join(root, 'a.ts'), 'export function inProgress() {}\n');
+    await watcher.handleChange(join(root, 'a.ts'));
+    await watcher.stop();
+    expect((await onDiskSigPaths()).get('a.ts')).toEqual(['inProgress']);
+    git(['restore', 'a.ts']);
+    expect((await runReindexCmd(['--no-embed'])).exitCode).toBe(0);
+    expect((await onDiskSigPaths()).get('a.ts')).toEqual(['foo']);
+  });
+
+  it('repairs partially applied signatures after the user reverts a failed update', async () => {
+    await seedAnalyzed([{ path: 'a.ts', names: ['foo'] }]);
+    const broken = join(analysisDir, 'dependency-graph.json');
+    await writeFile(broken, '{');
+    await writeFile(join(root, 'a.ts'), 'export function transient() {}\n');
+    expect((await runReindexCmd(['--no-embed'])).exitCode).toBe(1);
+    expect((await onDiskSigPaths()).get('a.ts')).toContain('transient');
+    expect(await fileExists(join(analysisDir, 'reindex-state.json'))).toBe(false);
+    await rm(broken);
+    git(['restore', 'a.ts']);
+    expect((await runReindexCmd(['--no-embed'])).exitCode).toBe(0);
+    expect((await onDiskSigPaths()).get('a.ts')).toEqual(['foo']);
+    expect(await fileExists(join(analysisDir, 'reindex-pending.json'))).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('distinguishes a literal backslash from a subdirectory in Git', async () => {
+    await seedAnalyzed([{ path: 'a.ts', names: ['foo'] }]);
+    await mkdir(join(root, 'src'));
+    await writeFile(join(root, 'src/b.ts'), 'export function nested() {}\n');
+    await writeFile(join(root, 'src\\b.ts'), 'export function literal() {}\n');
+    expect((await runReindexCmd(['--no-embed'])).exitCode).toBe(0);
+    const signatures = await onDiskSigPaths();
+    expect(signatures.get('src/b.ts')).toEqual(['nested']);
+    expect(signatures.get('src\\b.ts')).toEqual(['literal']);
+  });
+
   it('keeps navigation in sync when a local edit is reverted and an untracked file disappears', async () => {
     await seedAnalyzed([{ path: 'a.ts', names: ['foo'] }]);
     const name = 'карта с пробелом.ts';

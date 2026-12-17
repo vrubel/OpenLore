@@ -28,6 +28,7 @@ import type { FunctionNode } from '../analyzer/call-graph.js';
 import { isTestFile } from '../analyzer/test-file.js';
 import { EdgeStore } from './edge-store.js';
 import { computeProjectFingerprint, primeContextCache, type CachedContext } from './mcp-handlers/utils.js';
+import { rememberDelta } from '../drift/reindex-state.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
@@ -485,6 +486,7 @@ export class McpWatcher {
   async reindexDelta(delta: { changed?: string[]; deleted?: string[] }): Promise<{ changed: number; deleted: number }> {
     const deleted = delta.deleted ?? [];
     const changed = delta.changed ?? [];
+    await rememberDelta(this.rootPath, this.resolveOutputPath(), [...deleted, ...changed]);
     this.vectorRebuild = null;
     this.vectorPublished = false;
     // Bind all search tables in this delta to the same source snapshot.
@@ -542,6 +544,7 @@ export class McpWatcher {
       files.push({ rel, abs, content });
     }
     if (files.length === 0) return;
+    if (!opts.strict) await rememberDelta(this.rootPath, this.resolveOutputPath(), files.map(f => f.abs));
 
     // 2. Incremental edge update (CGC _handle_modification algorithm), one open
     //    store for the whole batch. Content-hash skip drops no-op autosaves.
@@ -1029,6 +1032,7 @@ export class McpWatcher {
    * a failure in one lane does not block the others.
    */
   private async handleDeletions(absPaths: string[], opts: BatchOptions = {}): Promise<void> {
+    if (!opts.strict) await rememberDelta(this.rootPath, this.resolveOutputPath(), absPaths);
     // Deletion is idempotent removal, so no need to filter — each lane no-ops for
     // a path it never indexed. (Watch-ignored paths like *.test.ts never reach
     // here anyway: chokidar prunes them, so no unlink fires.)

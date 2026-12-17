@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
-import { join, win32 } from 'node:path';
+import { join, parse, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const git = promisify(execFile);
@@ -53,7 +53,7 @@ export async function indexWorktreeDelta(
   // A formerly dirty file may have been restored or an untracked file removed.
   // Such paths disappear from git status but are still present in the index.
   for (const rel of new Set([...committed, ...dirty, ...previous])) {
-    if (typeof rel !== 'string' || rel.includes('\0') || rel.includes('\\') || win32.parse(rel).root ||
+    if (typeof rel !== 'string' || rel.includes('\0') || (sep === '\\' && rel.includes('\\')) || parse(rel).root ||
         rel.split('/').some(p => !p || p === '.' || p === '..' || p.toLowerCase() === '.git') || !include(rel)) continue;
     const group = (!visible || visible.has(rel)) && await regularFile(root, rel) ? changed : deleted;
     group.push(join(root, rel));
