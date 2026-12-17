@@ -404,6 +404,20 @@ export class FileWalker {
     };
   }
 
+  /** Apply the default walk's directory and file rules to Git paths without walking the repository. */
+  static async pathFilter(rootPath: string): Promise<(rel: string) => boolean> {
+    const walker = new FileWalker(rootPath);
+    walker.ig = await loadIgnorePatterns(rootPath);
+    return rel => {
+      const parts = rel.split('/');
+      for (let depth = 0; depth < parts.length - 1; depth++) {
+        if (walker.shouldSkipDirectory(parts[depth], depth)) return false;
+      }
+      // ignore.ignores also evaluates the path's parent directories.
+      return !walker.shouldSkipFile(rel, parts[parts.length - 1]);
+    };
+  }
+
   /**
    * Record a skipped file with reason
    */

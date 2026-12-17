@@ -28,6 +28,7 @@ import {
   OPENLORE_CONFIG_REL_PATH,
 } from '../../constants.js';
 import { captureAnalysisFingerprint, isCacheFresh, invalidateBuildProof, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
+import { textInputProof } from '../../core/drift/text-inputs.js';
 import { cleanBuildCommit } from '../../core/drift/index-worktree.js';
 import { clearDelta } from '../../core/drift/reindex-state.js';
 import { writeUnderApprovedDir } from '../../core/services/write-target.js';
@@ -939,15 +940,18 @@ async function runEmbedStep(
     // Build the literal-text line index (BM25-only, separate from the symbol
     // index) so literal strings in markup/text — UI copy, error messages — are
     // findable even when they extract no symbols. Non-fatal.
-    const textPublished = await runTextLineIndexing(rootPath, outputPath, analysisFingerprint);
+    const textPublished = await runTextLineIndexing(rootPath, outputPath, analysisFingerprint, cleanCommit);
     if (textPublished) await clearDelta(outputPath);
 
     const specGeneration = await runSpecIndexing(rootPath, outputPath, openloreConfig, keywordOnly, analysisFingerprint);
-    if (cleanCommit && textPublished && specGeneration !== undefined && cleanCommit === await cleanBuildCommit(rootPath)) {
+    if (cleanCommit && textPublished?.proof && specGeneration !== undefined && cleanCommit === await cleanBuildCommit(rootPath)) {
       const path = writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT);
       const fp = JSON.parse(await readFile(path, 'utf8'));
       if (fp.commit === cleanCommit && fp.inputsSha256 && fp.hash && fp.hash === analysisFingerprint) {
-        await writeFile(path, JSON.stringify({ ...fp, cleanBuildCommit: cleanCommit, specGeneration }));
+        const { names, textInputsSha256 } = textPublished.proof;
+        const { generation: textGeneration } = JSON.parse(await readFile(join(outputPath, 'text-line-index/text_lines.index.json'), 'utf8'));
+        await writeFile(writeUnderApprovedDir(outputPath, 'text-sources.json'), JSON.stringify(names));
+        await writeFile(path, JSON.stringify({ ...fp, cleanBuildCommit: cleanCommit, specGeneration, textGeneration, textInputsSha256 }));
       }
     }
   } catch (embedErr) {
@@ -960,30 +964,30 @@ async function runEmbedStep(
 // TEXT-LINE INDEXING HELPER
 // ============================================================================
 
-/** Skip individual files larger than this when building the text-line index. */
-const TEXT_INDEX_MAX_FILE_BYTES = 2_000_000;
-
 /**
  * Build the literal-text line index over all walked files. Reuses the same
  * FileWalker as analysis (so it honours ignore rules and skips binaries), reads
  * each file, and indexes its non-blank lines. Non-fatal: a failure here never
  * breaks `analyze`.
  */
-async function runTextLineIndexing(rootPath: string, outputPath: string, analysisFingerprint: string | null): Promise<boolean> {
+async function runTextLineIndexing(rootPath: string, outputPath: string, analysisFingerprint: string | null, commit?: string) {
   try {
     const { FileWalker } = await import('../../core/analyzer/file-walker.js');
-    const { TextLineIndex } = await import('../../core/analyzer/text-line-index.js');
+    const { TextLineIndex, TEXT_INDEX_MAX_FILE_BYTES } = await import('../../core/analyzer/text-line-index.js');
     const { readFile: read } = await import('node:fs/promises');
 
     const walk = await new FileWalker(rootPath).walk();
+    let proof = commit ? await textInputProof(rootPath, commit).catch(() => undefined) : undefined;
     const files: { filePath: string; content: string }[] = [];
     await Promise.all(
       walk.files.map(async (f) => {
         if (f.size > TEXT_INDEX_MAX_FILE_BYTES) return;
         try {
-          files.push({ filePath: f.path, content: await read(f.absolutePath, 'utf-8') });
+          const bytes = await read(f.absolutePath);
+          files.push({ filePath: f.path, content: bytes.toString('utf8') });
+          proof?.add(f.path, bytes);
         } catch {
-          /* skip unreadable files */
+          proof = undefined; // Keep local search, never certify a partial read.
         }
       }),
     );
@@ -991,10 +995,10 @@ async function runTextLineIndexing(rootPath: string, outputPath: string, analysi
     const { lines, files: indexedFiles } = await TextLineIndex.build(outputPath, files, analysisFingerprint);
     console.log(`    ✓ Text line index built (${lines} lines across ${indexedFiles} files)`);
     console.log(`    → ${displayPathArg(rootPath, outputPath)}text-line-index/`);
-    return true;
+    return { proof: proof?.finish() };
   } catch (err) {
     console.log(`    ⚠ Text line index skipped: ${(err as Error).message}`);
-    return false;
+    return undefined;
   }
 }
 

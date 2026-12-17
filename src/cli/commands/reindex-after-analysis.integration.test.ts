@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
+import { TextLineIndex, TEXT_INDEX_MAX_FILE_BYTES } from '../../core/analyzer/text-line-index.js';
 import { openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
 import { VectorIndex } from '../../core/analyzer/vector-index.js';
 import { analyzeCommand, runAnalysis } from './analyze.js';
+import { openloreAnalyze } from '../../api/analyze.js';
+import { EdgeStore } from '../../core/services/edge-store.js';
 
 let root: string, output: string;
 const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'pipe' });
@@ -36,6 +38,8 @@ beforeEach(() => {
   for (const key of ['EMBED_BASE_URL', 'EMBED_MODEL', 'QDRANT_URL']) vi.stubEnv(key, '');
   git('init', '-q', '-b', 'main');
   writeFileSync(join(root, '.gitignore'), '.openlore/\n');
+  writeFileSync(join(root, 'README.md'), '# obsoletequartz\n');
+  git('add', 'README.md', '.gitignore');
   edit('oldSymbol');
   cli('init', '--force');
   cli('analyze', '--force', '--no-embed');
@@ -45,6 +49,66 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
+});
+
+it.each([true, false])('refreshes README text without adding it to the graph (graph-only API %s)', async graphBuild => {
+  const readme = join(root, 'README.md');
+  const search = (term: string) => TextLineIndex.searchText(output, term, { filePath: 'README.md' });
+  expect(await search('obsoletequartz')).toHaveLength(1);
+  writeFileSync(readme, '# currentjasper\n');
+  git('add', 'README.md');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'README');
+  const pending = join(output, 'reindex-pending.json');
+  if (graphBuild) {
+    await openloreAnalyze({ rootPath: root, force: true });
+    expect(JSON.parse(readFileSync(pending, 'utf8')).dirty).toContain('README.md');
+  }
+  expect(await search('obsoletequartz')).toHaveLength(1);
+  const context = join(output, 'llm-context.json');
+  const before = readFileSync(context, 'utf8');
+  expect(update()).toMatchObject({ changed: 1, deleted: 0 });
+  expect(await search('obsoletequartz')).toHaveLength(0);
+  expect(await search('currentjasper')).toHaveLength(1);
+  expect(readFileSync(context, 'utf8')).toBe(before);
+  const graph = EdgeStore.open(EdgeStore.dbPath(output));
+  try { expect(graph.getNodesForFile('README.md')).toEqual([]); } finally { graph.close(); }
+  expect(existsSync(pending)).toBe(false);
+  expect(update()).toMatchObject({ upToDate: true });
+  await checkSearch('oldSymbol');
+});
+
+it('replays text-only worktree edits, removals and size limits alongside source changes', async () => {
+  const readme = join(root, 'README.md');
+  const search = (term: string) => TextLineIndex.searchText(output, term);
+  writeFileSync(readme, '# transientopal\n');
+  cli('analyze', '--force', '--no-embed');
+  expect(await search('transientopal')).toHaveLength(1);
+  git('restore', 'README.md');
+  expect(update()).toMatchObject({ changed: 1, deleted: 0 });
+  expect(await search('transientopal')).toHaveLength(0);
+  expect(await search('obsoletequartz')).toHaveLength(1);
+
+  writeFileSync(readme, 'oversizedtopaz' + ' '.repeat(TEXT_INDEX_MAX_FILE_BYTES));
+  expect(update()).toMatchObject({ changed: 1, deleted: 0 });
+  expect(await search('obsoletequartz')).toHaveLength(0);
+  expect(await search('oversizedtopaz')).toHaveLength(0);
+
+  git('restore', 'README.md');
+  writeFileSync(join(root, '.openlore-ignore'), 'skip.md\n');
+  writeFileSync(join(root, 'skip.md'), 'skipzircon\n');
+  writeFileSync(join(root, 'extra.txt'), 'onlycitrine\n');
+  edit('newSymbol');
+  update();
+  expect(await search('skipzircon')).toHaveLength(0);
+  expect(await search('onlycitrine')).toHaveLength(1);
+  expect(await search('obsoletequartz')).toHaveLength(1);
+  await checkSearch('newSymbol');
+  rmSync(readme);
+  rmSync(join(root, 'extra.txt'));
+  expect(update()).toMatchObject({ deleted: 2 });
+  expect(await search('obsoletequartz')).toHaveLength(0);
+  expect(await search('onlycitrine')).toHaveLength(0);
+  await checkSearch('newSymbol');
 });
 
 it.each([true, false])('refreshes both search tables after graph-only analysis (prior marker %s)', async marker => {

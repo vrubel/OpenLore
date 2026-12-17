@@ -151,3 +151,23 @@ it('checks the same effective settings when switching between API, CLI and MCP',
   expect(await isCacheFresh(root)).toBe(false);
   expect(analyze()).not.toContain('Analysis is up to date');
 });
+
+it('certifies the bytes indexed for README even when Git hides local edits', () => {
+  const file = join(root, 'README.md');
+  writeFileSync(file, 'shared words\n');
+  save();
+  analyze('--force');
+  expect(json('text-sources.json')).toContain('README.md');
+  expect(fingerprint().textGeneration).toBe(json('text-line-index/text_lines.index.json').generation);
+  expect(fingerprint().textInputsSha256).toMatch(/^[a-f0-9]{64}$/);
+  expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
+  git('update-index', '--assume-unchanged', 'README.md');
+  writeFileSync(file, 'only on this machine\n');
+  expect(git('status', '--porcelain')).toBe('');
+  analyze('--force');
+  expect(fingerprint().cleanBuildCommit).toBeUndefined();
+  expect(TextLineIndex.exists(output)).toBe(true);
+  writeFileSync(file, 'shared words\n');
+  analyze('--force');
+  expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
+});

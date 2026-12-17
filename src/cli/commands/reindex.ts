@@ -38,6 +38,8 @@ import {
   ARTIFACT_LLM_CONTEXT,
 } from '../../constants.js';
 import { EdgeStore } from '../../core/services/edge-store.js';
+import { FileWalker } from '../../core/analyzer/file-walker.js';
+import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
 import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vector-index.js';
 import { configuredEmbedder } from '../../core/analyzer/index-capabilities.js';
 import { IndexUnavailable } from '../../core/analyzer/vector-store.js';
@@ -204,8 +206,16 @@ export const reindexCommand = new Command('reindex')
         return;
       }
       const base = resolvedBase ?? 'HEAD';
-      const { changed, deleted, dirty } = await indexWorktreeDelta(rootPath, base, head,
-        priorDirty, isIndexable);
+      // The full CLI text index covers all walked files, including README,
+      // templates and manifests. Do not send those files through the graph.
+      const walked = TextLineIndex.exists(outputPath) ? await FileWalker.pathFilter(rootPath) : null;
+      const textOnly = new Set<string>();
+      const { changed, deleted, dirty } = await indexWorktreeDelta(rootPath, base, head, priorDirty, path => {
+        if (isIndexable(path)) return true;
+        if (!walked?.(path)) return false;
+        textOnly.add(join(rootPath, path));
+        return true;
+      });
 
       // Git may report a clean checkout with different bytes after line-ending
       // conversion. Check even when the recipient already edited a file.
@@ -243,7 +253,7 @@ export const reindexCommand = new Command('reindex')
         if (jsonOnly) {
           process.stdout.write(JSON.stringify({ base, changed: 0, deleted: 0, upToDate: true }) + '\n');
         } else {
-          logger.success(`Index is up to date — no source changes since ${base.slice(0, 12)}.`);
+          logger.success(`Index is up to date — no indexed files changed since ${base.slice(0, 12)}.`);
         }
         if (head) await writeState(outputPath, REINDEX_STATE_FILE,
           { baseRef: head, dirty, analysis: fp.computedAt, incremental: state?.incremental });
@@ -260,7 +270,7 @@ export const reindexCommand = new Command('reindex')
       }
 
       const watcher = new McpWatcher({ rootPath, outputPath, embed });
-      const applied = await watcher.reindexDelta({ changed, deleted }, verifiedHash);
+      const applied = await watcher.reindexDelta({ changed, deleted, textOnly }, verifiedHash);
       const durationMs = Date.now() - startTime;
 
       // The semantic index refused part of the delta (or was blocked up front):

@@ -8,6 +8,7 @@ import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
+import { FileWalker } from '../../analyzer/file-walker.js';
 import { EdgeStore } from '../edge-store.js';
 import { carrySearchDelta } from '../../drift/reindex-state.js';
 import { dirtyPaths, gitIgnoredDirectory } from '../../drift/index-worktree.js';
@@ -611,6 +612,8 @@ export async function invalidateBuildProof(output: string): Promise<string | und
   const proof = metadata.cleanBuildCommit;
   delete metadata.cleanBuildCommit;
   delete metadata.specGeneration;
+  delete metadata.textGeneration;
+  delete metadata.textInputsSha256;
   await writeFile(writeUnderApprovedDir(output, ARTIFACT_FINGERPRINT), JSON.stringify(metadata));
   return proof;
 }
@@ -650,7 +653,13 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
   const commit = await captureBuildCommit(root);
   // A later checkout may have neither the local edits nor the untracked
   // modules we indexed. Git no longer lists them in the recipient's status.
-  const dirty = commit ? await dirtyPaths(root).then(paths => paths.filter(fingerprintSource)).catch(() => null) : [];
+  const dirty = commit ? await dirtyPaths(root).then(async paths => {
+    if (!paths.length) return [];
+    const walked = await FileWalker.pathFilter(root);
+    // A full CLI build also indexes uncommitted documentation. Remember it
+    // even if a later restore makes the worktree clean before reindex.
+    return paths.filter(path => fingerprintSource(path) || walked(path));
+  }).catch(() => null) : [];
   // Keep the public fingerprint below the search reader's 8 KiB metadata cap.
   // The sidecar is for Git catch-up only. Bind it to this exact analysis.
   const records = JSON.stringify({ sourceStamps, dirty: dirty ?? [] });

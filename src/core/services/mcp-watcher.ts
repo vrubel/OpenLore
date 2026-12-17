@@ -18,7 +18,7 @@
  *     OPENLORE_WATCH_DEBUG).
  */
 
-import { readFile, writeFile, readdir, rename } from 'node:fs/promises';
+import { readFile, writeFile, readdir, rename, lstat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { basename, dirname, extname, join, relative, sep } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -124,6 +124,8 @@ interface BatchOptions {
   strict?: boolean;
   fingerprint?: () => Promise<string | null>;
   replay?: Set<string>;
+  /** Coalesce source and literal-only edits into a single text table publication. */
+  textBatch?: { changed: ChangedFile[]; deleted: string[] };
 }
 
 export const SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|php|cs|cpp|cc|cxx|h|hpp|c|swift)$/;
@@ -486,7 +488,10 @@ export class McpWatcher {
     return true;
   }
 
-  async reindexDelta(delta: { changed?: string[]; deleted?: string[] }, verifiedHash?: string | null): Promise<{ changed: number; deleted: number }> {
+  async reindexDelta(
+    delta: { changed?: string[]; deleted?: string[]; textOnly?: ReadonlySet<string> },
+    verifiedHash?: string | null,
+  ): Promise<{ changed: number; deleted: number }> {
     const deleted = delta.deleted ?? [];
     const changed = delta.changed ?? [];
     // A live graph can already have the new content hash when a search
@@ -498,15 +503,39 @@ export class McpWatcher {
     // Bind all search tables in this delta to the same source snapshot.
     // A full analysis has its own fingerprint and is deliberately not advanced.
     let basis = verifiedHash === undefined ? undefined : Promise.resolve(verifiedHash);
-    const opts = {
+    const opts: BatchOptions = {
       strict: true, syncFlush: true, replay: new Set(prior?.dirty),
       fingerprint: () => basis ??= computeProjectFingerprint(this.rootPath).catch(error => {
         if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(error.code)) return null;
         throw error;
       }),
     };
-    if (deleted.length > 0) await this.handleDeletions(deleted, opts);
-    if (changed.length > 0) await this.handleBatch(changed, opts);
+    const textOnly = delta.textOnly;
+    let graphChanged = changed, graphDeleted = deleted;
+    if (textOnly?.size) {
+      const { TEXT_INDEX_MAX_FILE_BYTES } = await import('../analyzer/text-line-index.js');
+      const batch: NonNullable<BatchOptions['textBatch']> = { changed: [], deleted: [] };
+      opts.textBatch = batch;
+      graphDeleted = deleted.filter(abs => !textOnly.has(abs));
+      graphChanged = changed.filter(abs => !textOnly.has(abs));
+      for (const abs of deleted) {
+        if (textOnly.has(abs)) batch.deleted.push(relative(this.rootPath, abs));
+      }
+      for (const abs of changed) {
+        if (!textOnly.has(abs)) continue;
+        const rel = relative(this.rootPath, abs);
+        // A file which grew beyond the full walk's size limit must drop its old lines.
+        const info = await lstat(abs);
+        if (!info.isFile() || info.size > TEXT_INDEX_MAX_FILE_BYTES) batch.deleted.push(rel);
+        else batch.changed.push({ rel, content: await readFile(abs, 'utf8') });
+      }
+    }
+    if (graphDeleted.length > 0) await this.handleDeletions(graphDeleted, opts);
+    if (graphChanged.length > 0) await this.handleBatch(graphChanged, opts);
+    if (opts.textBatch) {
+      const { changed: lines, deleted: removed } = opts.textBatch;
+      await this.updateTextLines(lines, opts, removed);
+    }
     return { changed: changed.length, deleted: deleted.length };
   }
 
@@ -653,7 +682,9 @@ export class McpWatcher {
     //      (source + HTML). Runs regardless of the embed setting (BM25-only).
     //      File deletions are handled separately by handleDeletions (the 'unlink'
     //      lane), which drops the removed file's lines from this index.
-    await this.updateTextLines(changedFiles, opts);
+    if (opts.textBatch) {
+      for (const f of changedFiles) opts.textBatch.changed.push(f);
+    } else await this.updateTextLines(changedFiles, opts);
 
     // 3.6. Dependency graph — keep dependency-graph.json's file→file import edges
     //      live (get_file_dependencies reads that static artifact). Incremental,
@@ -953,13 +984,13 @@ export class McpWatcher {
    * Row-level literal-text line update for the changed files. No-op when the
    * text-line index has not been built. Never throws into the batch loop.
    */
-  private async updateTextLines(changedFiles: ChangedFile[], opts: BatchOptions): Promise<void> {
+  private async updateTextLines(changedFiles: ChangedFile[], opts: BatchOptions, deleted: string[] = []): Promise<void> {
     try {
       const { TextLineIndex } = await import('../analyzer/text-line-index.js');
       if (!TextLineIndex.exists(this.outputPath)) return;
       const changed = changedFiles.map((f) => ({ filePath: f.rel, content: f.content }));
       const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);
-      await TextLineIndex.updateFiles(this.outputPath, changed, [], basis);
+      await TextLineIndex.updateFiles(this.outputPath, changed, deleted, basis);
       if (this.debug) {
         process.stderr.write(`[mcp-watcher] text-line index: updated ${changed.length} file(s)\n`);
       }
@@ -1250,15 +1281,9 @@ export class McpWatcher {
     const fingerprint = opts.fingerprint ?? (() => publishedAnalysisFingerprint(this.outputPath));
 
     // 3. Text-line index — drop the deleted files' lines.
-    try {
-      const { TextLineIndex } = await import('../analyzer/text-line-index.js');
-      if (TextLineIndex.exists(this.outputPath)) {
-        await TextLineIndex.updateFiles(this.outputPath, [], rels, await fingerprint());
-      }
-    } catch (err) {
-      if (opts.strict) throw err;
-      process.stderr.write(`[mcp-watcher] delete (text) error: ${(err as Error).message}\n`);
-    }
+    if (opts.textBatch) {
+      for (const rel of rels) opts.textBatch.deleted.push(rel);
+    } else await this.updateTextLines([], opts, rels);
 
     // 4. Vector index — delete the deleted files' rows (no nodes to add).
     try {
