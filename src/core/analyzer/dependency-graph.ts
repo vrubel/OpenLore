@@ -49,8 +49,10 @@ export interface DependencyNode {
   id: string;
   file: ScoredFile;
   exports: ExportInfo[];
-  /** Module basenames, including imports with no current target. No checkout paths. */
+  /** Undefined in older graphs. An empty array means a scan found no local imports. */
   importStems?: string[];
+  /** Names of direct calls to a missing sibling in the same Go package, paired with its basename. */
+  missingGoCalls?: [name: string, sibling: string][];
   metrics: {
     inDegree: number;
     outDegree: number;
@@ -163,7 +165,7 @@ export interface DependencyGraphOptions {
  * deleted edge carries no information about the importing file. Matching stems
  * only selects candidates. The normal resolver still decides the actual edges.
  */
-export function importStems(analysis: FileAnalysis): string[] | undefined {
+export function importStems(analysis: FileAnalysis): string[] {
   const dotted = /\.(pyw?|java)$/.test(analysis.filePath);
   const names = new Set<string>();
   for (const imp of analysis.imports) {
@@ -172,8 +174,10 @@ export function importStems(analysis: FileAnalysis): string[] | undefined {
     const name = posix.basename(source, posix.extname(source));
     // Directory-only imports ('.', '..') may acquire an index module.
     names.add(!name || name === '.' || name === '..' ? '*' : name);
+    // './api.v2' can resolve to api.v2/index.ts as well as to api.ts.
+    if (posix.extname(source)) names.add(posix.basename(source));
   }
-  return names.size ? [...names] : undefined;
+  return [...names];
 }
 
 /**

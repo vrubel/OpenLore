@@ -969,6 +969,7 @@ export class McpWatcher {
       const changed = new Set(changedFiles.map(f => join(this.rootPath, f.rel)));
       const added = new Set([...changed].filter(abs => !nodes.has(abs)));
       const recheck = new Set(changed);
+      const relink = new Map<string, Map<string, string>>(); // caller → imported name → target
       if (removed.size) {
         // Remember importers even when the input graph predates importStems.
         // Re-resolution also discovers a fallback file (e.g. lib/index.ts).
@@ -977,18 +978,34 @@ export class McpWatcher {
         }
         graph.nodes = graph.nodes.filter(n => !removed.has(n.id));
       }
+      const stems = new Set<string>();
       if (added.size) {
-        const stems = new Set<string>();
         for (const abs of added) {
           const name = basename(abs, extname(abs));
           stems.add(name);
           if (name === 'index' || name === '__init__') {
-            stems.add(basename(dirname(abs)));
+            const dir = basename(dirname(abs));
+            stems.add(dir);
+            stems.add(basename(dir, extname(dir))); // snapshots with an extension-stripped hint
             stems.add('*');
           }
         }
         for (const n of graph.nodes) {
-          if (n.importStems?.some(s => stems.has(s))) recheck.add(n.id);
+          // Older snapshots have no hint for an unresolved import. Scan each
+          // import-capable file once on the first addition and persist even [].
+          if ((!n.importStems && /\.(?:[cm]?[jt]sx?|pyw?|java|html?)$/i.test(n.id)) ||
+              n.importStems?.some(s => stems.has(s))) recheck.add(n.id);
+          if (n.id.endsWith('.go') && n.missingGoCalls) {
+            for (const [name, sibling] of n.missingGoCalls) {
+              const target = join(dirname(n.id), sibling);
+              if (!sibling.endsWith('.go') || basename(sibling) !== sibling || !added.has(target)) continue;
+              const caller = relative(this.rootPath, n.id);
+              const bindings = relink.get(caller) ?? new Map<string, string>();
+              bindings.set(name, relative(this.rootPath, target));
+              relink.set(caller, bindings);
+              recheck.add(n.id);
+            }
+          }
         }
       }
       // Candidates from a transferred graph must still be local regular files.
@@ -997,7 +1014,10 @@ export class McpWatcher {
         if (changed.has(abs)) continue;
         const parts = relative(this.rootPath, abs).split(sep);
         if (parts.some(p => !p || p === '..' || p === '.' || p.toLowerCase() === '.git') ||
-            !await regularFile(this.rootPath, parts.join('/'))) recheck.delete(abs);
+            !await regularFile(this.rootPath, parts.join('/'))) {
+          recheck.delete(abs);
+          relink.delete(relative(this.rootPath, abs));
+        }
       }
       const analyses = await new ImportExportParser().parseFiles([...recheck]);
 
@@ -1006,8 +1026,18 @@ export class McpWatcher {
       for (const [abs, analysis] of analyses) {
         const node = nodes.get(abs);
         if (node) {
-          node.exports = analysis.exports;
           node.importStems = importStems(analysis);
+          if (added.size && !changed.has(abs) && !relink.has(relative(this.rootPath, abs)) &&
+              !node.importStems.some(s => stems.has(s))) {
+            // Migration found no relevant import. Keep this file's graph untouched.
+            analyses.delete(abs);
+            continue;
+          }
+          node.exports = analysis.exports;
+          if (node.missingGoCalls) {
+            node.missingGoCalls = node.missingGoCalls.filter(([, sibling]) => !added.has(join(dirname(abs), sibling)));
+            if (!node.missingGoCalls.length) delete node.missingGoCalls;
+          }
           continue;
         }
         // As before, newly watched files acquire full scoring on the next analyze.
@@ -1029,36 +1059,50 @@ export class McpWatcher {
         previousTargets.set(e.source, targets);
         return false;
       });
-      const relink = new Map<string, Set<string>>();
       for (const [abs, analysis] of analyses) {
         const imports = await computeFileImportEdges(abs, analysis, fileSet, this.rootPath);
         graph.edges.push(...imports);
-        const targets = imports.filter(e => added.has(e.target) ||
-          (removed.size > 0 && !previousTargets.get(abs)?.has(e.target)))
-          .map(e => relative(this.rootPath, e.target));
-        if (targets.length) relink.set(relative(this.rootPath, abs), new Set(targets));
+        const caller = relative(this.rootPath, abs);
+        const bindings = relink.get(caller) ?? new Map<string, string>();
+        for (const edge of imports) {
+          const fallback = removed.size > 0 && !previousTargets.get(abs)?.has(edge.target);
+          if (edge.isTypeOnly || (!added.has(edge.target) && !fallback)) continue;
+          for (const name of edge.importedNames) bindings.set(name, relative(this.rootPath, edge.target));
+        }
+        if (bindings.size) relink.set(caller, bindings);
       }
-      await this.relinkIncomingCalls(relink);
+      await this.relinkIncomingCalls(relink, changedFiles);
       return analyses.size > 0 || graph.nodes.length !== nodes.size;
     });
   }
 
   /** The reverse SQL lookup is empty after a delete or a previously unresolved
    * import. Revisit only matching callers against the now-complete batch. */
-  private async relinkIncomingCalls(importers: Map<string, Set<string>>): Promise<void> {
+  private async relinkIncomingCalls(importers: Map<string, Map<string, string>>, changed: ChangedFile[]): Promise<void> {
     if (!importers.size || !EdgeStore.exists(this.outputPath)) return;
     const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
     try {
       const known = store.getAllInternalNodes();
-      for (const [rel, targets] of importers) {
+      const goPackage = (content: string) => /^\s*package\s+(\w+)\b/m.exec(content)?.[1];
+      const packages = new Map(changed.filter(f => f.rel.endsWith('.go')).map(f => [f.rel, goPackage(f.content)]));
+      for (const [rel, bindings] of importers) {
         if (isTestFile(rel) || !store.getNodesForFile(rel).length) continue;
         const content = await readFile(join(this.rootPath, rel), 'utf-8');
+        if (rel.endsWith('.go')) {
+          const pkg = goPackage(content);
+          for (const [name, target] of bindings) {
+            if (!pkg || pkg !== packages.get(target)) bindings.delete(name);
+          }
+          if (!bindings.size) continue;
+        }
         // Prefer nodes from the resolved module over homonyms in unrelated
         // files. A restored module is usually last in the database.
-        const seeds = known.filter(n => targets.has(n.filePath));
-        for (const n of known) if (!targets.has(n.filePath)) seeds.push(n);
+        const imported = (n: FunctionNode) => bindings.get(n.name) === n.filePath;
+        const seeds = known.filter(imported);
+        for (const n of known) if (!imported(n)) seeds.push(n);
         const { edges } = await buildGraphSubset(rel, content, [], this.rootPath, seeds);
-        const restored = edges.filter(e => e.callerId.startsWith(rel + '::') && targets.has(e.calleeId.split('::')[0]));
+        const restored = edges.filter(e => e.callerId.startsWith(rel + '::') &&
+          bindings.get(e.calleeName) === e.calleeId.split('::')[0]);
         if (!restored.length) continue;
         // Keep other outgoing calls, including synthesized cross-file links.
         // Replace a stale external:: call at the same site instead of duplicating it.
@@ -1073,6 +1117,32 @@ export class McpWatcher {
     } finally {
       store.close();
     }
+  }
+
+  /** Go package siblings have no import declaration. Save only proven calls
+   * before removing their SQL edges, so a later checkout can recheck the site. */
+  private async rememberGoCallers(store: EdgeStore, deleted: string[], strict: boolean): Promise<void> {
+    const missing = new Map<string, Map<string, string>>();
+    for (const rel of deleted) {
+      if (!rel.endsWith('.go')) continue;
+      for (const edge of store.getEdgesForFile(rel).incoming) {
+        const caller = edge.callerId.split('::')[0];
+        if (edge.callType !== 'direct' || !caller.endsWith('.go') ||
+            caller === rel || dirname(caller) !== dirname(rel)) continue;
+        const abs = join(this.rootPath, caller);
+        const names = missing.get(abs) ?? new Map<string, string>();
+        names.set(edge.calleeName, basename(rel));
+        missing.set(abs, names);
+      }
+    }
+    if (!missing.size) return;
+    await this.patchDependencyGraph(strict, graph => {
+      for (const node of graph.nodes) {
+        const calls = missing.get(node.id);
+        if (calls) node.missingGoCalls = [...new Map([...(node.missingGoCalls ?? []), ...calls])];
+      }
+      return true;
+    });
   }
 
   /** Share the same rebase and atomic persistence for adds, edits and deletes. */
@@ -1124,6 +1194,7 @@ export class McpWatcher {
     if (EdgeStore.exists(this.outputPath)) {
       const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
       try {
+        await this.rememberGoCallers(store, rels, opts.strict ?? false);
         store.transaction(() => {
           for (const rel of rels) {
             store.deleteEdgesForFile(rel);

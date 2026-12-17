@@ -30,12 +30,12 @@ async function update(root: string, changed: string[], deleted: string[] = []) {
   });
 }
 
-async function links(root: string) {
+async function links(root: string, file = 'main.ts') {
   const data = JSON.parse(await readFile(graphFile(root), 'utf8'));
-  const imports = data.edges.filter((e: DependencyEdge) => e.source === 'main.ts');
+  const imports = data.edges.filter((e: DependencyEdge) => e.source === file);
   const store = EdgeStore.open(EdgeStore.dbPath(out(root)));
   try {
-    return { imports, calls: store.getEdgesForFile('main.ts').outgoing };
+    return { imports, calls: store.getEdgesForFile(file).outgoing };
   } finally {
     store.close();
   }
@@ -59,9 +59,9 @@ describe('incoming edges in a portable delta', () => {
 
     const first = await createRoot();
     await cp(source, first, { recursive: true });
-    // A graph from before this change has edges, but no reverse lookup hints.
+    // The existing importer predates the hints, the other file has already been scanned.
     const legacy = JSON.parse(await readFile(graphFile(first), 'utf8'));
-    for (const n of legacy.nodes) delete n.importStems;
+    for (const n of legacy.nodes) if (n.id === 'main.ts') delete n.importStems;
     await writeFile(graphFile(first), JSON.stringify(legacy));
     await rm(join(first, 'lib.ts'));
     await update(first, [], ['lib.ts']);
@@ -133,11 +133,69 @@ describe('incoming edges in a portable delta', () => {
     await rm(join(root, 'lib.ts'));
     await update(root, [], ['lib.ts']);
     expect((await links(root)).calls).toMatchObject([{ calleeId: 'keep.ts::keep' }]);
-    await writeFile(join(root, 'lib.ts'), library);
+    // A second export with the same name cannot steal the adjacent call.
+    await writeFile(join(root, 'lib.ts'), library + 'export function keep() { return 1; }\n');
     await update(root, ['lib.ts']);
     const actual = await links(root);
     expect(actual.imports).toEqual(expected.imports);
     expect(actual.calls).toHaveLength(2);
     expect(actual.calls).toEqual(expect.arrayContaining(expected.calls));
+  });
+
+  it('migrates a legacy graph with no previous target only once', async () => {
+    const root = await createRoot();
+    await writeFile(join(root, 'main.ts'), main);
+    await writeFile(join(root, 'empty.ts'), 'export const value = 1;\n');
+    await analyze(root);
+    const legacy = JSON.parse(await readFile(graphFile(root), 'utf8'));
+    for (const n of legacy.nodes) delete n.importStems;
+    await writeFile(graphFile(root), JSON.stringify(legacy));
+    await writeFile(join(root, 'lib.ts'), library);
+    await update(root, ['lib.ts']);
+    expect(await links(root)).toMatchObject({
+      imports: [{ target: 'lib.ts' }], calls: [{ calleeId: 'lib.ts::calculate' }],
+    });
+    const parse = vi.spyOn(ImportExportParser.prototype, 'parseFile');
+    await writeFile(join(root, 'other.ts'), 'export const n = 1;\n');
+    await update(root, ['other.ts']);
+    expect(parse.mock.calls.flat()).toEqual([join(root, 'other.ts')]);
+  });
+
+  it('resolves an index module under a directory containing a dot', async () => {
+    const root = await createRoot();
+    await writeFile(join(root, 'main.ts'), main.replace('./lib', './api.v2'));
+    await analyze(root);
+    const graph = JSON.parse(await readFile(graphFile(root), 'utf8'));
+    expect(graph.nodes.find((n: { id: string }) => n.id === 'main.ts').importStems)
+      .toEqual(expect.arrayContaining(['api', 'api.v2']));
+    await mkdir(join(root, 'api.v2'));
+    await writeFile(join(root, 'api.v2', 'index.ts'), library);
+    await update(root, ['api.v2/index.ts']);
+    expect(await links(root)).toMatchObject({
+      imports: [{ target: 'api.v2/index.ts' }], calls: [{ calleeId: 'api.v2/index.ts::calculate' }],
+    });
+  });
+
+  it('restores a Go call in the same package without an import after a move', async () => {
+    const source = await createRoot();
+    const lib = 'package main\nfunc calculate() int { return 42 }\n';
+    await writeFile(join(source, 'main.go'), 'package main\nfunc run() int { return calculate() }\n');
+    await writeFile(join(source, 'lib.go'), lib);
+    await analyze(source);
+    const expected = await links(source, 'main.go');
+    expect(expected.calls).toMatchObject([{ calleeId: 'lib.go::calculate' }]);
+    await rm(join(source, 'lib.go'));
+    await update(source, [], ['lib.go']);
+    expect((await links(source, 'main.go')).calls).toEqual([]);
+    const root = await createRoot();
+    await cp(source, root, { recursive: true });
+    await writeFile(join(root, 'lib.go'), lib);
+    await update(root, ['lib.go']);
+    expect(await links(root, 'main.go')).toEqual(expected);
+
+    // A matching filename and function name in another package are insufficient.
+    await writeFile(join(source, 'lib.go'), lib.replace('package main', 'package other'));
+    await update(source, ['lib.go']);
+    expect((await links(source, 'main.go')).calls).toEqual([]);
   });
 });
