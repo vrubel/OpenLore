@@ -16,9 +16,12 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EdgeStore } from '../../core/services/edge-store.js';
+import { McpWatcher } from '../../core/services/mcp-watcher.js';
 import { VectorIndex, _resetVectorIndexCachesForTesting } from '../../core/analyzer/vector-index.js';
 import { openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
-import type { FunctionNode } from '../../core/analyzer/call-graph.js';
+import { CallGraphBuilder, type FunctionNode } from '../../core/analyzer/call-graph.js';
+import { detectLanguage, extractSignatures } from '../../core/analyzer/signature-extractor.js';
+import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
 import type { EmbeddingService } from '../../core/analyzer/embedding-service.js';
 import { reindexCommand } from './reindex.js';
 
@@ -360,5 +363,146 @@ describe('D2: the reindex outcome text says what happened to the vector index', 
 
     expect(exitCode).not.toBe(0);
     expect(stderr).toMatch(/This run did not change it/);
+  });
+});
+
+describe('reindex keeps keyword and semantic search in sync', () => {
+  const functions = (out = analysisDir) => openStoredVectorIndex(join(out, 'vector-index'), 'functions');
+  const lines = (out = analysisDir) => openStoredVectorIndex(join(out, 'text-line-index'), 'text_lines');
+  const previous = { 'a.ts': 'export function foo() { return 1; }\n' };
+
+  /** The same function and text producers as analyze, in an independent directory. */
+  async function build(out: string, files: Record<string, string>, semantic: boolean) {
+    const inputs = Object.entries(files).map(([path, content]) => ({ path, content, language: detectLanguage(path) }));
+    const graph = await new CallGraphBuilder().build(inputs);
+    const signatures = inputs.map(f => extractSignatures(f.path, f.content));
+    const svc = { modelName: 'embed-model', embed: async (texts: string[]) => texts.map(vector) } as EmbeddingService;
+    await VectorIndex.build(out, [...graph.nodes.values()], signatures, new Set(), new Set(),
+      semantic ? svc : null, new Map(Object.entries(files)));
+    await TextLineIndex.build(out, inputs.map(f => ({ filePath: f.path, content: f.content })));
+  }
+
+  for (const semantic of [false, true]) {
+    it(`matches a fresh ${semantic ? 'semantic' : 'BM25'} build after edits, additions, deletions and renames`, async () => {
+      let base = await seedAnalysis();
+      await build(analysisDir, previous, semantic);
+      const expected = join(analysisDir, 'reference');
+      const args = semantic ? [] : ['--no-embed'];
+      // Pre-warm both search caches to catch stale generations.
+      expect(await VectorIndex.search(analysisDir, 'foo', null)).toHaveLength(1);
+      expect(await TextLineIndex.searchText(analysisDir, 'foo')).toHaveLength(1);
+
+      const apply = async (files: Record<string, string>) => {
+        git(['add', '--', ...Object.keys(files)]);
+        git(['commit', '-q', '-m', 'Изменить исходники']);
+        const result = await runReindex(['--since', base, ...args]);
+        expect(result.exitCode, result.stderr).toBe(0);
+        await build(expected, files, semantic);
+        for (const table of [functions, lines]) {
+          expect((await table()).identity.source_sha256).toEqual((await table(expected)).identity.source_sha256);
+        }
+        expect((await functions()).identity.dim).toBe(semantic ? DIM : 0);
+        base = git(['rev-parse', 'HEAD']);
+      };
+      const edited = {
+        'a.ts': previous['a.ts'] + 'export function addInvoice() { return 42; }\n',
+        'b.js': 'export function cancelInvoice() { return 1; }\n',
+        'c.mjs': 'export function sendInvoice() { return 2; }\n',
+        'd.cjs': 'function printInvoice() { return 3; }\n',
+      };
+      for (const [name, code] of Object.entries(edited)) await writeFile(join(root, name), code);
+      await apply(edited);
+      expect((await VectorIndex.search(analysisDir, 'addInvoice', null))[0]?.record.filePath).toBe('a.ts');
+      expect((await TextLineIndex.searchText(analysisDir, 'addInvoice'))[0]?.lineNumber).toBe(2);
+      const before = (await functions()).identity.generation;
+      expect((await runReindex(['--since', base, ...args])).exitCode).toBe(0);
+      expect((await functions()).identity.generation).toBe(before);
+
+      git(['rm', '-q', 'a.ts', 'b.js', 'd.cjs']);
+      await apply({ 'c.mjs': edited['c.mjs'] });
+      expect(await VectorIndex.search(analysisDir, 'addInvoice', null)).toHaveLength(0);
+      expect(await TextLineIndex.searchText(analysisDir, 'addInvoice')).toHaveLength(0);
+      // A rename deletes the last row before adding it back. The second
+      // rename also puts the exact same bytes at a previously indexed path.
+      git(['mv', 'c.mjs', 'moved.mjs']);
+      await apply({ 'moved.mjs': edited['c.mjs'] });
+      git(['mv', 'moved.mjs', 'c.mjs']);
+      await apply({ 'c.mjs': edited['c.mjs'] });
+      expect((await VectorIndex.search(analysisDir, 'sendInvoice', null))[0]?.record.filePath).toBe('c.mjs');
+      await writeFile(join(root, 'c.mjs'), '// literalOnly\n');
+      git(['commit', '-qam', 'Убрать последнюю функцию']);
+      expect((await runReindex(['--since', base, ...args])).exitCode).toBe(0);
+      expect(await VectorIndex.search(analysisDir, 'sendInvoice', null)).toHaveLength(0);
+      expect(await TextLineIndex.searchText(analysisDir, 'literalOnly')).toHaveLength(1);
+      if (!semantic) expect(fetch).not.toHaveBeenCalled();
+    });
+  }
+
+  it('--no-embed leaves an existing semantic generation intact and reports a refused addition', async () => {
+    const base = await seedAnalysis();
+    await build(analysisDir, previous, true);
+    const before = (await functions()).identity;
+    await commitChange();
+    const outcome = await runReindex(['--since', base, '--no-embed']);
+    expect(outcome.exitCode).toBe(1);
+    expect(outcome.stderr).toContain('openlore analyze --embed --force');
+    expect((await functions()).identity).toEqual(before);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(existsSync(join(analysisDir, 'reindex-state.json'))).toBe(false);
+  });
+
+  it('reuses the existing vectors when only literal lines changed with --no-embed', async () => {
+    const base = await seedAnalysis();
+    await build(analysisDir, previous, true);
+    // Arrow rows and NDJSON records have different runtime representations.
+    const inputs = async () => (await (await functions()).backend.loadAll())
+      .map(row => [row.id, row.text, Array.from(row.vector as ArrayLike<number>)]);
+    const before = await inputs();
+    await writeFile(join(root, 'a.ts'), previous['a.ts'] + '// literalOnly\n');
+    const outcome = await runReindex(['--since', base, '--no-embed']);
+    expect(outcome.exitCode, outcome.stderr).toBe(0);
+    expect(await inputs()).toEqual(before);
+    expect(await TextLineIndex.searchText(analysisDir, 'literalOnly')).toHaveLength(1);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('publishes the latest queued edit on stop and never brings back a queued deletion', async () => {
+    await seedAnalysis();
+    await build(analysisDir, previous, false);
+    const watcher = new McpWatcher({ rootPath: root, embed: false, debounceMs: 60_000 });
+    const live = watcher as unknown as { handleBatch(paths: string[]): Promise<void> };
+    const file = join(root, 'a.ts');
+    const other = join(root, 'b.js');
+    await writeFile(file, 'export function firstEdit() {}\n');
+    await writeFile(other, 'export function toRemove() {}\n');
+    await live.handleBatch([file, other]);
+    await writeFile(file, 'export function secondEdit() {}\n');
+    await live.handleBatch([file]);
+    await rm(other);
+    await watcher.reindexDelta({ deleted: [other] });
+    expect((await (await functions()).backend.loadAll()).map(row => row.name)).toEqual(['secondEdit']);
+    await writeFile(file, 'export function finalEdit() {}\n');
+    await live.handleBatch([file]);
+    await watcher.stop();
+    expect((await (await functions()).backend.loadAll()).map(row => row.name)).toEqual(['finalEdit']);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([VectorIndex, TextLineIndex])('replays the file after a transient %s update failure', async (index) => {
+    const base = await seedAnalysis();
+    await build(analysisDir, previous, false);
+    await commitChange();
+    const failure = vi.spyOn(index, 'updateFiles').mockRejectedValueOnce(new Error('write interrupted'));
+    try {
+      const outcome = await runReindex(['--since', base, '--no-embed']);
+      expect(outcome.exitCode).toBe(1);
+      expect(outcome.stderr).toContain('write interrupted');
+      expect(existsSync(join(analysisDir, 'reindex-state.json'))).toBe(false);
+    } finally {
+      failure.mockRestore();
+    }
+    expect((await runReindex(['--since', base, '--no-embed'])).exitCode).toBe(0);
+    expect(await VectorIndex.search(analysisDir, 'baz', null)).toHaveLength(1);
+    expect(await TextLineIndex.searchText(analysisDir, 'baz')).toHaveLength(1);
   });
 });

@@ -479,6 +479,7 @@ describe('McpWatcher vector update (Spec 13.1 — row-level updateFiles)', () =>
       expect.any(Set),     // entry ids
       null,                // embedder unavailable → BM25 refresh
       expect.any(Map),     // file contents
+      expect.stringMatching(/^[0-9a-f]{64}$/), // source fingerprint
     );
   });
 
@@ -522,6 +523,7 @@ describe('McpWatcher vector update (Spec 13.1 — row-level updateFiles)', () =>
       expect.any(Set),
       mockEmbedSvc,
       expect.any(Map),
+      expect.stringMatching(/^[0-9a-f]{64}$/),
     );
   });
 

@@ -1,13 +1,8 @@
 /**
  * McpWatcher — incremental re-indexer for the MCP server's --watch mode.
  *
- * Watches source files for changes and incrementally updates:
- *   1. signatures in llm-context.json (always)
- *   2. vector index (only when embed: true and an embedding server is reachable)
- *
- * The call graph is deliberately excluded — rebuilding it requires full
- * tree-sitter analysis of all call sites and is too expensive for a watch loop.
- * It stays current via the post-commit hook (openlore analyze --force --embed).
+ * Updates signatures, graph subsets, text lines and function records for
+ * changed files. Keyword indexes stay live with embedding calls disabled.
  *
  * Spec 13.1 (watch-mode performance): freshness is O(change), not O(repo).
  *   • Per-file events COALESCE into one batched flush (single debounce timer +
@@ -16,9 +11,8 @@
  *   • The patched llm-context is handed to the MCP read cache in place
  *     (primeContextCache), so the next tool call is a cache HIT — no 2.1 MB
  *     cold re-parse — even after the disk write.
- *   • Vector updates are row-level (VectorIndex.updateFiles), not a full-corpus
- *     read+overwrite, and run on a separate lower-priority lane so signature
- *     freshness never blocks on embedding.
+ *   • VectorIndex.updateFiles rebuilds changed rows and republishes the corpus
+ *     on a separate lane so signature freshness never blocks on embedding.
  *   • VCS-flood / bulk batches are detected and collapsed to a single refresh.
  *   • stderr emits one summary line per batch by default (per-file detail behind
  *     OPENLORE_WATCH_DEBUG).
@@ -100,9 +94,9 @@ export interface McpWatcherOptions {
   maxBatchMs?: number;
   /** Batch size that trips VCS-flood handling (default: WATCH_BULK_THRESHOLD) */
   bulkThreshold?: number;
-  /** Run the live vector update; false = signatures-only (default: true) */
+  /** Allow embedding service calls. Keyword indexes always refresh. */
   embed?: boolean;
-  /** Above this many watched source files, auto-degrade to signatures-only */
+  /** Above this many watched source files, disable live embedding calls. */
   embedFileCeiling?: number;
   /** Extra glob patterns to ignore in addition to defaults */
   ignore?: string[];
@@ -121,7 +115,14 @@ interface ChangedFile {
   content: string;
 }
 
-export const SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|py|go|rs|rb|java|kt|php|cs|cpp|cc|cxx|h|hpp|c|swift)$/;
+interface BatchOptions {
+  syncFlush?: boolean;
+  /** A one-shot reindex must report failures before the CLI advances its marker. */
+  strict?: boolean;
+  fingerprint?: () => Promise<string>;
+}
+
+export const SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|php|cs|cpp|cc|cxx|h|hpp|c|swift)$/;
 // HTML is watched too. detectLanguage() returns 'unknown' for it, so it takes a
 // dedicated path: an edit refreshes the literal-text line index, the inline-
 // <script> call-graph nodes (blanked → JavaScript in buildGraphSubset), and the
@@ -224,7 +225,7 @@ export class McpWatcher {
   private pendingDeletions = new Set<string>();     // absolute paths of unlinked files
   private debounceTimer?: ReturnType<typeof setTimeout>;
   private maxBatchTimer?: ReturnType<typeof setTimeout>;
-  private running = false;                           // single-flight for the signature flush
+  private running?: Promise<void>;                   // single-flight for the signature flush
   private vcsBulkFlag = false;                       // set by the .git ref watcher
 
   // ── Embedding lane (Step 4 — decoupled, lower priority) ─────────────────────
@@ -233,7 +234,7 @@ export class McpWatcher {
   private embedFiles = new Map<string, string>();    // rel → content awaiting embed
   private embedNodes = new Map<string, FunctionNode>(); // id → node awaiting embed
   private embedTimer?: ReturnType<typeof setTimeout>;
-  private embedRunning = false;
+  private embedRunning?: Promise<void>;
   private lastEmbedContext?: CachedContext;
   private vectorRebuild: string | null = null;      // semantic index refused an incremental update
   private vectorPublished = false;                   // an incremental vector update was published
@@ -270,7 +271,7 @@ export class McpWatcher {
         this.embedDegraded = true;
         process.stderr.write(
           `[mcp-watcher] ${count}+ source files exceed the live-embed ceiling ` +
-          `(${this.embedFileCeiling}); running signatures-only — embeddings refresh at commit\n`
+          `(${this.embedFileCeiling}); live embedding calls disabled\n`
         );
       }
     }
@@ -333,31 +334,31 @@ export class McpWatcher {
 
     process.stderr.write(
       `[mcp-watcher] watching ${this.rootPath}` +
-      `${this.embed && !this.embedDegraded ? '' : ' (signatures-only)'}\n`
+      `${this.embed && !this.embedDegraded ? '' : ' (no live embeddings)'}\n`
     );
   }
 
   async stop(): Promise<void> {
+    await this.fsWatcher?.close();
+    await this.gitWatcher?.close();
+    await this.running;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     if (this.maxBatchTimer) clearTimeout(this.maxBatchTimer);
     if (this.embedTimer) clearTimeout(this.embedTimer);
     this.debounceTimer = this.maxBatchTimer = this.embedTimer = undefined;
     // Best-effort: drain anything still queued so a save/delete right before
     // shutdown is not lost. Deletions first, then changes (same order as flush).
-    if (!this.running) {
-      if (this.pendingDeletions.size > 0) {
-        const dels = Array.from(this.pendingDeletions);
-        this.pendingDeletions.clear();
-        try { await this.handleDeletions(dels); } catch { /* ignore */ }
-      }
-      if (this.pending.size > 0) {
-        const batch = Array.from(this.pending);
-        this.pending.clear();
-        try { await this.handleBatch(batch, { syncFlush: true }); } catch { /* ignore */ }
-      }
+    if (this.pendingDeletions.size > 0) {
+      const dels = Array.from(this.pendingDeletions);
+      this.pendingDeletions.clear();
+      try { await this.handleDeletions(dels); } catch { /* ignore */ }
     }
-    await this.fsWatcher?.close();
-    await this.gitWatcher?.close();
+    await this.drainEmbeds();
+    if (this.pending.size > 0) {
+      const batch = Array.from(this.pending);
+      this.pending.clear();
+      try { await this.handleBatch(batch, { syncFlush: true }); } catch { /* ignore */ }
+    }
     process.stderr.write('[mcp-watcher] stopped\n');
   }
 
@@ -415,15 +416,14 @@ export class McpWatcher {
     const deletions = Array.from(this.pendingDeletions);
     this.pending.clear();
     this.pendingDeletions.clear();
-    this.running = true;
     // Deletions first (remove stale state), then re-index the changed/added files.
-    (async () => {
+    this.running = (async () => {
       if (deletions.length > 0) await this.handleDeletions(deletions);
       if (batch.length > 0) await this.handleBatch(batch);
     })()
-      .catch((err) => process.stderr.write(`[mcp-watcher] error: ${(err as Error).message}\n`))
+      .catch((err) => { process.stderr.write(`[mcp-watcher] error: ${(err as Error).message}\n`); })
       .finally(() => {
-        this.running = false;
+        this.running = undefined;
         if (this.pending.size > 0 || this.pendingDeletions.size > 0) {
           this.debounceTimer = setTimeout(() => this.flush(), this.debounceMs);
         }
@@ -485,8 +485,17 @@ export class McpWatcher {
   async reindexDelta(delta: { changed?: string[]; deleted?: string[] }): Promise<{ changed: number; deleted: number }> {
     const deleted = delta.deleted ?? [];
     const changed = delta.changed ?? [];
-    if (deleted.length > 0) await this.handleDeletions(deleted);
-    if (changed.length > 0) await this.handleBatch(changed, { syncFlush: true });
+    this.vectorRebuild = null;
+    this.vectorPublished = false;
+    // Bind all search tables in this delta to the same source snapshot.
+    // A full analysis has its own fingerprint and is deliberately not advanced.
+    let basis: Promise<string> | undefined;
+    const opts = {
+      strict: true, syncFlush: true,
+      fingerprint: () => basis ??= computeProjectFingerprint(this.rootPath),
+    };
+    if (deleted.length > 0) await this.handleDeletions(deleted, opts);
+    if (changed.length > 0) await this.handleBatch(changed, opts);
     return { changed: changed.length, deleted: deleted.length };
   }
 
@@ -497,12 +506,13 @@ export class McpWatcher {
    *   • ONE signature patch + ONE llm-context persist + ONE read-cache handoff;
    *   • ONE vector update (inline when syncFlush, else on the embed lane).
    */
-  private async handleBatch(absPaths: string[], opts: { syncFlush?: boolean } = {}): Promise<void> {
+  private async handleBatch(absPaths: string[], opts: BatchOptions = {}): Promise<void> {
     // Re-derive through the perimeter at the head of every write cycle — see
     // resolveOutputPath(). A refusal here must stop the cycle, not crash the watcher.
     try {
       this.resolveOutputPath();
     } catch (err) {
+      if (opts.strict) throw err;
       process.stderr.write(
         `Watcher: re-indexing of ${this.rootPath} stopped — its analysis directory is no longer inside ` +
         `this server's write perimeter (${err instanceof Error ? err.message : String(err)}).
@@ -525,7 +535,8 @@ export class McpWatcher {
       let content: string;
       try {
         content = await readFile(abs, 'utf-8');
-      } catch {
+      } catch (err) {
+        if (opts.strict) throw err;
         continue; // file may have been deleted between the event and now
       }
       files.push({ rel, abs, content });
@@ -536,6 +547,7 @@ export class McpWatcher {
     //    store for the whole batch. Content-hash skip drops no-op autosaves.
     const changedFiles: ChangedFile[] = [];
     const changedNodes: FunctionNode[] = [];
+    const pendingHashes = new Map<string, string>();
     if (EdgeStore.exists(this.outputPath)) {
       const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
       try {
@@ -543,6 +555,7 @@ export class McpWatcher {
         // An incremental per-file update on a wiped store would leave a PARTIAL graph
         // (only the changed file's nodes). Skip it — a full `analyze` must rebuild.
         if (store.wasReset) {
+          if (opts.strict) throw new Error('The graph index was reset. Run "openlore analyze --force".');
           process.stderr.write(
             '[mcp-watcher] graph index was reset by a schema-version upgrade — scheduling a background rebuild. ' +
             'Skipping incremental update to avoid a partial graph.\n'
@@ -578,7 +591,14 @@ export class McpWatcher {
             store.replaceFileNodes(f.rel, newNodes);
             store.insertEdges(newEdges);
             store.insertCfgs(newCfgs);
-            store.setFileHash(f.rel, newHash);
+            // A failed one-shot pass must replay this file, even when the graph
+            // already contains the new nodes or the user reverts the edit.
+            if (opts.strict) {
+              store.deleteFileHash(f.rel);
+              pendingHashes.set(f.rel, newHash);
+            } else {
+              store.setFileHash(f.rel, newHash);
+            }
           });
 
           changedFiles.push({ rel: f.rel, content: f.content });
@@ -604,6 +624,7 @@ export class McpWatcher {
     //    means the next tool call is a cache HIT — no cold 2.1 MB re-parse.
     const context = await this.loadContext();
     if (!context) {
+      if (opts.strict) throw new Error(`Cannot read ${this.contextPath}. Run "openlore analyze".`);
       process.stderr.write(`[mcp-watcher] no context at ${this.contextPath} — run analyze first\n`);
       return;
     }
@@ -620,25 +641,37 @@ export class McpWatcher {
     //      (source + HTML). Runs regardless of the embed setting (BM25-only).
     //      File deletions are handled separately by handleDeletions (the 'unlink'
     //      lane), which drops the removed file's lines from this index.
-    await this.updateTextLines(changedFiles);
+    await this.updateTextLines(changedFiles, opts);
 
     // 3.6. Dependency graph — keep dependency-graph.json's file→file import edges
     //      live (get_file_dependencies reads that static artifact). Incremental,
     //      O(change): re-resolve the changed files' imports and splice their
     //      edges, recompute in/out-degree. Global metrics (pageRank, clusters,
     //      betweenness) are O(graph) and left to the next full `analyze`.
-    await this.updateDependencyGraph(changedFiles);
+    await this.updateDependencyGraph(changedFiles, opts.strict);
 
     // 4. Vector update — decoupled from signature freshness (Step 4).
     const isBulk = consumedVcsBulk || changedFiles.length >= this.bulkThreshold;
-    if (this.embed && !this.embedDegraded && this.hasGraph(context)) {
+    // An empty graph after removing the last function is still a real change.
+    if (EdgeStore.exists(this.outputPath) || inlineCallGraph(context)) {
       if (opts.syncFlush) {
         // Direct handleChange path: inline so callers/tests observe it.
-        await this.updateVectors(context, changedFiles, changedNodes);
+        await this.updateVectors(context, changedFiles, changedNodes, opts);
       } else {
         // Watcher path: schedule on the lower-priority embed lane. On a bulk
         // event this still collapses to a single deferred pass.
         this.scheduleEmbed(context, changedFiles, changedNodes);
+      }
+    }
+
+    if (pendingHashes.size && !this.vectorRebuild) {
+      const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
+      try {
+        store.transaction(() => {
+          for (const [rel, hash] of pendingHashes) store.setFileHash(rel, hash);
+        });
+      } finally {
+        store.close();
       }
     }
 
@@ -693,22 +726,6 @@ export class McpWatcher {
    * in-memory read cache (primeContextCache) the right channel to prime; a custom
    * `outputPath` (tests / non-standard installs) writes only to disk.
    */
-  /**
-   * Is there a call graph at all — WITHOUT materializing it. The store answers
-   * with a COUNT; an analysis from an older version answers with its inline copy.
-   */
-  private hasGraph(context: CachedContext): boolean {
-    if (EdgeStore.exists(this.outputPath)) {
-      const es = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
-      try {
-        if (es.countNodes() > 0) return true;
-      } finally {
-        es.close();
-      }
-    }
-    return !!inlineCallGraph(context);
-  }
-
   private get usesStandardLayout(): boolean {
     return this.outputPath === join(this.rootPath, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
   }
@@ -773,7 +790,16 @@ export class McpWatcher {
 
   // ── Embedding lane (Step 4) ──────────────────────────────────────────────────
 
+  /** Re-parsing a file also supersedes functions dropped since its previous save. */
+  private dropQueuedFiles(rels: Set<string>): void {
+    for (const rel of rels) this.embedFiles.delete(rel);
+    for (const [id, node] of this.embedNodes) {
+      if (rels.has(node.filePath)) this.embedNodes.delete(id);
+    }
+  }
+
   private scheduleEmbed(context: CachedContext, changedFiles: ChangedFile[], nodes: FunctionNode[]): void {
+    this.dropQueuedFiles(new Set(changedFiles.map(f => f.rel)));
     for (const f of changedFiles) this.embedFiles.set(f.rel, f.content);
     for (const node of nodes) this.embedNodes.set(node.id, node);
     this.lastEmbedContext = context;
@@ -783,25 +809,29 @@ export class McpWatcher {
     this.embedTimer = setTimeout(() => void this.runEmbedLane(), this.debounceMs);
   }
 
+  /** A delete or shutdown must not race a queued read/modify/publish. */
+  private async drainEmbeds(): Promise<void> {
+    await this.embedRunning;
+    if (this.embedTimer) clearTimeout(this.embedTimer);
+    this.embedTimer = undefined;
+    await this.runEmbedLane();
+  }
+
   private async runEmbedLane(): Promise<void> {
-    if (this.embedRunning) {
-      // Re-arm: drain again once the in-flight pass finishes.
-      this.embedTimer = setTimeout(() => void this.runEmbedLane(), this.debounceMs);
-      return;
-    }
+    if (this.embedRunning) return; // the in-flight pass re-arms in finally
     if (this.embedFiles.size === 0 || !this.lastEmbedContext) return;
     const changedFiles: ChangedFile[] = Array.from(this.embedFiles, ([rel, content]) => ({ rel, content }));
     const nodes = Array.from(this.embedNodes.values());
     const context = this.lastEmbedContext;
     this.embedFiles.clear();
     this.embedNodes.clear();
-    this.embedRunning = true;
+    this.embedRunning = this.updateVectors(context, changedFiles, nodes);
     try {
-      await this.updateVectors(context, changedFiles, nodes);
+      await this.embedRunning;
     } catch (err) {
       process.stderr.write(`[mcp-watcher] embed error: ${(err as Error).message}\n`);
     } finally {
-      this.embedRunning = false;
+      this.embedRunning = undefined;
       if (this.embedFiles.size > 0) {
         this.embedTimer = setTimeout(() => void this.runEmbedLane(), this.debounceMs);
       }
@@ -812,7 +842,9 @@ export class McpWatcher {
    * Row-level vector update for the changed files only (Step 3). Falls back to a
    * silent no-op when no embedding service and no index are available.
    */
-  private async updateVectors(context: CachedContext, changedFiles: ChangedFile[], changedNodes: FunctionNode[]): Promise<void> {
+  private async updateVectors(
+    context: CachedContext, changedFiles: ChangedFile[], changedNodes: FunctionNode[], opts: BatchOptions = {},
+  ): Promise<void> {
     try {
       const { VectorIndex } = await import('../analyzer/vector-index.js');
       const { EmbeddingService } = await import('../analyzer/embedding-service.js');
@@ -820,12 +852,14 @@ export class McpWatcher {
 
       if (!VectorIndex.exists(this.outputPath)) return;
 
-      let embedSvc: InstanceType<typeof EmbeddingService> | null;
-      try {
-        embedSvc = EmbeddingService.fromEnv();
-      } catch {
-        const cfg = await readOpenLoreConfig(this.rootPath);
-        embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
+      let embedSvc: InstanceType<typeof EmbeddingService> | null = null;
+      if (this.embed && !this.embedDegraded) {
+        try {
+          embedSvc = EmbeddingService.fromEnv();
+        } catch {
+          const cfg = await readOpenLoreConfig(this.rootPath);
+          embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
+        }
       }
       // embedSvc may be null: updateFiles then refreshes a BM25-only corpus,
       // keeping the keyword index live in watch mode; a semantic index it cannot
@@ -843,7 +877,6 @@ export class McpWatcher {
       const storeHasGraph = EdgeStore.exists(this.outputPath) && (() => {
         const es = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
         try {
-          if (es.countNodes() === 0) return false;
           hubIds = new Set(es.getHubs(Number.MAX_SAFE_INTEGER).map((n) => n.id));
           entryIds = new Set(es.getEntryPoints(Number.MAX_SAFE_INTEGER).map((n) => n.id));
           if (changedNodes.length === 0) {
@@ -877,7 +910,7 @@ export class McpWatcher {
         entryIds,
         embedSvc,
         fileContents,
-        await computeProjectFingerprint(this.rootPath),
+        await (opts.fingerprint?.() ?? computeProjectFingerprint(this.rootPath)),
       );
       this.vectorPublished = true;
 
@@ -890,6 +923,7 @@ export class McpWatcher {
       }
     } catch (err) {
       if (this.refusedVectorUpdate(err)) return;
+      if (opts.strict) throw err;
       process.stderr.write(`[mcp-watcher] embed error: ${(err as Error).message}\n`);
     }
   }
@@ -898,16 +932,18 @@ export class McpWatcher {
    * Row-level literal-text line update for the changed files. No-op when the
    * text-line index has not been built. Never throws into the batch loop.
    */
-  private async updateTextLines(changedFiles: ChangedFile[]): Promise<void> {
+  private async updateTextLines(changedFiles: ChangedFile[], opts: BatchOptions): Promise<void> {
     try {
       const { TextLineIndex } = await import('../analyzer/text-line-index.js');
       if (!TextLineIndex.exists(this.outputPath)) return;
       const changed = changedFiles.map((f) => ({ filePath: f.rel, content: f.content }));
-      await TextLineIndex.updateFiles(this.outputPath, changed, [], await computeProjectFingerprint(this.rootPath));
+      const basis = await (opts.fingerprint?.() ?? computeProjectFingerprint(this.rootPath));
+      await TextLineIndex.updateFiles(this.outputPath, changed, [], basis);
       if (this.debug) {
         process.stderr.write(`[mcp-watcher] text-line index: updated ${changed.length} file(s)\n`);
       }
     } catch (err) {
+      if (opts.strict) throw err;
       process.stderr.write(`[mcp-watcher] text-line error: ${(err as Error).message}\n`);
     }
   }
@@ -992,12 +1028,13 @@ export class McpWatcher {
    * text-line rows, vector rows, and dependency-graph node + edges. Best-effort;
    * a failure in one lane does not block the others.
    */
-  private async handleDeletions(absPaths: string[]): Promise<void> {
+  private async handleDeletions(absPaths: string[], opts: BatchOptions = {}): Promise<void> {
     // Deletion is idempotent removal, so no need to filter — each lane no-ops for
     // a path it never indexed. (Watch-ignored paths like *.test.ts never reach
     // here anyway: chokidar prunes them, so no unlink fires.)
     const rels = absPaths.map((abs) => relative(this.rootPath, abs));
     if (rels.length === 0) return;
+    this.dropQueuedFiles(new Set(rels));
 
     // 1. Call-graph store — deleteEdgesForFile removes edges where the file is
     //    caller OR callee, so incoming edges don't dangle.
@@ -1010,9 +1047,11 @@ export class McpWatcher {
             store.deleteNodesForFile(rel);
             store.deleteCfgForFile(rel);
             store.deleteClassesForFile(rel);
+            store.deleteFileHash(rel);
           }
         });
       } catch (err) {
+        if (opts.strict) throw err;
         process.stderr.write(`[mcp-watcher] delete (graph) error: ${(err as Error).message}\n`);
       } finally {
         store.close();
@@ -1021,6 +1060,7 @@ export class McpWatcher {
 
     // 2. Signatures in llm-context.json.
     const context = await this.loadContext();
+    if (!context && opts.strict) throw new Error(`Cannot read ${this.contextPath}. Run "openlore analyze".`);
     if (context?.signatures) {
       const relSet = new Set(rels);
       const kept = context.signatures.filter((m) => !relSet.has(m.path));
@@ -1031,7 +1071,7 @@ export class McpWatcher {
     }
 
     let basis: Promise<string> | undefined;
-    const fingerprint = () => basis ??= computeProjectFingerprint(this.rootPath);
+    const fingerprint = opts.fingerprint ?? (() => basis ??= computeProjectFingerprint(this.rootPath));
 
     // 3. Text-line index — drop the deleted files' lines.
     try {
@@ -1040,6 +1080,7 @@ export class McpWatcher {
         await TextLineIndex.updateFiles(this.outputPath, [], rels, await fingerprint());
       }
     } catch (err) {
+      if (opts.strict) throw err;
       process.stderr.write(`[mcp-watcher] delete (text) error: ${(err as Error).message}\n`);
     }
 
@@ -1047,6 +1088,8 @@ export class McpWatcher {
     try {
       const { VectorIndex } = await import('../analyzer/vector-index.js');
       if (VectorIndex.exists(this.outputPath)) {
+        // Wait for an in-flight publication, or its old copy can undo this delete.
+        await this.drainEmbeds();
         await VectorIndex.updateFiles(
           this.outputPath, [], new Set(rels), context?.signatures ?? [],
           new Set(), new Set(), undefined, undefined, await fingerprint(),
@@ -1055,12 +1098,13 @@ export class McpWatcher {
       }
     } catch (err) {
       if (!this.refusedVectorUpdate(err)) {
+        if (opts.strict) throw err;
         process.stderr.write(`[mcp-watcher] delete (vector) error: ${(err as Error).message}\n`);
       }
     }
 
     // 5. Dependency graph — remove the deleted nodes and every edge touching them.
-    await this.removeFromDependencyGraph(absPaths);
+    await this.removeFromDependencyGraph(absPaths, opts.strict);
 
     if (this.debug) {
       process.stderr.write(`[mcp-watcher] reconciled ${rels.length} deletion(s)\n`);

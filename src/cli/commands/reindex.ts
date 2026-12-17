@@ -152,7 +152,7 @@ export const reindexCommand = new Command('reindex')
   )
   .option(
     '--no-embed',
-    'Skip vector re-embedding — refresh graph/signatures only (BM25)',
+    'Refresh graph, signatures and keyword indexes without calling an embedding service',
   )
   .option(
     '--json',
@@ -201,9 +201,10 @@ export const reindexCommand = new Command('reindex')
       // vectors (no generation, another or one-sided unnamed model, no embedder),
       // plus the lag marker an earlier refusal left. Graph and signatures are still
       // brought up to date; the reindex marker stays.
-      const blocker = (options.embed ?? true)
-        ? await VectorIndex.incrementalUpdateBlocker(outputPath, await configuredEmbedder(rootPath).catch(() => null))
-        : null;
+      const embed = options.embed ?? true;
+      const blocker = await VectorIndex.incrementalUpdateBlocker(
+        outputPath, embed ? await configuredEmbedder(rootPath).catch(() => null) : null, embed,
+      );
       // The text says what this run did to the vector index: deletions may have been
       // published before a change was refused.
       const failVectorIndex = (cause: string, published: boolean, report: Record<string, unknown>): void => {
@@ -258,7 +259,7 @@ export const reindexCommand = new Command('reindex')
         logger.blank();
       }
 
-      const watcher = new McpWatcher({ rootPath, outputPath, embed: options.embed ?? true });
+      const watcher = new McpWatcher({ rootPath, outputPath, embed });
       const applied = await watcher.reindexDelta({ changed, deleted });
       const durationMs = Date.now() - startTime;
 
@@ -269,7 +270,7 @@ export const reindexCommand = new Command('reindex')
       if (refusal) {
         failVectorIndex(refusal, watcher.vectorIndexPublished, {
           base, changed: applied.changed, deleted: applied.deleted,
-          embed: options.embed ?? true, durationMs,
+          embed, durationMs,
         });
         return;
       }
@@ -282,7 +283,7 @@ export const reindexCommand = new Command('reindex')
           base,
           changed: applied.changed,
           deleted: applied.deleted,
-          embed: options.embed ?? true,
+          embed,
           durationMs,
         }) + '\n');
       } else {
