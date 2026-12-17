@@ -397,6 +397,21 @@ describe('isCacheFresh', () => {
     expect(await isCacheFresh(tmpDir)).toBe(true);
   });
 
+  it('keeps the search metadata readable on large trees and checks the catch-up records separately', async () => {
+    const { publishedAnalysisFingerprint } = await import('../../analyzer/vector-store.js');
+    const { analysisBase } = await import('../../drift/reindex-state.js');
+    const dir = join(tmpDir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+    await mkdir(dir, { recursive: true });
+    const hash = 'c'.repeat(64);
+    const sourceStamps = Array.from({ length: 3100 }, (_, i) => String(i).padStart(44, 'x'));
+    await writeAnalysisFingerprint(tmpDir, dir, 3100, { hash, sourceStamps });
+    expect(publishedAnalysisFingerprint(dir)).toBe(hash);
+    expect((await analysisBase(dir)).sourceStamps).toEqual(sourceStamps);
+    await writeFile(join(dir, 'source-stamps.json'), '{}');
+    await expect(analysisBase(dir)).rejects.toThrow(/analyze --force/);
+    expect(publishedAnalysisFingerprint(dir)).toBe(hash);
+  });
+
   it('keeps a stable byte-level digest across roots and timestamps, independent of locale', async () => {
     const root = join(tmpDir, 'from');
     const moved = join(tmpDir, 'to');

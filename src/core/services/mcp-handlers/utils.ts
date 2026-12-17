@@ -10,7 +10,7 @@ import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
 import { EdgeStore } from '../edge-store.js';
 import { dirtyPaths } from '../../drift/index-worktree.js';
-import { ARTIFACT_FINGERPRINT, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
+import { ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
 
 /** LLMContext with optional SQLite edge store attached (present when call-graph.db exists). */
 export type CachedContext = LLMContext & {
@@ -598,10 +598,15 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
   // A later checkout may have neither the local edits nor the untracked
   // modules we indexed. Git no longer lists them in the recipient's status.
   const dirty = commit ? await dirtyPaths(root).then(paths => paths.filter(fingerprintSource)).catch(() => null) : [];
+  // Keep the public fingerprint below the search reader's 8 KiB metadata cap.
+  // The sidecar is for Git catch-up only. Bind it to this exact analysis.
+  const records = JSON.stringify({ sourceStamps, dirty: dirty ?? [] });
+  const recordsSha256 = createHash('sha256').update(records).digest('hex');
+  await writeFile(writeUnderApprovedDir(outputPath, ARTIFACT_SOURCE_STAMPS), records);
   await writeFile(
     writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
-    JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, sourceStamps, commit,
-      computedAt: new Date().toISOString(), fileCount, ...(dirty?.length ? { dirty } : {}) })
+    JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, recordsSha256, commit,
+      computedAt: new Date().toISOString(), fileCount })
   );
   // A full build also recovers from an interrupted or unreadable delta marker.
   for (const name of ['reindex-pending.json', 'reindex-state.json']) {

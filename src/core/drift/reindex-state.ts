@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
-import { ARTIFACT_FINGERPRINT } from '../../constants.js';
+import { ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS } from '../../constants.js';
 
 /** Marker persisted under .openlore/analysis so the next reindex knows the base. */
 export const REINDEX_STATE_FILE = 'reindex-state.json';
@@ -38,14 +38,24 @@ interface AnalysisBase {
   dirty?: string[];
 }
 
-export async function analysisBase(outputPath: string): Promise<AnalysisBase> {
+export async function analysisBase(outputPath: string, withRecords = true): Promise<AnalysisBase> {
+  let value;
   try {
-    const value = JSON.parse(await readFile(join(outputPath, ARTIFACT_FINGERPRINT), 'utf-8'));
+    value = JSON.parse(await readFile(join(outputPath, ARTIFACT_FINGERPRINT), 'utf-8'));
     if (!value || (value.dirty && !Array.isArray(value.dirty))) throw new Error();
-    return value;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
     throw new Error('Cannot read fingerprint.json. Run "openlore analyze --force" to rebuild.');
+  }
+  if (!withRecords || !value.recordsSha256) return value;
+  try {
+    const raw = await readFile(join(outputPath, ARTIFACT_SOURCE_STAMPS), 'utf8');
+    if (createHash('sha256').update(raw).digest('hex') !== value.recordsSha256) throw new Error();
+    const { dirty, sourceStamps } = JSON.parse(raw);
+    if (!Array.isArray(dirty) || (sourceStamps && !Array.isArray(sourceStamps))) throw new Error();
+    return { ...value, dirty, sourceStamps };
+  } catch {
+    throw new Error(`Missing or invalid ${ARTIFACT_SOURCE_STAMPS}. Run "openlore analyze --force" to rebuild.`);
   }
 }
 
@@ -61,7 +71,7 @@ export async function writeState(outputPath: string, name: string, state: Omit<R
 // outlive their working-tree changes, as can the first writes of a failed batch.
 export async function rememberDelta(root: string, outputPath: string, paths: string[]): Promise<void> {
   if (!paths.length || !existsSync(outputPath)) return;
-  const fp = await analysisBase(outputPath);
+  const fp = await analysisBase(outputPath, false);
   const pending = await readState(outputPath, PENDING_FILE);
   const dirty = new Set(pending?.analysis === fp.computedAt ? pending?.dirty : []);
   for (const path of paths) dirty.add(relative(root, path).split(sep).join('/'));

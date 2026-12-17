@@ -77,6 +77,7 @@ export const ARTIFACT_REFACTOR_PRIORITIES = 'refactor-priorities.json';
 
 /** Filename for the content-hash fingerprint used for cache invalidation */
 export const ARTIFACT_FINGERPRINT = 'fingerprint.json';
+export const ARTIFACT_SOURCE_STAMPS = 'source-stamps.json';
 
 /** Filename for the SQLite call-graph edge store */
 export const ARTIFACT_CALL_GRAPH_DB = 'call-graph.db';
