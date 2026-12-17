@@ -64,11 +64,13 @@ describe('portable dependency graph', () => {
     const graph = parseDependencyGraph(JSON.stringify({
       ...legacy,
       nodes: [...legacy.nodes, { id: current, file: { path: 'src/ui/api.ts', absolutePath: current } }],
-      edges: [...legacy.edges, { source: a, target: b, importedNames: ['obsolete'] }],
+      edges: [...legacy.edges, { source: a, target: b, importedNames: ['obsolete'] },
+        { source: current, target: b, importedNames: ['replacement'] }],
     }), root);
     expect(graph.nodes).toHaveLength(2);
     expect(graph.nodes[0].metrics.pageRank).toBe(0.6);
-    expect(graph.edges).toHaveLength(2);
+    expect(graph.edges).toHaveLength(3);
+    expect(graph.edges[2]).toMatchObject({ source: current, importedNames: ['replacement'] });
     expect(graph.edges[1]).toMatchObject({ target: current, isCallEdge: true });
     graph.nodes = graph.nodes.slice(1);
     const stored = encodeDependencyGraph(graph, root);
@@ -77,6 +79,16 @@ describe('portable dependency graph', () => {
     expect(stored.rankings.byImportance).toEqual(['src/svc/rest.py']);
     expect(stored.clusters[0].files).toEqual(['src/svc/rest.py']);
     expect(stored.structuralClusters[0].files).toEqual(['src/svc/rest.py']);
+  });
+
+  it('preserves imports when the newer node in another checkout has no edges', () => {
+    const current = join(root, 'src', 'ui', 'api.ts');
+    const graph = parseDependencyGraph(JSON.stringify({
+      ...legacy,
+      nodes: [...legacy.nodes, { id: current, file: { path: 'src/ui/api.ts', absolutePath: current } }],
+      edges: [{ source: a, target: b, importedNames: ['invoice'] }],
+    }), root);
+    expect(graph.edges).toEqual([{ source: current, target: join(root, 'src/svc/rest.py'), importedNames: ['invoice'] }]);
   });
 
   it.skipIf(sep === '\\')('keeps POSIX backslashes distinct from separators through encode and rebase', () => {

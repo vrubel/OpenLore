@@ -503,7 +503,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
             logger.debug(`Could not read existing analysis summary: ${(readErr as Error).message}`);
           }
         } else {
-          logger.discovery('Source files changed since the last analysis — re-analyzing...');
+          logger.discovery('Analysis is missing, incomplete or out of date — re-analyzing...');
           logger.blank();
         }
       }

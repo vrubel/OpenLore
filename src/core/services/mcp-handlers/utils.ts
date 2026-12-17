@@ -13,7 +13,7 @@ import { EdgeStore } from '../edge-store.js';
 import { carrySearchDelta } from '../../drift/reindex-state.js';
 import { dirtyPaths, gitIgnoredDirectory } from '../../drift/index-worktree.js';
 import { analysisInputs } from '../../drift/analysis-inputs.js';
-import { DEFAULT_MAX_FILES, ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
+import { ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
 
 /** LLMContext with optional SQLite edge store attached (present when call-graph.db exists). */
 export type CachedContext = LLMContext & {
@@ -568,7 +568,7 @@ export async function computeProjectFingerprint(rootDir: string, visit?: (path: 
  * walking. Allow a full analysis to finish in that case, without certifying a
  * partial fingerprint. Perimeter refusals and storage errors still propagate.
  */
-interface FullFingerprint { hash: string; sourceStamps: string[]; inputsSha256?: string; truncated?: boolean }
+interface FullFingerprint { hash: string; sourceStamps: string[]; inputsSha256?: string; settingsSha256?: string; truncated?: boolean }
 
 /** Bind the optional offline transfer to the effective mapper options and
  * OpenSpec bytes seen during analysis. This is independent of code freshness. */
@@ -626,7 +626,8 @@ export async function captureAnalysisFingerprint(root: string, output?: string, 
     const sourceStamps: string[] = [];
     const hash = await computeProjectFingerprint(root, (_, stamp) => sourceStamps.push(stamp));
     const inputsSha256 = settings ? await transferInputsDigest(root, settings) : undefined;
-    return { hash, sourceStamps, inputsSha256 };
+    const settingsSha256 = settings && createHash('sha256').update(JSON.stringify(settings)).digest('hex');
+    return { hash, sourceStamps, inputsSha256, settingsSha256 };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code && ['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(code)) return null;
@@ -673,6 +674,7 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
     JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, recordsSha256, commit,
       truncated: value && typeof value !== 'string' ? value.truncated ?? false : undefined,
       inputsSha256: value && typeof value !== 'string' ? value.inputsSha256 : undefined,
+      settingsSha256: value && typeof value !== 'string' ? value.settingsSha256 : undefined,
       computedAt, fileCount, ignoreRulesSha256 })
   );
 }
@@ -685,13 +687,18 @@ export async function isCacheFresh(directory: string, outputPath?: string, setti
   try {
     const stored = JSON.parse(await readFile(fingerprintPath, 'utf-8'));
     if (stored?.truncated) return false;
-    // MCP invokes runAnalysis with the default cap and no CLI overrides.
+    // MCP uses the configured mapper limits without CLI overrides.
     if (!settings && !outputPath) {
       const { readOpenLoreConfig } = await import('../config-manager.js');
-      settings = analysisInputs(await readOpenLoreConfig(directory), { maxFiles: DEFAULT_MAX_FILES }).settings;
+      settings = analysisInputs(await readOpenLoreConfig(directory)).settings;
       if (stored?.inputsSha256 && !settings) return false;
     }
-    if (settings && (!stored?.inputsSha256 || stored.inputsSha256 !== await transferInputsDigest(directory, settings))) return false;
+    if (settings) {
+      const inputs = await transferInputsDigest(directory, settings);
+      if (stored?.inputsSha256 !== inputs) return false;
+      // A non-portable OpenSpec layout can still reuse a local analysis.
+      if (!inputs && stored?.settingsSha256 !== createHash('sha256').update(JSON.stringify(settings)).digest('hex')) return false;
+    }
     const directoryPath = outputPath ?? openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR);
     for (const name of ['reindex-pending.json', 'reindex-state.json']) {
       try {

@@ -1,39 +1,68 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { regularFile } from './index-worktree.js';
 
-// status can hide assume-unchanged, skip-worktree or filtered content. Compare
-// the actual buffers passed to the line index with the blobs of one Git tree.
-// Local analysis remains available even without a transferable proof.
-export async function textInputProof(root: string, commit: string) {
-  const { stdout } = await promisify(execFile)('git', ['--no-replace-objects', 'ls-tree', '-rz', '--full-tree', commit],
-    { cwd: root, maxBuffer: 64 * 1024 * 1024 });
-  const blobs = new Map<string, string>();
+const git = promisify(execFile);
+const flags = ['--no-optional-locks', '--no-replace-objects'];
+const maxBuffer = 64 * 1024 * 1024;
+interface TreeFile { root: string; path: string; oid: string }
+
+// Traverse only materialized gitlinks. Each submodule must be at the commit
+// recorded by its parent and must use its own attributes and filter drivers.
+async function collectTree(root: string, commit: string, prefix: string, blobs: Map<string, TreeFile>) {
+  const opts = { cwd: root, maxBuffer };
+  const { stdout } = await git('git', [...flags, 'ls-tree', '-rz', '--full-tree', commit], opts);
   for (const row of stdout.split('\0')) {
-    const match = /^100(?:644|755) blob ([0-9a-f]+)\t/.exec(row);
-    if (match) blobs.set(row.slice(match[0].length), match[1]);
+    const match = /^(100644|100755|160000) (?:blob|commit) ([0-9a-f]+)\t/.exec(row);
+    if (!match) continue;
+    const path = row.slice(match[0].length), oid = match[2];
+    if (match[1] === '160000') {
+      const child = join(root, path);
+      if (!existsSync(join(child, '.git'))) continue;
+      const info = await git('git', [...flags, 'rev-parse', '--verify', 'HEAD'], { cwd: child });
+      if (info.stdout.trim() !== oid) throw new Error('Submodule commit mismatch');
+      await collectTree(child, oid, prefix + path + '/', blobs);
+    } else {
+      blobs.set(prefix + path, { root, path, oid });
+    }
   }
-  const hashes = new Map<string, string>();
-  const format = commit.length === 64 ? 'sha256' : 'sha1';
-  // A flagged file might not reach FileWalker at all (deleted, replaced by
-  // a symlink or grown beyond the text size limit). Verify just those entries
-  // independently, including ignore rules that can change the whole walk.
-  const { stdout: flags } = await promisify(execFile)('git', ['ls-files', '-v', '-z'],
-    { cwd: root, maxBuffer: 64 * 1024 * 1024 });
-  for (const row of flags.split('\0')) {
+  // Assume-unchanged and skip-worktree can hide a deleted file or a changed
+  // ignore rule before it even reaches the walker. Include oversized paths.
+  const { stdout: entries } = await git('git', [...flags, 'ls-files', '-v', '-z'], opts);
+  for (const row of entries.split('\0')) {
     if (!/^[a-zS] /.test(row)) continue;
-    const name = row.slice(2);
-    if (!blobs.has(name)) continue;
-    if (!await regularFile(root, name)) return;
-    const file = join(root, name);
-    const hash = createHash(format).update('blob ' + (await stat(file)).size + '\0');
-    for await (const chunk of createReadStream(file)) hash.update(chunk);
-    if (hash.digest('hex') !== blobs.get(name)) return;
+    const path = row.slice(2);
+    const file = blobs.get(prefix + path);
+    if (!file) continue;
+    if (!await regularFile(root, path)) throw new Error('Tracked file missing');
+    const result = await git('git', [...flags, 'hash-object', '--path=' + path, '--', path], opts);
+    if (result.stdout.trim() !== file.oid) throw new Error('Tracked file changed');
   }
+}
+
+// For translated checkouts ask Git to normalize the actual indexed buffer.
+// A lossy clean filter alone could hide private edits, so also check that the
+// stored blob produces those exact bytes on checkout (or only CRLF differs).
+function matchesBlob(file: TreeFile, bytes: Buffer): boolean {
+  const blob = (input: Buffer) => createHash(file.oid.length === 64 ? 'sha256' : 'sha1')
+    .update('blob ' + input.length + '\0').update(input).digest('hex');
+  if (blob(bytes) === file.oid) return true;
+  const opts = { cwd: file.root, maxBuffer, stdio: 'pipe' as const };
+  try {
+    const clean = execFileSync('git', [...flags, 'hash-object', '--path=' + file.path, '--stdin'], { ...opts, input: bytes });
+    if (clean.toString().trim() !== file.oid) return false;
+    if (blob(Buffer.from(bytes.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')) === file.oid) return true;
+    return execFileSync('git', [...flags, 'cat-file', '--filters', '--path=' + file.path, file.oid], opts).equals(bytes);
+  } catch { return false; }
+}
+
+export async function textInputProof(root: string, commit: string) {
+  const blobs = new Map<string, TreeFile>();
+  await collectTree(root, commit, '', blobs);
+  const hashes = new Map<string, string>();
   let valid = true;
   return {
     // A clean checkout can cross the limit after LF/CRLF or LFS conversion.
@@ -46,8 +75,8 @@ export async function textInputProof(root: string, commit: string) {
     add(path: string, bytes: Buffer) {
       if (!valid) return;
       const name = path.split(sep).join('/');
-      const blob = createHash(format).update('blob ' + bytes.length + '\0').update(bytes).digest('hex');
-      if (blobs.get(name) !== blob || hashes.has(name)) { valid = false; return; }
+      const file = blobs.get(name);
+      if (!file || hashes.has(name) || !matchesBlob(file, bytes)) { valid = false; return; }
       hashes.set(name, createHash('sha256').update(bytes).digest('hex'));
     },
     finish() {

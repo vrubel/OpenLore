@@ -52,6 +52,9 @@ function remap(graph: StoredGraph, rootPath: string, local: boolean): StoredGrap
   const windowsIds = new Set<string>();
   const ids = new Map<string, string>();
   const nodes = new Map<string, StoredNode>();
+  // A sparse duplicate written after a move can have no imports at all.
+  // Only supersede the previous source when a replacement edge set exists.
+  const withImports = new Set((graph.edges ?? []).filter(edge => !edge.httpEdge && !edge.isCallEdge).map(edge => edge.source));
   const superseded = new Set<string>();
   const original = new Map<string, string>();
 
@@ -69,8 +72,10 @@ function remap(graph: StoredGraph, rootPath: string, local: boolean): StoredGrap
     // checkout. Keep the analyzed metadata and the latest outgoing imports.
     const previous = nodes.get(id);
     const earlier = original.get(id);
-    if (earlier && earlier !== node.id) superseded.add(earlier);
-    original.set(id, node.id);
+    if (withImports.has(node.id)) {
+      if (earlier && earlier !== node.id) superseded.add(earlier);
+      original.set(id, node.id);
+    }
     const next = previous ?? { ...node, id, file };
     if (windows && next.cluster) next.cluster = { ...next.cluster, name: slashes(next.cluster.name) };
     nodes.set(id, next);

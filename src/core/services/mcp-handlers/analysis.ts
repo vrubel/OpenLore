@@ -101,7 +101,7 @@ export async function handleAnalyzeCodebase(
   }
 
   const result = await runAnalysis(absDir, outputPath, {
-    maxFiles: DEFAULT_MAX_FILES,
+    maxFiles: (await readOpenLoreConfig(absDir))?.analysis?.maxFiles ?? DEFAULT_MAX_FILES,
     include: [],
     exclude: [],
   });
