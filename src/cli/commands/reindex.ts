@@ -48,7 +48,7 @@ import {
   isSkippableFile,
   classifyFile,
 } from '../../core/drift/git-diff.js';
-import { indexWorktreeDelta } from '../../core/drift/index-worktree.js';
+import { indexWorktreeDelta, trackedPaths } from '../../core/drift/index-worktree.js';
 import {
   analysisBase, PENDING_FILE, readState, REINDEX_STATE_FILE, writeState,
 } from '../../core/drift/reindex-state.js';
@@ -209,17 +209,26 @@ export const reindexCommand = new Command('reindex')
 
       // Git may report a clean checkout with different bytes after line-ending
       // conversion. Check even when the recipient already edited a file.
-      let verifiedHash: string | undefined;
+      let verifiedHash: string | null | undefined;
       if (!state?.incremental && fp.algorithm && fp.hash) {
         const untouched = new Set(fp.sourceStamps);
         const delta = new Set(changed);
+        const tracked = await trackedPaths(rootPath);
         let incompatible = false;
         verifiedHash = await computeProjectFingerprint(rootPath, (path, stamp) => {
-          if (fp.sourceStamps && isIndexable(path) && !delta.has(join(rootPath, path)) && !untouched.has(stamp)) {
+          // Untracked visible files are already in the delta. Ignored files
+          // and files outside the incremental index cannot invalidate it.
+          if (fp.sourceStamps && isIndexable(path) && tracked.has(path) &&
+              !delta.has(join(rootPath, path)) && !untouched.has(stamp)) {
             incompatible = true;
           }
+        }).catch(error => {
+          // Search metadata is optional. Never certify an incomplete walk.
+          if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(error.code)) return null;
+          throw error;
         });
-        if (incompatible || (!changed.length && !deleted.length && fp.commit === head && verifiedHash !== fp.hash)) {
+        if (incompatible || (!fp.sourceStamps && verifiedHash && !changed.length && !deleted.length &&
+            fp.commit === head && verifiedHash !== fp.hash)) {
           logger.error('Source bytes outside the Git delta differ from the saved analysis. Run "openlore analyze --force" locally.');
           process.exitCode = 1;
           return;

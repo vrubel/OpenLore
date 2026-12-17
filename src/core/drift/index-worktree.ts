@@ -11,9 +11,36 @@ async function names(cwd: string, args: string[]): Promise<string[]> {
   return stdout.split('\0').filter(Boolean);
 }
 
+export async function gitIgnoredDirectory(root: string, dir: string): Promise<boolean> {
+  if (!dir) return false;
+  try {
+    await git('git', ['--no-optional-locks', 'check-ignore', '-q', '--', dir + '/'], { cwd: root });
+    return true;
+  } catch { return false; }
+}
+
+export async function trackedPaths(root: string): Promise<Set<string>> {
+  return new Set(await names(root, ['ls-files', '--cached', '-z']));
+}
+
 export async function dirtyPaths(root: string): Promise<string[]> {
   const entries = await names(root, ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all']);
   return entries.map(line => line.slice(3)).filter(name => !name.startsWith('.openlore/'));
+}
+
+// A portable search snapshot includes more than source files. A local note,
+// ignored configuration file or modified manifest can also be in text_lines.
+export async function cleanBuildCommit(root: string): Promise<string | undefined> {
+  try {
+    const sha = async () => (await git('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root })).stdout.trim();
+    const before = await sha();
+    const entries = await names(root, ['status', '--porcelain=v1', '-z', '--no-renames',
+      '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none']);
+    if (entries.some(line => !/^(?:!!|\?\?) \.openlore\//.test(line))) return undefined;
+    return before === await sha() ? before : undefined;
+  } catch {
+    return undefined; // Local analysis does not depend on having a Git checkout.
+  }
 }
 
 function safeRelativeName(rel: string): boolean {

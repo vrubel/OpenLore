@@ -10,8 +10,9 @@ import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
 import { EdgeStore } from '../edge-store.js';
 import { carrySearchDelta } from '../../drift/reindex-state.js';
-import { dirtyPaths } from '../../drift/index-worktree.js';
-import { ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
+import { dirtyPaths, gitIgnoredDirectory } from '../../drift/index-worktree.js';
+import { analysisInputs } from '../../drift/analysis-inputs.js';
+import { DEFAULT_MAX_FILES, ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
 
 /** LLMContext with optional SQLite edge store attached (present when call-graph.db exists). */
 export type CachedContext = LLMContext & {
@@ -517,7 +518,10 @@ const FINGERPRINT_ALGORITHM = 'sha256-path-content-v1';
 async function walkForFingerprint(root: string, dir: string, out: string[]): Promise<void> {
   // An unreadable subtree cannot prove freshness. Let the caller treat an
   // incomplete walk as a miss instead of silently hashing a smaller tree.
-  const entries = await readdir(readTarget(root, dir), { withFileTypes: true });
+  const entries = await readdir(readTarget(root, dir), { withFileTypes: true }).catch(async error => {
+    if (['EACCES', 'EPERM', 'ENOENT', 'ESTALE'].includes(error.code) && await gitIgnoredDirectory(root, dir)) return [];
+    throw error;
+  });
   for (const entry of entries) {
     // Build a portable relative path from actual names. A literal backslash
     // on POSIX is part of the name, not a separator.
@@ -563,7 +567,7 @@ export async function computeProjectFingerprint(rootDir: string, visit?: (path: 
  * walking. Allow a full analysis to finish in that case, without certifying a
  * partial fingerprint. Perimeter refusals and storage errors still propagate.
  */
-interface FullFingerprint { hash: string; sourceStamps: string[]; inputsSha256?: string }
+interface FullFingerprint { hash: string; sourceStamps: string[]; inputsSha256?: string; truncated?: boolean }
 
 /** Bind the optional offline transfer to the effective mapper options and
  * OpenSpec bytes seen during analysis. This is independent of code freshness. */
@@ -593,13 +597,33 @@ export async function transferInputsDigest(root: string, settings: unknown[]): P
   }
 }
 
-export async function captureAnalysisFingerprint(root: string): Promise<FullFingerprint | null> {
+// A subsequent build may replace only some of the graph and search tables.
+// Invalidate the earlier transfer proof before the first such write.
+export async function invalidateBuildProof(output: string): Promise<string | undefined> {
+  let metadata;
+  try {
+    metadata = JSON.parse(await readFile(readTarget(output, ARTIFACT_FINGERPRINT), 'utf8'));
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (!metadata?.cleanBuildCommit) return;
+  const proof = metadata.cleanBuildCommit;
+  delete metadata.cleanBuildCommit;
+  delete metadata.specGeneration;
+  await writeFile(writeUnderApprovedDir(output, ARTIFACT_FINGERPRINT), JSON.stringify(metadata));
+  return proof;
+}
+
+export async function captureAnalysisFingerprint(root: string, output?: string, settings?: unknown[]): Promise<FullFingerprint | null> {
+  if (output) await invalidateBuildProof(output);
   try {
     // Retain hashes of the path/content records, never an inventory of private
     // names. The first incremental pass can validate the *unchanged* files too.
     const sourceStamps: string[] = [];
     const hash = await computeProjectFingerprint(root, (_, stamp) => sourceStamps.push(stamp));
-    return { hash, sourceStamps };
+    const inputsSha256 = settings ? await transferInputsDigest(root, settings) : undefined;
+    return { hash, sourceStamps, inputsSha256 };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code && ['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(code)) return null;
@@ -637,18 +661,27 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
   await writeFile(
     writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
     JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, recordsSha256, commit,
+      truncated: value && typeof value !== 'string' ? value.truncated ?? false : undefined,
       inputsSha256: value && typeof value !== 'string' ? value.inputsSha256 : undefined,
       computedAt, fileCount })
   );
 }
 
 /** A legacy, partial or missing fingerprint permits a normal rebuild on a cache miss. */
-export async function isCacheFresh(directory: string, outputPath?: string): Promise<boolean> {
+export async function isCacheFresh(directory: string, outputPath?: string, settings?: unknown[]): Promise<boolean> {
   const fingerprintPath = outputPath
     ? readTarget(outputPath, ARTIFACT_FINGERPRINT)
     : openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_FINGERPRINT);
   try {
     const stored = JSON.parse(await readFile(fingerprintPath, 'utf-8'));
+    if (stored?.truncated) return false;
+    // MCP invokes runAnalysis with the default cap and no CLI overrides.
+    if (!settings && !outputPath) {
+      const { readOpenLoreConfig } = await import('../config-manager.js');
+      settings = analysisInputs(await readOpenLoreConfig(directory), { maxFiles: DEFAULT_MAX_FILES }).settings;
+      if (stored?.inputsSha256 && !settings) return false;
+    }
+    if (settings && (!stored?.inputsSha256 || stored.inputsSha256 !== await transferInputsDigest(directory, settings))) return false;
     const directoryPath = outputPath ?? openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR);
     for (const name of ['reindex-pending.json', 'reindex-state.json']) {
       try {

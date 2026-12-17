@@ -5,9 +5,10 @@
  * No side effects (no process.exit, no console.log).
  */
 
+import { analysisInputs } from '../core/drift/analysis-inputs.js';
 import { join } from 'node:path';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
-import { DEFAULT_MAX_FILES, OPENLORE_ANALYSIS_REL_PATH, ARTIFACT_REPO_STRUCTURE, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_LLM_CONTEXT, OPENLORE_CONFIG_REL_PATH, OPENSPEC_DIR } from '../constants.js';
+import { OPENLORE_ANALYSIS_REL_PATH, ARTIFACT_REPO_STRUCTURE, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_LLM_CONTEXT, OPENLORE_CONFIG_REL_PATH, OPENSPEC_DIR } from '../constants.js';
 import { stringifyArtifact } from '../core/analyzer/artifact-json.js';
 import { fileExists, readJsonFile } from '../utils/command-helpers.js';
 import { hydrateDependencyGraph, encodeDependencyGraph } from '../core/analyzer/dependency-graph-io.js';
@@ -65,9 +66,6 @@ async function loadCachedArtifacts(
 export async function openloreAnalyze(options: AnalyzeApiOptions = {}): Promise<AnalyzeResult> {
   const startTime = Date.now();
   const rootPath = options.rootPath ?? process.cwd();
-  const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
-  const excludePatterns = options.excludePatterns ?? [];
-  const includePatterns = options.includePatterns ?? [];
   const force = options.force ?? false;
   const outputRelPath = options.outputPath ?? `${OPENLORE_ANALYSIS_REL_PATH}/`;
   const outputPath = join(rootPath, outputRelPath);
@@ -79,11 +77,12 @@ export async function openloreAnalyze(options: AnalyzeApiOptions = {}): Promise<
     throw new Error('No openlore configuration found. Run openloreInit() first.');
   }
 
+  const { settings, maxFiles, includePatterns, excludePatterns } = analysisInputs(openloreConfig, options);
   // Reuse only a full analysis of the same source contents.
   if (!force) {
     const repoStructurePath = join(outputPath, ARTIFACT_REPO_STRUCTURE);
     if (await fileExists(repoStructurePath)) {
-      if (await isCacheFresh(rootPath, outputPath)) {
+      if (await isCacheFresh(rootPath, outputPath, settings)) {
         progress(onProgress, 'Source unchanged since analysis', 'skip');
         // Load and return existing analysis
         const repoStructure = await readJsonFile<RepoStructure>(
@@ -139,13 +138,17 @@ export async function openloreAnalyze(options: AnalyzeApiOptions = {}): Promise<
 
   // Phase 1: Repository Mapping
   progress(onProgress, 'Scanning directory structure', 'start');
-  const fingerprintHash = await captureAnalysisFingerprint(rootPath);
+  const fingerprintHash = await captureAnalysisFingerprint(rootPath, outputPath, settings);
   const mapper = new RepositoryMapper(rootPath, {
     maxFiles,
     excludePatterns: excludePatterns.length > 0 ? excludePatterns : undefined,
     includePatterns: includePatterns.length > 0 ? includePatterns : undefined,
   });
   const repoMap = await mapper.map();
+  if (fingerprintHash && repoMap.summary.analyzedFiles >= maxFiles) {
+    fingerprintHash.truncated = true;
+    delete fingerprintHash.inputsSha256;
+  }
   progress(
     onProgress,
     'Scanning directory structure',

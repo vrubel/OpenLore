@@ -466,6 +466,43 @@ describe('reindex keeps keyword and semantic search in sync', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it('leaves semantic additions pending in a keyword-only watcher until an embedder is available', async () => {
+    const base = await seedAnalysis();
+    await build(analysisDir, previous, true);
+    const before = (await functions()).identity;
+    await commitChange();
+    const watcher = new McpWatcher({ rootPath: root, embed: false });
+    await watcher.handleChange(join(root, 'a.ts'));
+    await watcher.stop();
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await functions()).identity).toEqual(before);
+    expect(existsSync(join(analysisDir, 'vector-index-behind.json'))).toBe(false);
+    const retry = await runReindex(['--since', base]);
+    expect(retry.exitCode, retry.stderr).toBe(0);
+    expect((await functions()).identity.dim).toBe(DIM);
+    expect((await (await functions()).backend.loadAll()).map(row => row.name)).toContain('baz');
+    expect(await TextLineIndex.searchText(analysisDir, 'baz')).toHaveLength(1);
+  });
+
+  it.each([VectorIndex, TextLineIndex])('replays a pending %s update after a watcher restart', async (index) => {
+    const base = await seedAnalysis();
+    await build(analysisDir, previous, false);
+    await commitChange();
+    const failure = vi.spyOn(index, 'updateFiles').mockRejectedValueOnce(new Error('watcher interrupted'));
+    const watcher = new McpWatcher({ rootPath: root, embed: false });
+    try {
+      await watcher.handleChange(join(root, 'a.ts'));
+      await watcher.stop();
+      expect(failure).toHaveBeenCalled();
+    } finally {
+      failure.mockRestore();
+    }
+    const retry = await runReindex(['--since', base, '--no-embed']);
+    expect(retry.exitCode, retry.stderr).toBe(0);
+    expect(await VectorIndex.search(analysisDir, 'baz', null)).toHaveLength(1);
+    expect(await TextLineIndex.searchText(analysisDir, 'baz')).toHaveLength(1);
+  });
+
   it('publishes the latest queued edit on stop and never brings back a queued deletion', async () => {
     await seedAnalysis();
     await build(analysisDir, previous, false);

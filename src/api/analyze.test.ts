@@ -166,7 +166,7 @@ describe('openloreAnalyze', () => {
 
     it('checks the selected output and reuses matching artifacts without rewriting their fingerprint', async () => {
       await openloreAnalyze({ rootPath: ROOT, outputPath: 'custom' });
-      expect(isCacheFresh).toHaveBeenCalledWith(ROOT, join(ROOT, 'custom'));
+      expect(isCacheFresh).toHaveBeenCalledWith(ROOT, join(ROOT, 'custom'), [undefined, './openspec', 100000, [], []]);
       expect(RepositoryMapper).not.toHaveBeenCalled();
       expect(writeAnalysisFingerprint).not.toHaveBeenCalled();
     });

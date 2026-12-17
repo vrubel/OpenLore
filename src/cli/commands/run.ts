@@ -5,6 +5,7 @@
  * Smart defaults skip unnecessary steps and detect existing setups.
  */
 
+import { analysisInputs } from '../../core/drift/analysis-inputs.js';
 import { Command } from 'commander';
 import { stat, mkdir, writeFile } from 'node:fs/promises';
 import { join, basename } from 'node:path';
@@ -373,6 +374,9 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
 
       const analysisPath = join(rootPath, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
       const analysisAge = await getAnalysisAge(analysisPath);
+      const { settings, maxFiles } = analysisInputs(openloreConfig, {
+        maxFiles: this.getOptionValueSource('maxFiles') === 'default' ? undefined : opts.maxFiles,
+      });
 
       let analysisData: {
         repoStructure: RepoStructure;
@@ -381,7 +385,7 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
         age: number;
       } | null = null;
 
-      if (analysisAge !== null && !opts.reanalyze && !opts.force && await isCacheFresh(rootPath)) {
+      if (analysisAge !== null && !opts.reanalyze && !opts.force && await isCacheFresh(rootPath, analysisPath, settings)) {
         // Use existing analysis
         console.log(`   ✓ Source unchanged since analysis (${formatAge(analysisAge)})`);
 
@@ -409,7 +413,7 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
           await mkdir(analysisPath, { recursive: true });
 
           const result = await runAnalysis(rootPath, analysisPath, {
-            maxFiles: opts.maxFiles,
+            maxFiles,
             include: [],
             exclude: [],
           });

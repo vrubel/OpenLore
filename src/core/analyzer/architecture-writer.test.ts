@@ -199,6 +199,14 @@ describe('buildArchitectureOverview', () => {
     expect(overview.clusters[0].keyFiles).toEqual(['src/main.ts']);
   });
 
+  it('keeps a literal POSIX backslash distinct from the path separator', () => {
+    const graph = makeDepGraph({
+      clusters: [makeCluster({ id: 'c1', files: ['/r/src/a\\b.ts', '/r/src/a/b.ts'] })],
+    });
+    const ctx = makeCtx(makeCallGraph([makeFn('main', 'src/a/b.ts')]));
+    expect(buildArchitectureOverview(graph, ctx, '/r').clusters[0].keyFiles).toEqual(['src/a/b.ts']);
+  });
+
   it('normalizes absolute file paths in clusters to relative', () => {
     const graph = makeDepGraph({
       clusters: [makeCluster({ id: 'c1', name: 'Core', files: [`${ROOT}/src/index.ts`, `${ROOT}/src/util.ts`] })],

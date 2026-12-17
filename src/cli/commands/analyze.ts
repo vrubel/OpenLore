@@ -5,6 +5,7 @@
  * Outputs repository map, dependency graph, and file significance scores.
  */
 
+import { analysisInputs } from '../../core/drift/analysis-inputs.js';
 import { Command } from 'commander';
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration, formatAge, getAnalysisAge, resolvePathArg, displayPathArg } from '../../utils/command-helpers.js';
 import { encodeDependencyGraph } from '../../core/analyzer/dependency-graph-io.js';
 import {
+  ARTIFACT_FINGERPRINT,
   ARTIFACT_DEPENDENCY_GRAPH,
   ARTIFACT_REFACTOR_PRIORITIES,
   ARTIFACT_REPO_STRUCTURE,
@@ -25,7 +27,8 @@ import {
   OPENLORE_ANALYSIS_REL_PATH,
   OPENLORE_CONFIG_REL_PATH,
 } from '../../constants.js';
-import { captureAnalysisFingerprint, isCacheFresh, transferInputsDigest, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
+import { captureAnalysisFingerprint, isCacheFresh, invalidateBuildProof, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
+import { cleanBuildCommit } from '../../core/drift/index-worktree.js';
 import { clearDelta } from '../../core/drift/reindex-state.js';
 import { writeUnderApprovedDir } from '../../core/services/write-target.js';
 import type { AnalyzeOptions, OpenLoreConfig } from '../../types/index.js';
@@ -140,20 +143,14 @@ export async function runAnalysis(
   // Merge config patterns with caller-supplied patterns so all entry points
   // (CLI, MCP, …) automatically respect the project configuration.
   const openloreConfig = await readOpenLoreConfig(rootPath);
-  const configExclude = openloreConfig?.analysis.excludePatterns ?? [];
-  const configInclude = openloreConfig?.analysis.includePatterns ?? [];
-  const mergedExclude = [...new Set([...configExclude, ...options.exclude])];
-  const mergedInclude = [...new Set([...configInclude, ...options.include])];
+  const { settings, includePatterns: mergedInclude, excludePatterns: mergedExclude } = analysisInputs(openloreConfig, {
+    maxFiles: options.maxFiles, includePatterns: options.include, excludePatterns: options.exclude,
+  });
 
   // Phase 1: Repository Mapping
   logger.analysis('Scanning directory structure...');
   // Read the basis before replacing any artifacts. A later edit invalidates it.
-  const fingerprintHash = await captureAnalysisFingerprint(rootPath);
-  if (fingerprintHash && openloreConfig) {
-    fingerprintHash.inputsSha256 = await transferInputsDigest(rootPath, [
-      openloreConfig.projectType, openloreConfig.openspecPath, options.maxFiles, mergedInclude, mergedExclude,
-    ]);
-  }
+  const fingerprintHash = await captureAnalysisFingerprint(rootPath, outputPath, settings);
 
   const mapper = new RepositoryMapper(rootPath, {
     maxFiles: options.maxFiles,
@@ -170,7 +167,10 @@ export async function runAnalysis(
   // signal of its own. Silence here reads as "the whole repository was analysed",
   // when in fact everything past the cutoff is missing from every artifact.
   if (repoMap.summary.analyzedFiles >= options.maxFiles) {
-    if (fingerprintHash) delete fingerprintHash.inputsSha256;
+    if (fingerprintHash) {
+      fingerprintHash.truncated = true;
+      delete fingerprintHash.inputsSha256;
+    }
     logger.warning(
       `Stopped at the ${options.maxFiles}-file cap: this analysis is a PARTIAL slice, cut off in ` +
       `traversal order, not a view of the whole repository. Raise --max-files (or analysis.maxFiles ` +
@@ -423,6 +423,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
         // Same anchor as runEmbedStep: a spec generation published without the
         // analysis fingerprint is refused by the pinned reader (PDLC-2785, D14).
         const { publishedAnalysisFingerprint } = await import('../../core/analyzer/vector-store.js');
+        await invalidateBuildProof(outputPath);
         await runSpecIndexing(rootPath, outputPath, openloreConfig, false, publishedAnalysisFingerprint(outputPath));
         return;
       }
@@ -433,7 +434,10 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       const analysisAge = await getAnalysisAge(outputPath);
 
       // Compare against this output's own source fingerprint, including --output.
-      const cacheFresh = !opts.force && analysisAge !== null && (await isCacheFresh(rootPath, outputPath));
+      const { settings } = analysisInputs(openloreConfig, {
+        maxFiles: opts.maxFiles, includePatterns: opts.include, excludePatterns: opts.exclude,
+      });
+      const cacheFresh = !opts.force && analysisAge !== null && await isCacheFresh(rootPath, outputPath, settings);
       if (analysisAge !== null && !opts.force) {
         if (cacheFresh) {
           logger.discovery(`Analysis is up to date — source unchanged (${formatAge(analysisAge)})`);
@@ -456,7 +460,9 @@ After analysis, run 'openlore generate' to create OpenSpec files.
 
             // Always (re)build the search index — incremental, so it only
             // re-embeds changed functions. keywordOnly forces a BM25 index.
-            await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, null, keywordOnly);
+            const previousProof = await invalidateBuildProof(outputPath);
+            const cleanCommit = previousProof && previousProof === await cleanBuildCommit(rootPath) ? previousProof : undefined;
+            await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, null, keywordOnly, cleanCommit);
 
             // If --ai-configs is requested, generate them even from cached analysis
             if (opts.aiConfigs) {
@@ -507,6 +513,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // Ensure output directory exists
       await ensureOutputDir(outputPath);
 
+      const cleanCommit = await cleanBuildCommit(rootPath);
       const result = await runAnalysis(rootPath, outputPath, {
         maxFiles: opts.maxFiles,
         include: opts.include,
@@ -801,7 +808,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // ========================================================================
       // Always build an index so orient() works. With embeddings when available,
       // otherwise (or with --no-embed) a keyword-only BM25 index.
-      await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, result.artifacts.llmContext, keywordOnly);
+      await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, result.artifacts.llmContext, keywordOnly, cleanCommit);
 
       // Duration
       const totalDuration = Date.now() - startTime;
@@ -837,6 +844,7 @@ async function runEmbedStep(
   force: boolean,
   llmContext: import('../../core/analyzer/artifact-generator.js').LLMContext | null,
   keywordOnly = false,
+  cleanCommit?: string,
 ): Promise<void> {
   console.log(keywordOnly ? '  Building keyword (BM25) search index...' : '  Building semantic vector index...');
   try {
@@ -931,10 +939,17 @@ async function runEmbedStep(
     // Build the literal-text line index (BM25-only, separate from the symbol
     // index) so literal strings in markup/text — UI copy, error messages — are
     // findable even when they extract no symbols. Non-fatal.
-    if (await runTextLineIndexing(rootPath, outputPath, analysisFingerprint)) await clearDelta(outputPath);
+    const textPublished = await runTextLineIndexing(rootPath, outputPath, analysisFingerprint);
+    if (textPublished) await clearDelta(outputPath);
 
-    // Also index specs if they exist
-    await runSpecIndexing(rootPath, outputPath, openloreConfig, keywordOnly, analysisFingerprint);
+    const specGeneration = await runSpecIndexing(rootPath, outputPath, openloreConfig, keywordOnly, analysisFingerprint);
+    if (cleanCommit && textPublished && specGeneration !== undefined && cleanCommit === await cleanBuildCommit(rootPath)) {
+      const path = writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT);
+      const fp = JSON.parse(await readFile(path, 'utf8'));
+      if (fp.commit === cleanCommit && fp.inputsSha256 && fp.hash && fp.hash === analysisFingerprint) {
+        await writeFile(path, JSON.stringify({ ...fp, cleanBuildCommit: cleanCommit, specGeneration }));
+      }
+    }
   } catch (embedErr) {
     console.log(`    ✗ Vector index failed: ${(embedErr as Error).message}`);
   }
@@ -998,7 +1013,7 @@ async function runSpecIndexing(
   openloreConfig: OpenLoreConfig | null,
   keywordOnly = false,
   analysisFingerprint: string | null = null,
-): Promise<void> {
+): Promise<string | null | undefined> {
   const { join: pathJoin } = await import('node:path');
   const { SpecVectorIndex } = await import('../../core/analyzer/spec-vector-index.js');
   const { readOpenLoreConfig } = await import('../../core/services/config-manager.js');
@@ -1020,7 +1035,7 @@ async function runSpecIndexing(
   const specsDir = pathJoin(rootPath, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR);
   if (!(await fileExists(specsDir))) {
     console.log(`    ℹ No ${OPENSPEC_DIR}/${OPENSPEC_SPECS_SUBDIR}/ directory found — spec index skipped`);
-    return;
+    return null;
   }
 
   const mappingJsonPath = pathJoin(outputPath, 'mapping.json');
@@ -1031,7 +1046,11 @@ async function runSpecIndexing(
     const specNote = hasEmbeddings ? '' : ' (keyword/BM25 — set EMBED_* for semantic spec search)';
     console.log(`    ✓ Spec index built (${recordCount} sections)${specNote}`);
     console.log(`    → ${displayPathArg(rootPath, outputPath)}vector-index/`);
+    const descriptor = JSON.parse(await readFile(pathJoin(outputPath, 'vector-index/specs.index.json'), 'utf8'));
+    return descriptor.generation;
   } catch (err) {
     console.log(`    ⚠ Spec index skipped: ${(err as Error).message}`);
+    if (/contains no spec\.md files|No spec sections could be parsed/.test((err as Error).message)) return null;
+    return undefined;
   }
 }

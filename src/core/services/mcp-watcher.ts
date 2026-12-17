@@ -29,7 +29,8 @@ import { isTestFile } from '../analyzer/test-file.js';
 import { regularFile } from '../drift/index-worktree.js';
 import { EdgeStore } from './edge-store.js';
 import { computeProjectFingerprint, primeContextCache, type CachedContext } from './mcp-handlers/utils.js';
-import { rememberDelta } from '../drift/reindex-state.js';
+import { publishedAnalysisFingerprint } from '../analyzer/vector-store.js';
+import { rememberDelta, readState, PENDING_FILE } from '../drift/reindex-state.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
@@ -121,7 +122,8 @@ interface BatchOptions {
   syncFlush?: boolean;
   /** A one-shot reindex must report failures before the CLI advances its marker. */
   strict?: boolean;
-  fingerprint?: () => Promise<string>;
+  fingerprint?: () => Promise<string | null>;
+  replay?: Set<string>;
 }
 
 export const SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|php|cs|cpp|cc|cxx|h|hpp|c|swift)$/;
@@ -484,18 +486,24 @@ export class McpWatcher {
     return true;
   }
 
-  async reindexDelta(delta: { changed?: string[]; deleted?: string[] }, verifiedHash?: string): Promise<{ changed: number; deleted: number }> {
+  async reindexDelta(delta: { changed?: string[]; deleted?: string[] }, verifiedHash?: string | null): Promise<{ changed: number; deleted: number }> {
     const deleted = delta.deleted ?? [];
     const changed = delta.changed ?? [];
+    // A live graph can already have the new content hash when a search
+    // publication failed. Replay pending files even after a watcher restart.
+    const prior = await readState(this.resolveOutputPath(), PENDING_FILE);
     await rememberDelta(this.rootPath, this.resolveOutputPath(), [...deleted, ...changed]);
     this.vectorRebuild = null;
     this.vectorPublished = false;
     // Bind all search tables in this delta to the same source snapshot.
     // A full analysis has its own fingerprint and is deliberately not advanced.
-    let basis: Promise<string> | undefined = verifiedHash ? Promise.resolve(verifiedHash) : undefined;
+    let basis = verifiedHash === undefined ? undefined : Promise.resolve(verifiedHash);
     const opts = {
-      strict: true, syncFlush: true,
-      fingerprint: () => basis ??= computeProjectFingerprint(this.rootPath),
+      strict: true, syncFlush: true, replay: new Set(prior?.dirty),
+      fingerprint: () => basis ??= computeProjectFingerprint(this.rootPath).catch(error => {
+        if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(error.code)) return null;
+        throw error;
+      }),
     };
     if (deleted.length > 0) await this.handleDeletions(deleted, opts);
     if (changed.length > 0) await this.handleBatch(changed, opts);
@@ -569,7 +577,7 @@ export class McpWatcher {
         for (const f of files) {
           if (store.wasReset) break;
           const newHash = createHash('sha256').update(f.content).digest('hex');
-          if (store.getFileHash(f.rel) === newHash) continue; // no-op autosave
+          if (store.getFileHash(f.rel) === newHash && !opts.replay?.has(f.rel.split(sep).join('/'))) continue; // no-op autosave
 
           // Reverse lookup BEFORE delete so we know which files call into this one.
           const callerFiles = store.getCallerFiles(f.rel);
@@ -865,6 +873,15 @@ export class McpWatcher {
           embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
         }
       }
+      // Watch mode can run without an embedder. Its durable pending paths
+      // let the next configured reindex fill missing vectors incrementally.
+      if (!opts.strict && !embedSvc) {
+        const blocker = await VectorIndex.incrementalUpdateBlocker(this.outputPath, null, true);
+        if (blocker?.reason === 'no-embedder') {
+          process.stderr.write('[mcp-watcher] Semantic update pending. Run openlore reindex with the configured embedder.\n');
+          return;
+        }
+      }
       // embedSvc may be null: updateFiles then refreshes a BM25-only corpus,
       // keeping the keyword index live in watch mode; a semantic index it cannot
       // keep valid is left unchanged (VectorIndexRebuildRequired, see below).
@@ -914,7 +931,7 @@ export class McpWatcher {
         entryIds,
         embedSvc,
         fileContents,
-        await (opts.fingerprint?.() ?? computeProjectFingerprint(this.rootPath)),
+        opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath),
       );
       this.vectorPublished = true;
 
@@ -941,7 +958,7 @@ export class McpWatcher {
       const { TextLineIndex } = await import('../analyzer/text-line-index.js');
       if (!TextLineIndex.exists(this.outputPath)) return;
       const changed = changedFiles.map((f) => ({ filePath: f.rel, content: f.content }));
-      const basis = await (opts.fingerprint?.() ?? computeProjectFingerprint(this.rootPath));
+      const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);
       await TextLineIndex.updateFiles(this.outputPath, changed, [], basis);
       if (this.debug) {
         process.stderr.write(`[mcp-watcher] text-line index: updated ${changed.length} file(s)\n`);
@@ -1230,8 +1247,7 @@ export class McpWatcher {
       }
     }
 
-    let basis: Promise<string> | undefined;
-    const fingerprint = opts.fingerprint ?? (() => basis ??= computeProjectFingerprint(this.rootPath));
+    const fingerprint = opts.fingerprint ?? (() => publishedAnalysisFingerprint(this.outputPath));
 
     // 3. Text-line index — drop the deleted files' lines.
     try {
