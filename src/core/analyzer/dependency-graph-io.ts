@@ -27,11 +27,13 @@ export function dependencyFilePath(node: NodePaths): string | undefined {
   return path && windowsNode(node) ? slashes(path) : path;
 }
 
+export class IncompatibleDependencyPathError extends Error {}
+
 function relativeFile(path: string, root: string): string {
   // Old watcher artifacts may only have an ID under the current root. For a
   // graph copied from another machine, file.path is the authoritative key.
   if (sep === '\\' && path.includes('\\')) {
-    throw new Error('Windows cannot represent a POSIX filename containing a literal backslash. Rename the file before transferring the index.');
+    throw new IncompatibleDependencyPathError('Windows cannot represent a POSIX filename containing a literal backslash. Rename the file before transferring the index.');
   }
   const name = posix.normalize(path);
   const rel = name.startsWith(root) ? name.slice(root.length) : name;

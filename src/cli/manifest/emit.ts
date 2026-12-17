@@ -16,6 +16,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { logger } from '../../utils/logger.js';
 import { readCachedContext } from '../../core/services/mcp-handlers/utils.js';
+import { dependencyFilePath } from '../../core/analyzer/dependency-graph-io.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
@@ -99,7 +100,8 @@ function detectDefaultBranch(cwd: string): string | null {
 // ── artifact loading ────────────────────────────────────────────────────────
 
 interface DependencyGraphNode {
-  file?: { path?: string };
+  id?: string;
+  file?: { path?: string; absolutePath?: string };
   exports?: ExportEntry[];
 }
 
@@ -111,7 +113,7 @@ function loadExportsByFile(analysisDir: string): Map<string, ExportEntry[]> {
   try {
     const data = JSON.parse(readFileSync(file, 'utf-8')) as { nodes?: DependencyGraphNode[] };
     for (const node of data.nodes ?? []) {
-      const path = node.file?.path?.replace(/\\/g, '/');
+      const path = dependencyFilePath(node);
       if (path && Array.isArray(node.exports)) map.set(path, node.exports);
     }
   } catch {

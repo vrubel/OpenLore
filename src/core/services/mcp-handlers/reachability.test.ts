@@ -103,6 +103,20 @@ describe('handleFindDeadCode', () => {
     expect(orphan.reason).toMatch(/module IS imported elsewhere/);
   });
 
+  it('distinguishes a literal backslash from a legacy Windows separator in module usage', async () => {
+    const name = 'src\\dead.ts';
+    for (const [id, expected] of [[name, 'high'], ['C:\\repo\\' + name, 'low']]) {
+      vi.mocked(readFile).mockResolvedValueOnce(JSON.stringify({
+        nodes: [{ id, file: { path: name } }],
+        edges: [{ target: id }, { importedNames: ['main', 'live_py'] }],
+      }) as never);
+      const result = await handleFindDeadCode({ directory: '/p' }) as {
+        candidateDead: Array<{ name: string; confidence: string }>;
+      };
+      expect(result.candidateDead.find(d => d.name === 'orphan')?.confidence).toBe(expected);
+    }
+  });
+
   it('soundness banner refuses deletion authority and warns on dynamic dispatch', async () => {
     const r = await handleFindDeadCode({ directory: '/p' }) as { soundness: { posture: string; caveats: string[] } };
     expect(r.soundness.posture).toBe('candidates-not-authority');

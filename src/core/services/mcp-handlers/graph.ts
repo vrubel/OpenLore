@@ -5,6 +5,7 @@
  * trace_execution_path.
  */
 
+import { sep } from 'node:path';
 import { validateDirectory, readCachedContext } from './utils.js';
 import { resolveFederationScope, findCrossRepoConsumersBatch } from '../../federation/resolver.js';
 import type { CachedContext } from './utils.js';
@@ -16,7 +17,7 @@ import { isIacLanguage } from '../../analyzer/iac/types.js';
 import { getFileGodFunctions, extractSubgraph } from '../../analyzer/subgraph-extractor.js';
 import { readOpenLoreConfig } from '../config-manager.js';
 import { openloreReadTarget } from '../write-target.js';
-import { parseDependencyGraph } from '../../analyzer/dependency-graph-io.js';
+import { IncompatibleDependencyPathError, parseDependencyGraph } from '../../analyzer/dependency-graph-io.js';
 import {
   assembleBoundary,
   buildPairEdgeIndex,
@@ -965,15 +966,19 @@ export async function handleGetFileDependencies(
     const { readFile } = await import('node:fs/promises');
     const raw = await readFile(depGraphPath, 'utf-8');
     graph = parseDependencyGraph(raw, absDir);
-  } catch {
+  } catch (err) {
+    if (err instanceof IncompatibleDependencyPathError) return { error: err.message };
     return { error: 'No dependency graph found. Run "openlore analyze" first.' };
   }
 
-  // Native absolute paths and portable relative names both address the same node.
-  const requested = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
-  const node = graph.nodes.find(n => n.file?.path === requested)
+  // Prefer an exact path. On POSIX, a\b and a/b are distinct filenames.
+  // Accept Windows-style input as a fallback for clients on another OS.
+  const exact = filePath.replace(/^\.\//, '');
+  const requested = exact.replace(/\\/g, '/').replace(/^\.\//, '');
+  const node = graph.nodes.find(n => n.file?.path === exact || n.file?.absolutePath === exact)
+    ?? graph.nodes.find(n => n.file?.path === requested)
     ?? graph.nodes.find(n => {
-      const absolute = n.file?.absolutePath?.replace(/\\/g, '/');
+      const absolute = n.file?.absolutePath?.split(sep).join('/');
       return absolute === requested || absolute?.endsWith('/' + requested.replace(/^\//, ''));
     });
   if (!node) {
