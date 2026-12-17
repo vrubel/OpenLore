@@ -3,7 +3,7 @@
  * The artifact uses repository-relative IDs with '/' separators everywhere,
  * including the nested references outside nodes and edges.
  */
-import { posix, resolve } from 'node:path';
+import { posix, resolve, sep } from 'node:path';
 import type { DependencyGraphResult, DependencyNode, FileCluster } from './dependency-graph.js';
 
 type StoredFile = Omit<DependencyNode['file'], 'absolutePath'> & { absolutePath?: string };
@@ -11,11 +11,29 @@ type StoredNode = Omit<DependencyNode, 'file'> & { file: StoredFile };
 type StoredGraph = Omit<DependencyGraphResult, 'nodes'> & { nodes: StoredNode[] };
 
 const slashes = (value: string) => value.replace(/\\/g, '/');
+type NodePaths = { id?: string; file?: { path?: string; absolutePath?: string } };
+const windowsAbsolute = (path?: string) => !!path && /^(?:[a-z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/i.test(path);
+
+// A backslash alone is not evidence of Windows. Portable IDs and POSIX file
+// names may contain literal backslashes, even alongside a nested path a/b.
+function windowsNode(node: NodePaths): boolean {
+  return windowsAbsolute(node.file?.absolutePath)
+    || (node.id !== node.file?.path && windowsAbsolute(node.id));
+}
+
+/** Also used by readers that only need file.path from a partial graph. */
+export function dependencyFilePath(node: NodePaths): string | undefined {
+  const path = node.file?.path;
+  return path && windowsNode(node) ? slashes(path) : path;
+}
 
 function relativeFile(path: string, root: string): string {
   // Old watcher artifacts may only have an ID under the current root. For a
   // graph copied from another machine, file.path is the authoritative key.
-  const name = posix.normalize(slashes(path));
+  if (sep === '\\' && path.includes('\\')) {
+    throw new Error('Windows cannot represent a POSIX filename containing a literal backslash. Rename the file before transferring the index.');
+  }
+  const name = posix.normalize(path);
   const rel = name.startsWith(root) ? name.slice(root.length) : name;
   if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || /^(?:\/|[A-Za-z]:)/.test(rel)) {
     throw new Error('Dependency graph contains a non-project file ID. Re-run openlore analyze --force.');
@@ -26,19 +44,23 @@ function relativeFile(path: string, root: string): string {
 function remap(graph: StoredGraph, rootPath: string, local: true): DependencyGraphResult;
 function remap(graph: StoredGraph, rootPath: string, local: false): StoredGraph;
 function remap(graph: StoredGraph, rootPath: string, local: boolean): StoredGraph {
-  const root = slashes(resolve(rootPath)).replace(/\/?$/, '/');
+  const absoluteRoot = resolve(rootPath);
+  const root = (sep === '\\' ? slashes(absoluteRoot) : absoluteRoot).replace(/\/?$/, '/');
+  const windowsIds = new Set<string>();
   const ids = new Map<string, string>();
   const nodes = new Map<string, StoredNode>();
   const superseded = new Set<string>();
   const original = new Map<string, string>();
 
   for (const node of graph.nodes ?? []) {
-    const rel = relativeFile(node.file?.path || node.id, root);
+    const windows = windowsNode(node);
+    const path = node.file?.path || node.id;
+    const rel = relativeFile(windows ? slashes(path) : path, root);
     const id = local ? resolve(rootPath, rel) : rel;
     const file = { ...node.file, path: rel };
     if (local) file.absolutePath = id;
     else delete file.absolutePath;
-    if (file.directory) file.directory = slashes(file.directory);
+    if (windows && file.directory) file.directory = slashes(file.directory);
 
     // A pre-portability reindex could append a sparse second node in a new
     // checkout. Keep the analyzed metadata and the latest outgoing imports.
@@ -47,14 +69,19 @@ function remap(graph: StoredGraph, rootPath: string, local: boolean): StoredGrap
     if (earlier && earlier !== node.id) superseded.add(earlier);
     original.set(id, node.id);
     const next = previous ?? { ...node, id, file };
-    if (next.cluster) next.cluster = { ...next.cluster, name: slashes(next.cluster.name) };
+    if (windows && next.cluster) next.cluster = { ...next.cluster, name: slashes(next.cluster.name) };
     nodes.set(id, next);
     for (const alias of [node.id, node.file?.absolutePath, node.file?.path, rel]) {
-      if (alias) ids.set(slashes(alias), id);
+      if (!alias) continue;
+      ids.set(alias, id);
+      if (windows) {
+        windowsIds.add(alias);
+        ids.set(slashes(alias), id);
+      }
     }
   }
 
-  const ref = (id: string) => ids.get(slashes(id));
+  const ref = (id: string) => ids.get(id) ?? (windowsAbsolute(id) ? ids.get(slashes(id)) : undefined);
   const edges = [];
   for (const edge of graph.edges ?? []) {
     const source = ref(edge.source);
@@ -77,7 +104,7 @@ function remap(graph: StoredGraph, rootPath: string, local: boolean): StoredGrap
   // References to files removed by a watcher delta must not survive a save.
   const files = (list: string[]) => [...new Set(list.map(ref).filter((id): id is string => !!id))];
   const clusters = (list: FileCluster[]) => list.map(c => ({
-    ...c, name: slashes(c.name), files: files(c.files),
+    ...c, name: c.files.some(id => windowsIds.has(id)) ? slashes(c.name) : c.name, files: files(c.files),
   })).filter(c => c.files.length);
   const next = { ...graph, nodes: [...nodes.values()], edges };
   if (graph.clusters) next.clusters = clusters(graph.clusters);

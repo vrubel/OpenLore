@@ -1,5 +1,5 @@
-import { join, resolve, win32 } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { join, resolve, sep, win32 } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { encodeDependencyGraph, parseDependencyGraph } from './dependency-graph-io.js';
 
 describe('portable dependency graph', () => {
@@ -77,6 +77,62 @@ describe('portable dependency graph', () => {
     expect(stored.rankings.byImportance).toEqual(['src/svc/rest.py']);
     expect(stored.clusters[0].files).toEqual(['src/svc/rest.py']);
     expect(stored.structuralClusters[0].files).toEqual(['src/svc/rest.py']);
+  });
+
+  it.skipIf(sep === '\\')('keeps POSIX backslashes distinct from separators through encode and rebase', () => {
+    const names = ['src/a/b.ts', 'src/a\\b.ts', 'src/a\\b/file.ts'];
+    const source = resolve('original\\checkout');
+    const ids = names.map(name => join(source, name));
+    const graph = parseDependencyGraph(JSON.stringify({
+      nodes: ids.map((id, i) => ({
+        id, file: { path: names[i], absolutePath: id, directory: names[i].slice(0, names[i].lastIndexOf('/')) },
+      })),
+      edges: [{ source: ids[0], target: ids[1] }, { source: ids[1], target: ids[2] }],
+      clusters: [{ name: 'src/a\\b', files: [ids[2]] }],
+      cycles: [[ids[0], ids[1], ids[0]]], rankings: { byImportance: ids },
+    }), source);
+    const stored = encodeDependencyGraph(graph, source);
+    expect(stored.nodes.map(n => n.id)).toEqual(names);
+    expect(stored.nodes.map(n => n.file.path)).toEqual(names);
+    expect(stored.nodes[2].file.directory).toEqual('src/a\\b');
+    expect(stored.clusters[0]).toEqual({ name: 'src/a\\b', files: [names[2]] });
+    expect(stored.rankings.byImportance).toEqual(names);
+    expect(stored.cycles).toEqual([[names[0], names[1], names[0]]]);
+    const copy = parseDependencyGraph(JSON.stringify(stored), root);
+    const moved = names.map(name => join(root, name));
+    expect(copy.nodes.map(n => n.file.absolutePath)).toEqual(moved);
+    expect(copy.edges).toEqual([{ source: moved[0], target: moved[1] }, { source: moved[1], target: moved[2] }]);
+    expect(encodeDependencyGraph(copy, root)).toEqual(stored);
+  });
+
+  it('recognizes a Windows UNC root in either the node ID or the old absolutePath', () => {
+    const unc = '\\\\host\\share\\project\\src\\nested\\one.ts';
+    const graph = parseDependencyGraph(JSON.stringify({
+      nodes: [
+        { id: unc, file: { path: 'src\\nested\\one.ts' } },
+        { id: 'n2', file: { absolutePath: a, path: 'src\\ui\\api.ts' } },
+      ],
+      edges: [{ source: unc, target: 'n2' }],
+    }), root);
+    expect(graph.nodes.map(n => n.file.path)).toEqual(['src/nested/one.ts', 'src/ui/api.ts']);
+    expect(graph.edges[0]).toEqual({ source: graph.nodes[0].id, target: graph.nodes[1].id });
+  });
+
+  it('refuses a literal POSIX backslash on Windows before two distinct IDs can collapse', async () => {
+    vi.resetModules();
+    vi.doMock('node:path', () => ({ ...win32, sep: '\\' }));
+    try {
+      const codec = await import('./dependency-graph-io.js');
+      const raw = JSON.stringify({
+        nodes: ['src/a/b.ts', 'src/a\\b.ts'].map(id => ({ id, file: { path: id } })),
+        edges: [],
+      });
+      expect(() => codec.parseDependencyGraph(raw, old)).toThrow(/Windows.*literal backslash/);
+      expect(codec.parseDependencyGraph(JSON.stringify(legacy), old).nodes[0].id).toBe(a);
+    } finally {
+      vi.doUnmock('node:path');
+      vi.resetModules();
+    }
   });
 
   it('does not turn an invalid relative path into a path outside the receiver', () => {
