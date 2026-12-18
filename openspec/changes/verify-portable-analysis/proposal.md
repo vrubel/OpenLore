@@ -9,6 +9,9 @@ A cache copied to another checkout can match source bytes while missing files du
 - Specify the source selection and independent analysis settings and OpenSpec digest.
 - Record a full CLI build's Git commit and the current specification table generation only when the build can be shared.
 - Carry unprocessed search changes across graph-only analyses and retry interrupted watcher updates without invalidating an existing semantic index.
+- Rebuild search tables in `reindex` when ignore rules change or the search baseline is unknown, and update analysed files Git does not report, instead of refusing.
+- Accept Git line-ending conversion, reversible filters and submodules in the transfer proof, and name the obstacle when the proof is not issued.
+- Specify the sidecar and proof metadata that consumers verify.
 
 ## Impact
 

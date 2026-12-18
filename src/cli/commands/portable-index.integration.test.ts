@@ -55,13 +55,17 @@ it('navigates and updates a relocated index like a clean build', async () => {
     git(receiver, 'checkout-index', '-u', '--', 'entry.ts');
     expect(readFileSync(entry, 'utf8')).toContain('\r\n');
     expect(git(receiver, 'status', '--porcelain', '--', 'entry.ts').toString()).toBe('');
-    expect(update).toThrow(/analyze --force/);
+    // Git does not report the file, so the first update finds it by its bytes
+    // and re-indexes it instead of refusing.
+    expect(update()).toMatchObject({ changed: 1, deleted: 0 });
+    expect(results(receiver, 'invoiceTotal')).toEqual(before);
     writeFileSync(join(receiver, 'local.ts'), 'export const local = 1;\n');
-    expect(update).toThrow(/analyze --force/);
+    expect(update()).toMatchObject({ changed: 1, deleted: 0 });
     rmSync(join(receiver, 'local.ts'));
     git(receiver, 'config', 'core.autocrlf', 'false');
     rmSync(entry);
     git(receiver, 'checkout-index', '-u', '--', 'entry.ts');
+    expect(update()).toMatchObject({ changed: 0, deleted: 1 });
     expect(update()).toMatchObject({ changed: 0, deleted: 0, upToDate: true });
     const ids = graph();
     writeFileSync(join(receiver, 'billing.ts'), 'export function invoiceDiscount(x: number) { return x * 3; }\n');

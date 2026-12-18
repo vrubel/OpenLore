@@ -489,7 +489,11 @@ export class McpWatcher {
   }
 
   async reindexDelta(
-    delta: { changed?: string[]; deleted?: string[]; textOnly?: ReadonlySet<string> },
+    delta: {
+      changed?: string[]; deleted?: string[]; textOnly?: ReadonlySet<string>;
+      /** Republish whole search tables when their previous contents cannot be trusted. */
+      rebuild?: { text?: boolean; functions?: boolean };
+    },
     verifiedHash?: string | null,
   ): Promise<{ changed: number; deleted: number }> {
     const deleted = delta.deleted ?? [];
@@ -512,12 +516,16 @@ export class McpWatcher {
     };
     const textOnly = delta.textOnly;
     let graphChanged = changed, graphDeleted = deleted;
+    // A full text rebuild supersedes per-file line updates of this delta.
+    if (delta.rebuild?.text) opts.textBatch = { changed: [], deleted: [] };
     if (textOnly?.size) {
+      graphDeleted = deleted.filter(abs => !textOnly.has(abs));
+      graphChanged = changed.filter(abs => !textOnly.has(abs));
+    }
+    if (textOnly?.size && !delta.rebuild?.text) {
       const { TEXT_INDEX_MAX_FILE_BYTES } = await import('../analyzer/text-line-index.js');
       const batch: NonNullable<BatchOptions['textBatch']> = { changed: [], deleted: [] };
       opts.textBatch = batch;
-      graphDeleted = deleted.filter(abs => !textOnly.has(abs));
-      graphChanged = changed.filter(abs => !textOnly.has(abs));
       for (const abs of deleted) {
         if (textOnly.has(abs)) batch.deleted.push(relative(this.rootPath, abs));
       }
@@ -532,11 +540,71 @@ export class McpWatcher {
     }
     if (graphDeleted.length > 0) await this.handleDeletions(graphDeleted, opts);
     if (graphChanged.length > 0) await this.handleBatch(graphChanged, opts);
-    if (opts.textBatch) {
+    if (delta.rebuild?.functions) await this.rebuildFunctionIndex(opts);
+    if (delta.rebuild?.text) {
+      await this.rebuildTextIndex(opts);
+    } else if (opts.textBatch) {
       const { changed: lines, deleted: removed } = opts.textBatch;
       await this.updateTextLines(lines, opts, removed);
     }
     return { changed: changed.length, deleted: deleted.length };
+  }
+
+  /** Same walk, size limit and line split as the full CLI analysis. */
+  private async rebuildTextIndex(opts: BatchOptions): Promise<void> {
+    const { TextLineIndex, TEXT_INDEX_MAX_FILE_BYTES } = await import('../analyzer/text-line-index.js');
+    if (!TextLineIndex.exists(this.outputPath)) return;
+    const { FileWalker } = await import('../analyzer/file-walker.js');
+    const walk = await new FileWalker(this.rootPath).walk();
+    const files: Array<{ filePath: string; content: string }> = [];
+    for (const f of walk.files) {
+      if (f.size > TEXT_INDEX_MAX_FILE_BYTES) continue;
+      try {
+        files.push({ filePath: f.path.split(sep).join('/'), content: await readFile(f.absolutePath, 'utf8') });
+      } catch (err) {
+        // A file can disappear during the walk. It has no lines to keep.
+        if (!['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
+      }
+    }
+    const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);
+    await TextLineIndex.build(this.outputPath, files, basis);
+  }
+
+  /** Republish the function table from the whole current graph, reusing cached vectors. */
+  private async rebuildFunctionIndex(opts: BatchOptions): Promise<void> {
+    const { VectorIndex } = await import('../analyzer/vector-index.js');
+    if (!VectorIndex.exists(this.outputPath)) return;
+    const context = await this.loadContext();
+    const graph = context?.callGraph;
+    if (!context || !graph) throw new Error('The call graph is unavailable. Run "openlore analyze --force".');
+    let embedSvc = null;
+    if (this.embed) {
+      const { EmbeddingService } = await import('../analyzer/embedding-service.js');
+      try {
+        embedSvc = EmbeddingService.fromEnv();
+      } catch {
+        const { readOpenLoreConfig } = await import('./config-manager.js');
+        const cfg = await readOpenLoreConfig(this.rootPath);
+        embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
+      }
+    }
+    const fileContents = new Map<string, string>();
+    for (const path of new Set(graph.nodes.map(n => n.filePath))) {
+      try {
+        fileContents.set(path, await readFile(join(this.rootPath, path), 'utf-8'));
+      } catch { /* a deleted file contributes no skeleton body */ }
+    }
+    const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);
+    try {
+      await VectorIndex.build(
+        this.outputPath, graph.nodes, context.signatures ?? [],
+        new Set(graph.hubFunctions.map(f => f.id)), new Set(graph.entryPoints.map(f => f.id)),
+        embedSvc, fileContents, /* incremental */ true, basis,
+      );
+      this.vectorPublished = true;
+    } catch (err) {
+      if (!this.refusedVectorUpdate(err)) throw err;
+    }
   }
 
   /**

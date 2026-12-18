@@ -12,6 +12,12 @@ For a complete configured build, `inputsSha256` SHALL be the lowercase SHA-256 o
 
 A build reaching the file cap SHALL record `truncated: true` when fingerprint metadata is available and SHALL miss the full-analysis cache. The CLI SHALL publish `cleanBuildCommit` only for a complete analysis with consistent input metadata, clean Git checks before and after indexing at the same commit, and successful search publication. Checks include ignored paths outside local OpenLore storage. `specGeneration` SHALL match the current specification descriptor or be null when no sections are available. A later change to the graph or search tables must not certify previously unverified contents by reusing a cache.
 
+`fingerprint.json` SHALL carry `recordsSha256`, the lowercase SHA-256 of the exact bytes of `source-stamps.json`. That file holds compact JSON `{"sourceStamps": [...], "dirty": [...]}`: each stamp is the base64 SHA-256 of one source fingerprint record line including its LF, and `dirty` lists the paths Git reported as changed when the analysis was written. A sidecar whose digest differs SHALL be treated as missing. `ignoreRulesSha256` SHALL be the lowercase SHA-256 of compact JSON `[name, content]` for `.gitignore` and then `.openlore-ignore` at the repository root, without separators, where `content` is the file text or null when the file is absent.
+
+With `cleanBuildCommit` the CLI SHALL also publish `textGeneration`, the generation of the published text-line index, and `textInputsSha256`, and SHALL write `text-sources.json`, a compact JSON array of the relative names of all text-indexed files sorted by UTF-16 code unit. `textInputsSha256` SHALL be the lowercase SHA-256 of compact JSON `[name, sha256OfBytes]` followed by LF for each such name in that order, with `"over-limit"` in place of the hash for a file skipped by the text size limit. Each text-indexed file SHALL be part of the commit tree, including materialized submodules at the commit their parent records. Its bytes SHALL equal the committed blob, differ from it only by CR before LF, or be turned into the blob by the Git clean filter for that path while checking the blob out reproduces exactly these bytes. A file marked assume-unchanged or skip-worktree SHALL be present and match the commit. When any condition fails the analysis SHALL still succeed and print `Index transfer proof not issued: <reason>. Local search is unaffected.`, where the reason names one path and the obstacle.
+
+`openlore reindex` SHALL keep search current instead of refusing when its baseline is unclear. When the root ignore rule digest differs from the one the text index was built with, or an index without that digest sees a root ignore file in the Git delta, it SHALL rebuild the text index from a new walk and report a warning. When a graph-only build left the search baseline unknown, it SHALL rebuild both search tables from the current graph and files. Until a reindex applies a delta after an analysis, reindex SHALL also update files the analysis walked whose bytes no longer match their source stamp although Git does not report them, such as files converted by line-ending settings or ignored by nested or personal Git rules. Paths another process adds to `reindex-pending.json` during a reindex SHALL remain pending afterwards. The saved base SHALL resolve with Git releases that lack `--end-of-options`; a reference starting with `-` does not resolve.
+
 #### Scenario: Relocate a matching full build
 - **GIVEN** A complete trusted analysis and identical source paths and bytes in a fresh clone
 - **WHEN** Only the checkout root or file timestamps change
@@ -55,3 +61,30 @@ A build reaching the file cap SHALL record `truncated: true` when fingerprint me
 - **WHEN** A new symbol is added
 - **THEN** The existing semantic generation is retained and the change stays pending
 - **AND** A later reindex with the configured embedder updates the affected file
+
+#### Scenario: Rebuild text search after an ignore rule change
+- **GIVEN** A text index built while a root `.gitignore` or `.openlore-ignore` hid an unchanged README
+- **WHEN** The rule is removed and `openlore reindex` runs
+- **THEN** The text index is rebuilt from a new walk and finds the README
+- **AND** The JSON result lists `rebuilt` with a warning instead of an error
+
+#### Scenario: Update a file Git does not report
+- **GIVEN** An analysed source file ignored by a nested `.gitignore` or `.git/info/exclude`, or checked out with different line endings
+- **WHEN** Its bytes change after the analysis and the next reindex runs
+- **THEN** The reindex updates that file instead of reporting the index as up to date or refusing
+
+#### Scenario: Certify a checkout normalized by Git
+- **GIVEN** A clean checkout whose text files differ from their blobs only by line-ending conversion or a reversible filter, or that contains a materialized submodule at its recorded commit
+- **WHEN** A full CLI build completes
+- **THEN** The build publishes `cleanBuildCommit` and `textInputsSha256`
+
+#### Scenario: Name the obstacle to a transfer proof
+- **GIVEN** An untracked text file, a lossy Git filter or a submodule at another commit
+- **WHEN** A full CLI build completes
+- **THEN** Local search is published without `cleanBuildCommit`
+- **AND** The output names the path and the obstacle
+
+#### Scenario: Keep paths a watcher records during reindex
+- **GIVEN** A watcher adds a path to `reindex-pending.json` while a reindex runs
+- **WHEN** The reindex writes its state
+- **THEN** That path stays in `reindex-pending.json` for the next run

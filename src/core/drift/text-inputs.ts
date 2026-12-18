@@ -10,6 +10,9 @@ const flags = ['--no-optional-locks', '--no-replace-objects'];
 const maxBuffer = 64 * 1024 * 1024;
 interface TreeFile { root: string; path: string; oid: string }
 
+/** Why a full build cannot certify its text index. The text names one path. */
+export class ProofWithheld extends Error {}
+
 // Traverse only materialized gitlinks. Each submodule must be at the commit
 // recorded by its parent and must use its own attributes and filter drivers.
 async function collectTree(root: string, commit: string, prefix: string, blobs: Map<string, TreeFile>) {
@@ -23,7 +26,9 @@ async function collectTree(root: string, commit: string, prefix: string, blobs: 
       const child = join(root, path);
       if (!existsSync(join(child, '.git'))) continue;
       const info = await git('git', [...flags, 'rev-parse', '--verify', 'HEAD'], { cwd: child });
-      if (info.stdout.trim() !== oid) throw new Error('Submodule commit mismatch');
+      if (info.stdout.trim() !== oid) {
+        throw new ProofWithheld(`submodule ${prefix + path} is not at the commit recorded by its parent (run "git submodule update")`);
+      }
       await collectTree(child, oid, prefix + path + '/', blobs);
     } else {
       blobs.set(prefix + path, { root, path, oid });
@@ -37,50 +42,73 @@ async function collectTree(root: string, commit: string, prefix: string, blobs: 
     const path = row.slice(2);
     const file = blobs.get(prefix + path);
     if (!file) continue;
-    if (!await regularFile(root, path)) throw new Error('Tracked file missing');
+    const hidden = `${prefix + path} is marked assume-unchanged or skip-worktree and`;
+    if (!await regularFile(root, path)) throw new ProofWithheld(`${hidden} is missing from the working tree`);
     const result = await git('git', [...flags, 'hash-object', '--path=' + path, '--', path], opts);
-    if (result.stdout.trim() !== file.oid) throw new Error('Tracked file changed');
+    if (result.stdout.trim() !== file.oid) throw new ProofWithheld(`${hidden} differs from the commit`);
   }
 }
 
-// For translated checkouts ask Git to normalize the actual indexed buffer.
-// A lossy clean filter alone could hide private edits, so also check that the
-// stored blob produces those exact bytes on checkout (or only CRLF differs).
-function matchesBlob(file: TreeFile, bytes: Buffer): boolean {
-  const blob = (input: Buffer) => createHash(file.oid.length === 64 ? 'sha256' : 'sha1')
+function blobId(file: TreeFile, input: Buffer): string {
+  return createHash(file.oid.length === 64 ? 'sha256' : 'sha1')
     .update('blob ' + input.length + '\0').update(input).digest('hex');
-  if (blob(bytes) === file.oid) return true;
+}
+
+// The text index reads the bytes Git checked out, which line-ending
+// conversion and filters may change. Accept such a buffer when it carries the
+// committed text: either it differs only by CR before LF, or Git's clean filter
+// turns it into the blob and checking the blob out yields exactly these bytes.
+// A lossy clean filter alone could hide private lines, hence the second test.
+function matchesBlob(file: TreeFile, bytes: Buffer): boolean {
+  if (blobId(file, bytes) === file.oid) return true;
+  if (bytes.includes(13) && blobId(file, Buffer.from(bytes.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')) === file.oid) {
+    return true;
+  }
   const opts = { cwd: file.root, maxBuffer, stdio: 'pipe' as const };
   try {
     const clean = execFileSync('git', [...flags, 'hash-object', '--path=' + file.path, '--stdin'], { ...opts, input: bytes });
     if (clean.toString().trim() !== file.oid) return false;
-    if (blob(Buffer.from(bytes.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')) === file.oid) return true;
     return execFileSync('git', [...flags, 'cat-file', '--filters', '--path=' + file.path, file.oid], opts).equals(bytes);
   } catch { return false; }
 }
 
 export async function textInputProof(root: string, commit: string) {
   const blobs = new Map<string, TreeFile>();
-  await collectTree(root, commit, '', blobs);
+  let reason: string | undefined;
+  try {
+    await collectTree(root, commit, '', blobs);
+  } catch (error) {
+    reason = error instanceof ProofWithheld ? error.message : `Git could not list commit ${commit.slice(0, 12)}`;
+  }
   const hashes = new Map<string, string>();
-  let valid = true;
+  const withhold = (why: string) => { reason ??= why; };
+  const outside = (name: string) => `${name} is not part of commit ${commit.slice(0, 12)}`;
   return {
     // A clean checkout can cross the limit after LF/CRLF or LFS conversion.
     // Bind the decision, not the contents of files excluded by size.
     oversized(path: string) {
+      if (reason) return;
       const name = path.split(sep).join('/');
-      if (!blobs.has(name) || hashes.has(name)) { valid = false; return; }
+      if (!blobs.has(name) || hashes.has(name)) return withhold(outside(name));
       hashes.set(name, 'over-limit');
     },
     add(path: string, bytes: Buffer) {
-      if (!valid) return;
+      if (reason) return;
       const name = path.split(sep).join('/');
       const file = blobs.get(name);
-      if (!file || hashes.has(name) || !matchesBlob(file, bytes)) { valid = false; return; }
+      if (!file || hashes.has(name)) return withhold(outside(name));
+      if (!matchesBlob(file, bytes)) {
+        return withhold(`${name} differs from the committed file after Git line-ending and filter conversion`);
+      }
       hashes.set(name, createHash('sha256').update(bytes).digest('hex'));
     },
+    /** Local search stays available. Only the transfer proof is withheld. */
+    unreadable(path: string) {
+      withhold(`${path.split(sep).join('/')} could not be read`);
+    },
+    get reason() { return reason; },
     finish() {
-      if (!valid) return;
+      if (reason) return;
       const names = [...hashes.keys()].sort();
       const digest = createHash('sha256');
       for (const name of names) digest.update(JSON.stringify([name, hashes.get(name)]) + '\n');

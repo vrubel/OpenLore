@@ -30,17 +30,31 @@ export async function dirtyPaths(root: string): Promise<string[]> {
 
 // A portable search snapshot includes more than source files. A local note,
 // ignored configuration file or modified manifest can also be in text_lines.
-export async function cleanBuildCommit(root: string): Promise<string | undefined> {
+// `reason` names the first obstacle so a publisher can remove it.
+export async function cleanBuildState(root: string): Promise<{ commit?: string; reason?: string }> {
+  let before: string;
+  const sha = async () => (await git('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root })).stdout.trim();
   try {
-    const sha = async () => (await git('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root })).stdout.trim();
-    const before = await sha();
+    before = await sha();
+  } catch {
+    return {}; // Local analysis does not depend on having a Git checkout.
+  }
+  try {
     const entries = await names(root, ['status', '--porcelain=v1', '-z', '--no-renames',
       '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none']);
-    if (entries.some(line => !/^(?:!!|\?\?) \.openlore\//.test(line))) return undefined;
-    return before === await sha() ? before : undefined;
+    const other = entries.find(line => !/^(?:!!|\?\?) \.openlore\//.test(line));
+    if (other) {
+      const kind = other.startsWith('!!') ? 'ignored' : other.startsWith('??') ? 'untracked' : 'changed';
+      return { reason: `${kind} path ${other.slice(3)} in the working tree` };
+    }
+    return before === await sha() ? { commit: before } : { reason: 'HEAD moved during the build' };
   } catch {
-    return undefined; // Local analysis does not depend on having a Git checkout.
+    return { reason: 'git status failed' };
   }
+}
+
+export async function cleanBuildCommit(root: string): Promise<string | undefined> {
+  return (await cleanBuildState(root)).commit;
 }
 
 function safeRelativeName(rel: string): boolean {
@@ -69,9 +83,14 @@ export async function regularFile(root: string, rel: string): Promise<boolean> {
   return false;
 }
 
+// Both revisions are resolved object names or HEAD, so neither can be read as
+// an option. --end-of-options would need Git 2.24 or newer.
+const REVISION = /^(?:[0-9a-f]{40}|[0-9a-f]{64}|HEAD)$/;
+
 export async function committedPaths(root: string, base: string, head: string | null): Promise<string[]> {
   if (!head || base === head) return [];
-  return names(root, ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', '--end-of-options', base, head, '--']);
+  if (!REVISION.test(base) || !REVISION.test(head)) throw new Error(`Unexpected revision for the index delta: ${base}..${head}`);
+  return names(root, ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, head, '--']);
 }
 
 export async function indexWorktreeDelta(

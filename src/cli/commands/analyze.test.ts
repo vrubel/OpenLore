@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { analyzeCommand, runAnalysis } from './analyze.js';
 import { DEFAULT_MAX_FILES } from '../../constants.js';
 import { ARTIFACT_FINGERPRINT } from '../../constants.js';
@@ -33,6 +33,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     readdir:   vi.fn(actual.readdir),
     readFile:  vi.fn().mockResolvedValue('{}'),
     writeFile: vi.fn().mockResolvedValue(undefined),
+    // Atomic writes rename the temporary file the mocked writeFile never created.
+    rename:    vi.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -625,7 +627,8 @@ describe('analyze command', () => {
     });
 
     function fingerprint(): { algorithm: string; hash: string | null; commit: string | null } {
-      const call = writeFileMock.mock.calls.find(c => String(c[0]).endsWith(ARTIFACT_FINGERPRINT));
+      // The fingerprint is written to a temporary file and then renamed into place.
+      const call = writeFileMock.mock.calls.find(c => basename(String(c[0])).startsWith(ARTIFACT_FINGERPRINT + '.'));
       expect(call, 'fingerprint.json was written').toBeDefined();
       return JSON.parse(String((call as unknown[])[1]));
     }

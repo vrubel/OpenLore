@@ -28,7 +28,7 @@
 
 import { Command } from 'commander';
 import { execFile } from 'node:child_process';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration } from '../../utils/command-helpers.js';
@@ -50,7 +50,7 @@ import {
   isSkippableFile,
   classifyFile,
 } from '../../core/drift/git-diff.js';
-import { indexWorktreeDelta, trackedPaths } from '../../core/drift/index-worktree.js';
+import { indexWorktreeDelta } from '../../core/drift/index-worktree.js';
 import {
   analysisBase, PENDING_FILE, readState, REINDEX_STATE_FILE, writeState,
 } from '../../core/drift/reindex-state.js';
@@ -101,8 +101,11 @@ async function currentHead(rootPath: string): Promise<string | null> {
 }
 
 async function resolveCommit(rootPath: string, ref: string): Promise<string | null> {
+  // A leading dash would be read as an option. Check it here instead of
+  // --end-of-options, which Git learned only in 2.30.
+  if (!ref || ref.startsWith('-')) return null;
   try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', ref + '^{commit}'], { cwd: rootPath });
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', ref + '^{commit}'], { cwd: rootPath });
     return stdout.trim() || null;
   } catch {
     return null;
@@ -188,9 +191,9 @@ export const reindexCommand = new Command('reindex')
       const saved = await readState(outputPath);
       const state = saved?.analysis === fp.computedAt || (!fp.algorithm && !saved?.analysis) ? saved : null;
       const pending = await readState(outputPath, PENDING_FILE);
-      if (pending?.searchRebuildRequired) {
-        throw new Error('The saved search baseline could not be recovered. Run "openlore analyze --force" to rebuild.');
-      }
+      // A graph-only build could not tell which paths changed since the search
+      // tables were published. Rebuild both from the current graph instead.
+      const rebuildSearch = !!pending?.searchRebuildRequired;
       const priorDirty = [
         ...(state?.dirty ?? fp.dirty ?? []),
         // A crash can separate the pending write from the new fingerprint.
@@ -209,11 +212,15 @@ export const reindexCommand = new Command('reindex')
       // The full CLI text index covers all walked files, including README,
       // templates and manifests. Do not send those files through the graph.
       const walked = TextLineIndex.exists(outputPath) ? await FileWalker.pathFilter(rootPath) : null;
-      const rulesChanged = 'Root .gitignore or .openlore-ignore rules changed. Run "openlore analyze --force" to rebuild.';
-      if (walked && fp.ignoreRulesSha256 && walked.ignoreRulesSha256 !== fp.ignoreRulesSha256) throw new Error(rulesChanged);
+      // Root ignore rules decide which files the text index contains. When they
+      // change, rebuild that index from a new walk rather than refusing.
+      const searchRules = pending?.ignoreRulesSha256 ?? state?.ignoreRulesSha256 ?? fp.ignoreRulesSha256;
+      let rebuildText = !!walked && (rebuildSearch || !!pending?.textRebuildRequired ||
+        (!!searchRules && walked.ignoreRulesSha256 !== searchRules));
       const textOnly = new Set<string>();
       const { changed, deleted, dirty } = await indexWorktreeDelta(rootPath, base, head, priorDirty, path => {
-        if (walked && !fp.ignoreRulesSha256 && ROOT_IGNORE_FILES.includes(path)) throw new Error(rulesChanged);
+        // An index without a rule digest learns about a rule change from Git.
+        if (walked && !searchRules && ROOT_IGNORE_FILES.includes(path)) rebuildText = true;
         if (isIndexable(path)) return true;
         if (!walked?.(path)) return false;
         textOnly.add(join(rootPath, path));
@@ -221,34 +228,38 @@ export const reindexCommand = new Command('reindex')
       });
 
       // Git may report a clean checkout with different bytes after line-ending
-      // conversion. Check even when the recipient already edited a file.
+      // conversion, and it does not report files ignored by nested or personal
+      // rules which the walker still analysed. Re-index such files as well.
       let verifiedHash: string | null | undefined;
       if (!state?.incremental && fp.algorithm && fp.hash) {
         const untouched = new Set(fp.sourceStamps);
         const delta = new Set(changed);
-        const tracked = await trackedPaths(rootPath);
-        let incompatible = false;
+        const analysed = walked ?? await FileWalker.pathFilter(rootPath);
+        const outside: string[] = [];
         verifiedHash = await computeProjectFingerprint(rootPath, (path, stamp) => {
-          // Untracked visible files are already in the delta. Ignored files
-          // and files outside the incremental index cannot invalidate it.
-          if (fp.sourceStamps && isIndexable(path) && tracked.has(path) &&
-              !delta.has(join(rootPath, path)) && !untouched.has(stamp)) {
-            incompatible = true;
-          }
+          const abs = join(rootPath, path);
+          if (!fp.sourceStamps || untouched.has(stamp) || delta.has(abs) || !analysed(path)) return;
+          if (isIndexable(path)) outside.push(abs);
+          else if (walked) { textOnly.add(abs); outside.push(abs); }
         }).catch(error => {
           // Search metadata is optional. Never certify an incomplete walk.
           if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(error.code)) return null;
           throw error;
         });
-        if (incompatible || (!fp.sourceStamps && verifiedHash && !changed.length && !deleted.length &&
-            fp.commit === head && verifiedHash !== fp.hash)) {
+        changed.push(...outside);
+        if (!fp.sourceStamps && verifiedHash && !changed.length && !deleted.length &&
+            fp.commit === head && verifiedHash !== fp.hash) {
           logger.error('Source bytes outside the Git delta differ from the saved analysis. Run "openlore analyze --force" locally.');
           process.exitCode = 1;
           return;
         }
       }
 
-      if (changed.length === 0 && deleted.length === 0) {
+      const rebuilt = [...(rebuildText ? ['text'] : []), ...(rebuildSearch ? ['functions'] : [])];
+      const rules = walked?.ignoreRulesSha256;
+      // Paths a watcher adds to the pending marker during this run stay pending.
+      const settled = [...priorDirty, ...[...changed, ...deleted].map(abs => relative(rootPath, abs).split(sep).join('/'))];
+      if (changed.length === 0 && deleted.length === 0 && !rebuilt.length) {
         if (blocker) {
           failVectorIndex(blocker.detail, false, { base, changed: 0, deleted: 0 });
           return;
@@ -259,11 +270,17 @@ export const reindexCommand = new Command('reindex')
           logger.success(`Index is up to date — no indexed files changed since ${base.slice(0, 12)}.`);
         }
         if (head) await writeState(outputPath, REINDEX_STATE_FILE,
-          { baseRef: head, dirty, analysis: fp.computedAt, incremental: state?.incremental });
+          { baseRef: head, dirty, analysis: fp.computedAt, incremental: state?.incremental, ignoreRulesSha256: rules },
+          settled);
         return;
       }
 
       // ── Apply the incremental update ───────────────────────────────────────
+      const notice = rebuildSearch
+        ? 'The previous search baseline was unknown, so both search tables were rebuilt from the current graph and files.'
+        : rebuildText
+          ? 'Root .gitignore or .openlore-ignore rules changed, so the text index was rebuilt from a new walk. The graph keeps its file set until the next full "openlore analyze".'
+          : undefined;
       if (!jsonOnly) {
         logger.section('Incremental re-index');
         logger.info('Base', `${base.slice(0, 12)} (${baseSource})`);
@@ -273,8 +290,12 @@ export const reindexCommand = new Command('reindex')
       }
 
       const watcher = new McpWatcher({ rootPath, outputPath, embed });
-      const applied = await watcher.reindexDelta({ changed, deleted, textOnly }, verifiedHash);
+      const applied = await watcher.reindexDelta(
+        { changed, deleted, textOnly, rebuild: { text: rebuildText, functions: rebuildSearch && !blocker } }, verifiedHash,
+      );
       const durationMs = Date.now() - startTime;
+      if (notice && jsonOnly) process.stderr.write(`[warn] ${notice}\n`);
+      else if (notice) logger.warning(notice);
 
       // The semantic index refused part of the delta (or was blocked up front):
       // graph and signatures are applied, the index is not current. Fail (a control
@@ -283,14 +304,14 @@ export const reindexCommand = new Command('reindex')
       if (refusal) {
         failVectorIndex(refusal, watcher.vectorIndexPublished, {
           base, changed: applied.changed, deleted: applied.deleted,
-          embed, durationMs,
+          embed, durationMs, ...(rebuilt.length ? { rebuilt } : {}),
         });
         return;
       }
 
       // Advance the marker to the current HEAD so the next reindex diffs from here.
       if (head) await writeState(outputPath, REINDEX_STATE_FILE,
-        { baseRef: head, dirty, analysis: fp.computedAt, incremental: true });
+        { baseRef: head, dirty, analysis: fp.computedAt, incremental: true, ignoreRulesSha256: rules }, settled);
 
       if (jsonOnly) {
         process.stdout.write(JSON.stringify({
@@ -299,6 +320,7 @@ export const reindexCommand = new Command('reindex')
           deleted: applied.deleted,
           embed,
           durationMs,
+          ...(rebuilt.length ? { rebuilt, warning: notice } : {}),
         }) + '\n');
       } else {
         logger.success(`Re-indexed ${applied.changed} changed + ${applied.deleted} deleted file(s) in ${formatDuration(durationMs)}.`);

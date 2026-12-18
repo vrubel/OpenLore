@@ -4,13 +4,13 @@
 
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
 import { FileWalker } from '../../analyzer/file-walker.js';
 import { EdgeStore } from '../edge-store.js';
-import { carrySearchDelta } from '../../drift/reindex-state.js';
+import { carrySearchDelta, writeAtomically } from '../../drift/reindex-state.js';
 import { dirtyPaths, gitIgnoredDirectory } from '../../drift/index-worktree.js';
 import { analysisInputs } from '../../drift/analysis-inputs.js';
 import { ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
@@ -77,7 +77,7 @@ import { emit } from '../telemetry.js';
 import { redactSecretString } from '../secret-redaction.js';
 import { assertRootAllowed, canonicalPath } from './root-allowlist.js';
 import { openEdgeStoreForPerimeter } from '../edge-store-access.js';
-import { openloreReadTarget, readTarget, writeUnderApprovedDir } from '../write-target.js';
+import { openloreReadTarget, readTarget } from '../write-target.js';
 
 /**
  * Resolve and validate a caller-supplied project root.
@@ -614,7 +614,7 @@ export async function invalidateBuildProof(output: string): Promise<string | und
   delete metadata.specGeneration;
   delete metadata.textGeneration;
   delete metadata.textInputsSha256;
-  await writeFile(writeUnderApprovedDir(output, ARTIFACT_FINGERPRINT), JSON.stringify(metadata));
+  await writeAtomically(output, ARTIFACT_FINGERPRINT, JSON.stringify(metadata));
   return proof;
 }
 
@@ -668,9 +668,10 @@ export async function writeAnalysisFingerprint(root: string, outputPath: string,
   const recordsSha256 = createHash('sha256').update(records).digest('hex');
   const computedAt = new Date().toISOString();
   await carrySearchDelta(outputPath, root, { commit, computedAt, dirty, hash, ignoreRulesSha256 });
-  await writeFile(writeUnderApprovedDir(outputPath, ARTIFACT_SOURCE_STAMPS), records);
-  await writeFile(
-    writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT),
+  // A watcher or reindex in another process can read these at any time.
+  await writeAtomically(outputPath, ARTIFACT_SOURCE_STAMPS, records);
+  await writeAtomically(
+    outputPath, ARTIFACT_FINGERPRINT,
     JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, recordsSha256, commit,
       truncated: value && typeof value !== 'string' ? value.truncated ?? false : undefined,
       inputsSha256: value && typeof value !== 'string' ? value.inputsSha256 : undefined,

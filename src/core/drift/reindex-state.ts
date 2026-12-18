@@ -19,7 +19,12 @@ interface ReindexState {
   dirty?: string[];
   analysis?: string;
   incremental?: boolean;
+  /** The search baseline is unknown: the next reindex rebuilds both search tables. */
   searchRebuildRequired?: boolean;
+  /** Root ignore rules the text index was last built with. */
+  ignoreRulesSha256?: string;
+  /** The rules changed before their digest was recorded: rebuild the text index. */
+  textRebuildRequired?: boolean;
 }
 
 export async function readState(outputPath: string, name = REINDEX_STATE_FILE): Promise<ReindexState | null> {
@@ -65,12 +70,34 @@ export async function analysisBase(outputPath: string, withRecords = true): Prom
   }
 }
 
-export async function writeState(outputPath: string, name: string, state: Omit<ReindexState, 'updatedAt'>): Promise<void> {
+/** Readers may run in another process. Never expose a partially written file. */
+export async function writeAtomically(outputPath: string, name: string, content: string): Promise<void> {
   const path = writeUnderApprovedDir(outputPath, name);
   const tmp = path + '.' + randomUUID() + '.tmp';
-  await writeFile(tmp, JSON.stringify({ ...state, updatedAt: new Date().toISOString() }, null, 2), { flag: 'wx' });
+  await writeFile(tmp, content, { flag: 'wx' });
   await rename(tmp, writeUnderApprovedDir(outputPath, name));
-  if (name === REINDEX_STATE_FILE) await rm(writeUnderApprovedDir(outputPath, PENDING_FILE), { force: true });
+}
+
+/**
+ * `settled` lists the paths this run applied. A watcher may add other paths
+ * to the pending marker meanwhile: those stay pending for the next run.
+ */
+export async function writeState(
+  outputPath: string, name: string, state: Omit<ReindexState, 'updatedAt'>, settled?: Iterable<string>,
+): Promise<void> {
+  await writeAtomically(outputPath, name, JSON.stringify({ ...state, updatedAt: new Date().toISOString() }, null, 2));
+  if (name !== REINDEX_STATE_FILE) return;
+  const pending = settled ? await readState(outputPath, PENDING_FILE).catch(() => null) : null;
+  const done = new Set(settled);
+  const rest = pending?.dirty?.filter(path => !done.has(path)) ?? [];
+  if (!rest.length) {
+    await rm(writeUnderApprovedDir(outputPath, PENDING_FILE), { force: true });
+    return;
+  }
+  // This run already handled the rebuild flags, so only the paths remain.
+  await writeAtomically(outputPath, PENDING_FILE, JSON.stringify({
+    baseRef: pending!.baseRef, analysis: state.analysis, incremental: true, dirty: rest, updatedAt: new Date().toISOString(),
+  }, null, 2));
 }
 
 // A graph-only build (API, MCP, or CLI before search publication) changes
@@ -90,31 +117,37 @@ export async function carrySearchDelta(
   }
 
   let paths: string[] | undefined;
+  // Graph-only builds replace the fingerprint but leave the text index on
+  // the rules it was built with. Keep them so reindex can rebuild it.
+  let searchRules: string | undefined;
+  let textRebuildRequired: boolean | undefined;
   try {
     const previous = await analysisBase(output);
     const saved = await readState(output);
     const pending = await readState(output, PENDING_FILE);
     const state = saved?.analysis === previous.computedAt ? saved : null;
     const base = state?.baseRef ?? previous.commit;
+    searchRules = pending?.ignoreRulesSha256 ?? state?.ignoreRulesSha256 ?? previous.ignoreRulesSha256;
+    textRebuildRequired = pending?.textRebuildRequired;
     if (commit && base && /^[a-f0-9]{40,64}$/.test(base) && dirty && !pending?.searchRebuildRequired) {
       paths = [...new Set([
         ...(state?.dirty ?? previous.dirty ?? []), ...(pending?.dirty ?? []),
         ...await committedPaths(root, base, commit), ...dirty,
       ])];
-      // Graph-only builds replace the fingerprint but leave search on the
-      // old rules. For indexes without a rule digest use the Git delta.
-      if (textIndex && (previous.ignoreRulesSha256 ? previous.ignoreRulesSha256 !== ignoreRulesSha256
-        : paths.some(path => ROOT_IGNORE_FILES.includes(path)))) paths = undefined;
+      // For indexes without a rule digest the Git delta shows a rule change.
+      if (textIndex && !searchRules && paths.some(path => ROOT_IGNORE_FILES.includes(path))) textRebuildRequired = true;
       // Clean Git status alone does not prove identical bytes after checkout.
-      else if (!paths.length && !state?.incremental && (!hash || hash !== previous.hash)) paths = undefined;
+      if (!paths.length && !state?.incremental && (!hash || hash !== previous.hash)) paths = undefined;
     }
   } catch {
     // Corrupt markers or an unreachable base must not prevent a full rebuild.
-    // A delta cannot establish freshness until that rebuild has completed.
+    // The next reindex rebuilds both search tables from the current graph.
   }
-  if (paths?.length === 0) return clearDelta(output);
+  const rulesChanged = textIndex && (textRebuildRequired || (!!searchRules && searchRules !== ignoreRulesSha256));
+  if (paths?.length === 0 && !rulesChanged) return clearDelta(output);
   await writeState(output, PENDING_FILE, {
     baseRef: commit ?? 'HEAD', analysis: computedAt, dirty: paths, searchRebuildRequired: paths ? undefined : true,
+    ignoreRulesSha256: textIndex ? searchRules : undefined, textRebuildRequired: textIndex ? textRebuildRequired : undefined,
   });
   await rm(writeUnderApprovedDir(output, REINDEX_STATE_FILE), { force: true });
 }
@@ -137,5 +170,6 @@ export async function rememberDelta(root: string, outputPath: string, paths: str
   await writeState(outputPath, PENDING_FILE, {
     baseRef: fp.commit ?? 'HEAD', analysis: fp.computedAt, incremental: true, dirty: [...dirty],
     searchRebuildRequired: pending?.searchRebuildRequired,
+    ignoreRulesSha256: pending?.ignoreRulesSha256, textRebuildRequired: pending?.textRebuildRequired,
   });
 }

@@ -29,8 +29,8 @@ import {
 } from '../../constants.js';
 import { captureAnalysisFingerprint, isCacheFresh, invalidateBuildProof, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
 import { textInputProof } from '../../core/drift/text-inputs.js';
-import { cleanBuildCommit } from '../../core/drift/index-worktree.js';
-import { clearDelta } from '../../core/drift/reindex-state.js';
+import { cleanBuildCommit, cleanBuildState } from '../../core/drift/index-worktree.js';
+import { clearDelta, writeAtomically } from '../../core/drift/reindex-state.js';
 import { writeUnderApprovedDir } from '../../core/services/write-target.js';
 import type { AnalyzeOptions, OpenLoreConfig } from '../../types/index.js';
 import { readOpenLoreConfig } from '../../core/services/config-manager.js';
@@ -462,8 +462,12 @@ After analysis, run 'openlore generate' to create OpenSpec files.
             // Always (re)build the search index — incremental, so it only
             // re-embeds changed functions. keywordOnly forces a BM25 index.
             const previousProof = await invalidateBuildProof(outputPath);
-            const cleanCommit = previousProof && previousProof === await cleanBuildCommit(rootPath) ? previousProof : undefined;
-            await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, null, keywordOnly, cleanCommit);
+            const clean = await cleanBuildState(rootPath);
+            const cleanState = !clean.commit || clean.commit === previousProof ? clean : {
+              reason: (previousProof ? 'the reused analysis was certified for another commit' : 'the reused analysis was not certified') +
+                '; rerun "openlore analyze --force --no-embed"',
+            };
+            await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, null, keywordOnly, cleanState);
 
             // If --ai-configs is requested, generate them even from cached analysis
             if (opts.aiConfigs) {
@@ -514,7 +518,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // Ensure output directory exists
       await ensureOutputDir(outputPath);
 
-      const cleanCommit = await cleanBuildCommit(rootPath);
+      const cleanState = await cleanBuildState(rootPath);
       const result = await runAnalysis(rootPath, outputPath, {
         maxFiles: opts.maxFiles,
         include: opts.include,
@@ -809,7 +813,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // ========================================================================
       // Always build an index so orient() works. With embeddings when available,
       // otherwise (or with --no-embed) a keyword-only BM25 index.
-      await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, result.artifacts.llmContext, keywordOnly, cleanCommit);
+      await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, result.artifacts.llmContext, keywordOnly, cleanState);
 
       // Duration
       const totalDuration = Date.now() - startTime;
@@ -845,8 +849,10 @@ async function runEmbedStep(
   force: boolean,
   llmContext: import('../../core/analyzer/artifact-generator.js').LLMContext | null,
   keywordOnly = false,
-  cleanCommit?: string,
+  /** The commit a clean checkout was built from, or why there is none. */
+  clean: { commit?: string; reason?: string } = {},
 ): Promise<void> {
+  const cleanCommit = clean.commit;
   console.log(keywordOnly ? '  Building keyword (BM25) search index...' : '  Building semantic vector index...');
   try {
     const { EmbeddingService } = await import('../../core/analyzer/embedding-service.js');
@@ -944,16 +950,26 @@ async function runEmbedStep(
     if (textPublished) await clearDelta(outputPath);
 
     const specGeneration = await runSpecIndexing(rootPath, outputPath, openloreConfig, keywordOnly, analysisFingerprint);
-    if (cleanCommit && textPublished?.proof && specGeneration !== undefined && cleanCommit === await cleanBuildCommit(rootPath)) {
-      const path = writeUnderApprovedDir(outputPath, ARTIFACT_FINGERPRINT);
-      const fp = JSON.parse(await readFile(path, 'utf8'));
-      if (fp.commit === cleanCommit && fp.inputsSha256 && fp.hash && fp.hash === analysisFingerprint) {
+    // The proof is optional: without it the index stays local. Say why it
+    // is missing so a publisher can fix the checkout instead of guessing.
+    let withheld = clean.reason;
+    if (cleanCommit) {
+      const fp = JSON.parse(await readFile(join(outputPath, ARTIFACT_FINGERPRINT), 'utf8'));
+      if (!textPublished) withheld = 'the text index was not published';
+      else if (!textPublished.proof) withheld = textPublished.withheld ?? 'the text index could not be checked against Git';
+      else if (specGeneration === undefined) withheld = 'the specification index was not published';
+      else if (fp.truncated || !fp.inputsSha256) withheld = 'the analysis stopped at its file limit or has unsupported settings';
+      else if (!fp.hash || fp.hash !== analysisFingerprint) withheld = 'some source files could not be read or changed during the build';
+      else if (fp.commit !== cleanCommit || cleanCommit !== await cleanBuildCommit(rootPath)) withheld = 'the checkout changed during the build';
+      else {
         const { names, textInputsSha256 } = textPublished.proof;
         const { generation: textGeneration } = JSON.parse(await readFile(join(outputPath, 'text-line-index/text_lines.index.json'), 'utf8'));
         await writeFile(writeUnderApprovedDir(outputPath, 'text-sources.json'), JSON.stringify(names));
-        await writeFile(path, JSON.stringify({ ...fp, cleanBuildCommit: cleanCommit, specGeneration, textGeneration, textInputsSha256 }));
+        await writeAtomically(outputPath, ARTIFACT_FINGERPRINT,
+          JSON.stringify({ ...fp, cleanBuildCommit: cleanCommit, specGeneration, textGeneration, textInputsSha256 }));
       }
     }
+    if (withheld) console.log(`    ℹ Index transfer proof not issued: ${withheld}. Local search is unaffected.`);
   } catch (embedErr) {
     console.log(`    ✗ Vector index failed: ${(embedErr as Error).message}`);
   }
@@ -977,7 +993,7 @@ async function runTextLineIndexing(rootPath: string, outputPath: string, analysi
     const { readFile: read } = await import('node:fs/promises');
 
     const walk = await new FileWalker(rootPath).walk();
-    let proof = commit ? await textInputProof(rootPath, commit).catch(() => undefined) : undefined;
+    const proof = commit ? await textInputProof(rootPath, commit) : undefined;
     const files: { filePath: string; content: string }[] = [];
     await Promise.all(
       walk.files.map(async (f) => {
@@ -990,7 +1006,7 @@ async function runTextLineIndexing(rootPath: string, outputPath: string, analysi
           files.push({ filePath: f.path, content: bytes.toString('utf8') });
           proof?.add(f.path, bytes);
         } catch {
-          proof = undefined; // Keep local search, never certify a partial read.
+          proof?.unreadable(f.path); // Keep local search, never certify a partial read.
         }
       }),
     );
@@ -998,7 +1014,7 @@ async function runTextLineIndexing(rootPath: string, outputPath: string, analysi
     const { lines, files: indexedFiles } = await TextLineIndex.build(outputPath, files, analysisFingerprint);
     console.log(`    ✓ Text line index built (${lines} lines across ${indexedFiles} files)`);
     console.log(`    → ${displayPathArg(rootPath, outputPath)}text-line-index/`);
-    return { proof: proof?.finish() };
+    return { proof: proof?.finish(), withheld: proof?.reason };
   } catch (err) {
     console.log(`    ⚠ Text line index skipped: ${(err as Error).message}`);
     return undefined;

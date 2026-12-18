@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,56 +77,127 @@ it.each([true, false])('refreshes README text without adding it to the graph (gr
   await checkSearch('oldSymbol');
 });
 
-it('requires a full rebuild when root ignore rules hide or reveal an unchanged README', async () => {
+const commitAll = (message: string) => {
+  git('add', '-A');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', message);
+};
+
+it('rebuilds the text index when root ignore rules hide or reveal an unchanged README', async () => {
   const search = () => TextLineIndex.searchText(output, 'obsoletequartz', { filePath: 'README.md' });
-  const marker = join(output, 'reindex-state.json');
   const rules = join(root, '.gitignore');
   expect(update()).toMatchObject({ upToDate: true });
-  const before = readFileSync(marker, 'utf8');
   writeFileSync(rules, '.openlore/\nREADME.md\n');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qam', 'hide README');
-  expect(update).toThrow(/openlore analyze --force/);
-  expect(readFileSync(marker, 'utf8')).toBe(before);
+  commitAll('hide README');
+  expect(update()).toMatchObject({ rebuilt: ['text'] });
+  expect(await search()).toHaveLength(0);
+  // The new rules are recorded with the rebuilt text index.
+  expect(update()).toMatchObject({ upToDate: true });
+  await checkSearch('oldSymbol');
+
   // The incoming search index may predate the rule digest. Its Git delta
   // still proves that the rules changed, even if README was untouched.
+  cli('analyze', '--force', '--no-embed');
   const fingerprint = join(output, 'fingerprint.json');
   const prior = JSON.parse(readFileSync(fingerprint, 'utf8'));
   delete prior.ignoreRulesSha256;
   writeFileSync(fingerprint, JSON.stringify(prior));
-  expect(update).toThrow(/openlore analyze --force/);
-  await graphOnly();
-  expect(update).toThrow(/openlore analyze --force/);
-  cli('analyze', '--force', '--no-embed');
-  expect(await search()).toHaveLength(0);
-
   writeFileSync(rules, '.openlore/\n');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qam', 'show README');
-  await openloreAnalyze({ rootPath: root, force: true });
-  const pending = join(output, 'reindex-pending.json');
-  const retained = readFileSync(pending, 'utf8');
-  expect(update).toThrow(/openlore analyze --force/);
-  expect(readFileSync(pending, 'utf8')).toBe(retained);
-  cli('analyze', '--force', '--no-embed');
+  commitAll('show README');
+  expect(update()).toMatchObject({ rebuilt: ['text'] });
   expect(await search()).toHaveLength(1);
+
+  // A graph-only build records the new rules for the graph only. The search
+  // tables keep the earlier ones until the next reindex rebuilds the text.
+  cli('analyze', '--force', '--no-embed');
+  writeFileSync(rules, '.openlore/\nREADME.md\n');
+  commitAll('hide README again');
+  await openloreAnalyze({ rootPath: root, force: true });
+  expect(JSON.parse(readFileSync(join(output, 'reindex-pending.json'), 'utf8')).searchRebuildRequired).toBeUndefined();
+  expect(await search()).toHaveLength(1);
+  expect(update()).toMatchObject({ rebuilt: ['text'] });
+  expect(await search()).toHaveLength(0);
   expect(update()).toMatchObject({ upToDate: true });
+  await checkSearch('oldSymbol');
 });
 
-it('keeps a deleted README pending across a rule change and accepts freshly built local ignore rules', async () => {
+it('keeps rule changes without affected files cheap, and drops a deleted README hidden by new rules', async () => {
+  // A rule that matches nothing rebuilds only the text index, once.
+  writeFileSync(join(root, '.gitignore'), '.openlore/\n*.log\n');
+  edit('bazQux');
+  commitAll('ignore logs');
+  expect(update()).toMatchObject({ rebuilt: ['text'] });
+  await checkSearch('bazQux');
+  expect(update()).toMatchObject({ upToDate: true });
+
   const rules = join(root, '.openlore-ignore');
   writeFileSync(rules, 'README.md\n');
   git('rm', '-q', 'README.md');
-  git('add', '.openlore-ignore');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'hide and delete README');
-  expect(update).toThrow(/openlore analyze --force/);
-  expect(existsSync(join(output, 'reindex-state.json'))).toBe(false);
+  commitAll('hide and delete README');
+  expect(update()).toMatchObject({ rebuilt: ['text'] });
+  expect(await TextLineIndex.searchText(output, 'obsoletequartz')).toHaveLength(0);
   writeFileSync(rules, '.openlore-ignore\nREADME.md\n');
   cli('analyze', '--force', '--no-embed');
-  expect(await TextLineIndex.searchText(output, 'obsoletequartz')).toHaveLength(0);
   expect(update()).toMatchObject({ upToDate: true });
+  // A local rule edit hidden from git status still reaches the text index.
   git('update-index', '--assume-unchanged', '.openlore-ignore');
   writeFileSync(rules, '.openlore-ignore\n');
   expect(git('status', '--porcelain', '--', '.openlore-ignore').length).toBe(0);
-  expect(update).toThrow(/openlore analyze --force/);
+  expect(update()).toMatchObject({ rebuilt: ['text'] });
+  expect(update()).toMatchObject({ upToDate: true });
+});
+
+it('rebuilds both search tables when a graph-only build cannot prove the search baseline', async () => {
+  // An unreadable directory leaves the analysis without a source hash. A
+  // graph-only build then cannot tell which bytes the search tables saw.
+  const data = join(root, 'data');
+  mkdirSync(data);
+  writeFileSync(join(data, 'seed.ts'), 'export const seed = 1;\n');
+  chmodSync(data, 0);
+  try {
+    cli('analyze', '--force', '--no-embed');
+    expect(JSON.parse(readFileSync(join(output, 'fingerprint.json'), 'utf8')).hash).toBeNull();
+    await graphOnly();
+    expect(JSON.parse(readFileSync(join(output, 'reindex-pending.json'), 'utf8')).searchRebuildRequired).toBe(true);
+    edit('bazQux');
+    expect(update()).toMatchObject({ changed: 1, rebuilt: ['text', 'functions'] });
+    await checkSearch('bazQux');
+    expect(existsSync(join(output, 'reindex-pending.json'))).toBe(false);
+    expect(update()).toMatchObject({ upToDate: true });
+  } finally {
+    chmodSync(data, 0o700);
+  }
+});
+
+it.each(['nested', 'exclude'])('updates a source the walker indexes but Git ignores (%s rule)', async mode => {
+  mkdirSync(join(root, 'sub'));
+  const generated = join(root, 'sub', 'gen.ts');
+  if (mode === 'nested') writeFileSync(join(root, 'sub', '.gitignore'), 'gen.ts\n');
+  else writeFileSync(join(root, '.git', 'info', 'exclude'), 'sub/gen.ts\n');
+  commitAll('rules');
+  writeFileSync(generated, 'export function subGenOld() { return 1; }\n');
+  cli('analyze', '--force', '--no-embed');
+  expect(await TextLineIndex.searchText(output, 'subGenOld')).toHaveLength(1);
+  writeFileSync(generated, 'export function subGenNew() { return 2; }\n');
+  expect(git('status', '--porcelain').toString()).toBe('');
+  expect(update()).toMatchObject({ changed: 1 });
+  expect(await TextLineIndex.searchText(output, 'subGenOld')).toHaveLength(0);
+  expect(await TextLineIndex.searchText(output, 'subGenNew')).toHaveLength(1);
+});
+
+it('resolves the saved base with a Git that predates --end-of-options', () => {
+  // Git before 2.24 (diff) and 2.30 (rev-parse) rejects this option.
+  const bin = join(root, '.old-git');
+  mkdirSync(bin);
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  writeFileSync(join(bin, 'git'), '#!/bin/sh\nfor a in "$@"; do [ "$a" = "--end-of-options" ] && { echo "error: unknown option" >&2; exit 129; }; done\nexec ' + JSON.stringify(real) + ' "$@"\n');
+  chmodSync(join(bin, 'git'), 0o755);
+  writeFileSync(join(root, '.git', 'info', 'exclude'), '.old-git/\n');
+  edit('bazQux');
+  const env = { ...process.env, PATH: bin + ':' + process.env.PATH };
+  const out = execFileSync(process.execPath, [
+    '--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../index.ts', import.meta.url)), 'reindex', '--no-embed', '--json',
+  ], { cwd: root, encoding: 'utf8', stdio: 'pipe', env });
+  expect(JSON.parse(out)).toMatchObject({ changed: 1, deleted: 0 });
 });
 
 it('replays text-only worktree edits, removals and size limits alongside source changes', async () => {

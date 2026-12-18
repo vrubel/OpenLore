@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -71,7 +71,7 @@ it('rebuilds a truncated analysis without requiring --force and honours changed 
   expect(analyze('--max-files', '700')).not.toContain('Analysis is up to date');
 });
 
-it('ignores inaccessible Git exclusions and changes outside the search scope', () => {
+it('ignores inaccessible Git exclusions and changes outside the search scope', async () => {
   const ignored = join(root, 'pgdata');
   mkdirSync(ignored);
   mkdirSync(join(root, 'generated'));
@@ -85,11 +85,17 @@ it('ignores inaccessible Git exclusions and changes outside the search scope', (
     analyze('--force');
     expect(fingerprint().hash).toBeTruthy();
     expect(analyze()).toContain('Analysis is up to date');
-    writeFileSync(join(root, 'app.test.ts'), 'export const setup = 2;');
     writeFileSync(join(root, 'vendor/io.ts'), 'export const vendor = 2;');
     writeFileSync(join(root, 'generated/ignore.ts'), 'export const ignore = 2;');
     expect(JSON.parse(cli('reindex', '--no-embed', '--json')).upToDate).toBe(true);
+    save();
+    // Tests stay outside the graph, but the text index walks them like README.
+    writeFileSync(join(root, 'app.test.ts'), 'export const setupRevised = 2;');
+    save();
+    expect(JSON.parse(cli('reindex', '--no-embed', '--json')).changed).toBe(1);
+    expect(await TextLineIndex.searchText(output, 'setupRevised')).toHaveLength(1);
     writeFileSync(join(root, 'app0.ts'), 'export function actualChange() { return 3; }');
+    save();
     expect(JSON.parse(cli('reindex', '--no-embed', '--json')).changed).toBe(1);
   } finally {
     chmodSync(ignored, 0o700);
@@ -187,4 +193,96 @@ it('binds the size cutoff for a tracked text file without indexing its lines', (
   expect(json('text-sources.json')).toContain('bulk.md');
   expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
   expect(TextLineIndex.exists(output)).toBe(true);
+});
+
+it.each(['attributes', 'autocrlf'])('certifies a clean checkout whose line endings Git converts (%s)', mode => {
+  const doc = join(root, 'guide.md');
+  if (mode === 'attributes') writeFileSync(join(root, '.gitattributes'), '*.md text eol=crlf\n');
+  else git('config', 'core.autocrlf', 'true');
+  writeFileSync(doc, 'first line\nsecond line\n');
+  save();
+  // Check the file out again so Git writes the converted bytes.
+  rmSync(doc);
+  git('checkout', '--', 'guide.md');
+  expect(readFileSync(doc, 'utf8')).toContain('\r\n');
+  expect(git('status', '--porcelain')).toBe('');
+  analyze('--force');
+  expect(json('text-sources.json')).toContain('guide.md');
+  expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
+});
+
+it('certifies a clean checkout with a materialized submodule', () => {
+  const library = mkdtempSync(join(tmpdir(), 'ol-provenance-lib-'));
+  try {
+    const lib = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args], { cwd: library, stdio: 'pipe' });
+    lib('init', '-q', '-b', 'main');
+    writeFileSync(join(library, 'NOTES.md'), 'library words\n');
+    lib('add', '-A');
+    lib('commit', '-qm', 'library');
+    git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', library, 'shared');
+    save();
+    expect(git('status', '--porcelain')).toBe('');
+    analyze('--force');
+    expect(json('text-sources.json')).toContain('shared/NOTES.md');
+    expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
+  } finally {
+    rmSync(library, { recursive: true, force: true });
+  }
+});
+
+it('certifies text restored by a reversible Git filter and names a lossy one', () => {
+  const rot = "tr 'A-Za-z' 'N-ZA-Mn-za-m'";
+  git('config', 'filter.rot.clean', rot);
+  git('config', 'filter.rot.smudge', rot);
+  git('config', 'filter.strip.clean', "sed '/PRIVATE/d'");
+  git('config', 'filter.strip.smudge', 'cat');
+  writeFileSync(join(root, '.gitattributes'), 'sealed.txt filter=rot\nnotes.txt filter=strip\n');
+  writeFileSync(join(root, 'sealed.txt'), 'plain words\n');
+  writeFileSync(join(root, 'notes.txt'), 'shared words\n');
+  save();
+  expect(analyze('--force')).not.toContain('proof not issued');
+  expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
+  // The clean filter hides the local line from git status once the index
+  // records the new file size.
+  writeFileSync(join(root, 'notes.txt'), 'shared words\nPRIVATE local words\n');
+  git('add', 'notes.txt');
+  expect(git('status', '--porcelain')).toBe('');
+  expect(analyze('--force')).toMatch(/proof not issued: notes\.txt differs from the committed file/);
+  expect(fingerprint().cleanBuildCommit).toBeUndefined();
+});
+
+it('names the obstacle when a full build cannot issue a transfer proof', () => {
+  writeFileSync(join(root, 'scratch.txt'), 'local words\n');
+  expect(analyze('--force')).toMatch(/proof not issued: untracked path scratch\.txt in the working tree/);
+  rmSync(join(root, 'scratch.txt'));
+  expect(analyze('--force')).not.toContain('proof not issued');
+});
+
+it('keeps one analysis fresh for CLI and MCP with a configured file limit', async () => {
+  const config = join(root, '.openlore/config.json');
+  const settings = JSON.parse(readFileSync(config, 'utf8'));
+  settings.analysis = { ...settings.analysis, maxFiles: 5000 };
+  writeFileSync(config, JSON.stringify(settings));
+  analyze('--force');
+  const { isCacheFresh } = await import('../../core/services/mcp-handlers/utils.js');
+  const { handleAnalyzeCodebase } = await import('../../core/services/mcp-handlers/analysis.js');
+  expect(await isCacheFresh(root)).toBe(true);
+  expect(await handleAnalyzeCodebase(root, false)).toMatchObject({ cached: true });
+  expect(analyze()).toContain('Analysis is up to date');
+});
+
+it('reuses a local analysis when openspec is a symbolic link', () => {
+  const specs = mkdtempSync(join(tmpdir(), 'ol-provenance-specs-'));
+  try {
+    mkdirSync(join(specs, 'specs/cart'), { recursive: true });
+    writeFileSync(join(specs, 'specs/cart/spec.md'), '# Cart\n\n## Purpose\n\nCount invoiced items.\n');
+    rmSync(join(root, 'openspec'), { recursive: true, force: true });
+    symlinkSync(specs, join(root, 'openspec'));
+    save();
+    analyze('--force');
+    expect(fingerprint().inputsSha256).toBeUndefined();
+    expect(analyze()).toContain('Analysis is up to date');
+  } finally {
+    rmSync(specs, { recursive: true, force: true });
+  }
 });
