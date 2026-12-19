@@ -82,7 +82,13 @@ export function buildArchitectureOverview(
 ): ArchitectureOverview {
   // Cluster files use absolute paths; call graph uses relative paths.
   // Normalise both to relative using absDir as base.
-  const toRel = (p: string) => p.startsWith(absDir) ? p.slice(absDir.length + 1) : p;
+  const windows = /^(?:[a-z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/])/i.test(absDir);
+  const normalize = (value: string) => windows ? value.replace(/\\/g, '/') : value;
+  const prefix = normalize(absDir).replace(/\/?$/, '/');
+  const toRel = (p: string) => {
+    const path = normalize(p);
+    return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+  };
 
   // Build sets of relative filePaths for hubs / entry points from call graph
   const hubFiles = new Set<string>(

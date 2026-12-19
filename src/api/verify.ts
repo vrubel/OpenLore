@@ -8,6 +8,7 @@
 import { join } from 'node:path';
 import { OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, OPENLORE_LOGS_SUBDIR, OPENLORE_OUTPUTS_SUBDIR, OPENLORE_VERIFICATION_SUBDIR, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_GENERATION_REPORT, DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_COMPAT_MODEL } from '../constants.js';
 import { fileExists, readJsonFile } from '../utils/command-helpers.js';
+import { hydrateDependencyGraph } from '../core/analyzer/dependency-graph-io.js';
 import { readOpenLoreConfig } from '../core/services/config-manager.js';
 import { createLLMService } from '../core/services/llm-service.js';
 import type { LLMService } from '../core/services/llm-service.js';
@@ -54,10 +55,10 @@ export async function openloreVerify(options: VerifyApiOptions = {}): Promise<Ve
   // Load dependency graph
   progress(onProgress, 'Loading analysis', 'start');
   const analysisPath = join(rootPath, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
-  const depGraph = await readJsonFile<DependencyGraphResult>(
+  const depGraph = hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(
     join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH),
     ARTIFACT_DEPENDENCY_GRAPH,
-  );
+  ), rootPath);
   if (!depGraph) {
     throw new Error('No analysis found. Run openloreAnalyze() first.');
   }

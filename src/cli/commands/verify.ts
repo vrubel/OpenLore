@@ -9,6 +9,7 @@ import { Command } from 'commander';
 import { join } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration, parseList, readJsonFile, resolveLLMProvider } from '../../utils/command-helpers.js';
+import { hydrateDependencyGraph } from '../../core/analyzer/dependency-graph-io.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
@@ -67,12 +68,12 @@ function getStatusEmoji(score: number, threshold: number): string {
 /**
  * Load dependency graph from analysis
  */
-async function loadDependencyGraph(analysisPath: string): Promise<DependencyGraphResult | null> {
+async function loadDependencyGraph(analysisPath: string, rootPath: string): Promise<DependencyGraphResult | null> {
   try {
-    return await readJsonFile<DependencyGraphResult>(
+    return hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(
       join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH),
       ARTIFACT_DEPENDENCY_GRAPH,
-    );
+    ), rootPath);
   } catch {
     return null;
   }
@@ -348,7 +349,7 @@ A score >= threshold indicates specs are production-ready.
 
       // Load dependency graph
       const analysisPath = join(rootPath, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
-      const depGraph = await loadDependencyGraph(analysisPath);
+      const depGraph = await loadDependencyGraph(analysisPath, rootPath);
 
       if (!depGraph) {
         logger.error('No analysis found. Run "openlore analyze" first.');

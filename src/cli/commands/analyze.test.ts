@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { analyzeCommand, runAnalysis } from './analyze.js';
 import { DEFAULT_MAX_FILES } from '../../constants.js';
 import { ARTIFACT_FINGERPRINT } from '../../constants.js';
@@ -30,8 +30,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     access:    vi.fn().mockResolvedValue(undefined),
     stat:      vi.fn().mockResolvedValue({ mtime: new Date() }),
     mkdir:     vi.fn().mockResolvedValue(undefined),
+    readdir:   vi.fn(actual.readdir),
     readFile:  vi.fn().mockResolvedValue('{}'),
     writeFile: vi.fn().mockResolvedValue(undefined),
+    // Atomic writes rename the temporary file the mocked writeFile never created.
+    rename:    vi.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -608,7 +611,7 @@ describe('analyze command', () => {
   });
 
   // Producer side of the confidence-boundary staleness marker: analyze must capture
-  // the short HEAD commit into fingerprint.json so the marker can name the index's
+  // the HEAD commit into fingerprint.json so the marker can name the index's
   // build commit. The consumer (computeStaleness/buildStalenessMarker) is unit-tested
   // separately; this guards that the field is always written and degrades to null off
   // a git repo, never silently dropped. (spec: add-confidence-boundary-disclosure)
@@ -623,13 +626,14 @@ describe('analyze command', () => {
       vi.mocked(cfgMod.readOpenLoreConfig).mockResolvedValue(null as never);
     });
 
-    function fingerprint(): { hash: string; commit: string | null } {
-      const call = writeFileMock.mock.calls.find(c => String(c[0]).endsWith(ARTIFACT_FINGERPRINT));
+    function fingerprint(): { algorithm: string; hash: string | null; commit: string | null } {
+      // The fingerprint is written to a temporary file and then renamed into place.
+      const call = writeFileMock.mock.calls.find(c => basename(String(c[0])).startsWith(ARTIFACT_FINGERPRINT + '.'));
       expect(call, 'fingerprint.json was written').toBeDefined();
       return JSON.parse(String((call as unknown[])[1]));
     }
 
-    it('records the short HEAD commit when analyzing a git repo', async () => {
+    it('records the full HEAD and a portable content hash when analyzing a git repo', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'ol-analyze-git-'));
       const git = (...a: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: dir });
       try {
@@ -637,10 +641,12 @@ describe('analyze command', () => {
         writeFileSync(join(dir, 'a.ts'), 'export const x = 1;\n');
         git('add', 'a.ts');
         git('commit', '-q', '-m', 'init');
-        const head = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: dir }).toString().trim();
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir }).toString().trim();
 
         await runAnalysis(dir, join(dir, '.openlore', 'analysis'), { maxFiles: 100000, include: [], exclude: [] });
-        expect(fingerprint().commit).toBe(head);
+        expect(fingerprint()).toMatchObject({
+          algorithm: 'sha256-path-content-v1', hash: expect.stringMatching(/^[a-f0-9]{64}$/), commit: head,
+        });
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -651,6 +657,22 @@ describe('analyze command', () => {
       const fp = fingerprint();
       expect('commit' in fp).toBe(true);
       expect(fp.commit).toBeNull();
+    });
+
+    it('allows a scan with an unreadable subtree but never publishes a partial hash', async () => {
+      const { readdir } = await import('node:fs/promises');
+      vi.mocked(readdir).mockRejectedValueOnce(Object.assign(new Error('unreadable'), { code: 'EACCES' }));
+      await runAnalysis('/fake/root', '/fake/root/.openlore/analysis', { maxFiles: 100000, include: [], exclude: [] });
+      expect(fingerprint().hash).toBeNull();
+    });
+
+    it('does not overwrite existing artifacts when the fingerprint read fails on storage', async () => {
+      const { readdir } = await import('node:fs/promises');
+      vi.mocked(readdir).mockRejectedValueOnce(Object.assign(new Error('I/O error'), { code: 'EIO' }));
+      await expect(runAnalysis('/fake/root', '/fake/root/.openlore/analysis', {
+        maxFiles: 100000, include: [], exclude: [],
+      })).rejects.toThrow('I/O error');
+      expect(writeFileMock).not.toHaveBeenCalled();
     });
   });
 });

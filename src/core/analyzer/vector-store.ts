@@ -340,6 +340,7 @@ function discardLocalGeneration(db: string, descriptor: Descriptor): void {
 
 export async function publishVectorIndex(
   db: string, table: IndexTable, records: VectorRecord[], model: string | null, analysisFingerprint: string | null,
+  emptyDimension = 0,
 ): Promise<void> {
   if (process.env.OPENLORE_PINNED_INDEX === '1') {
     throw new IndexUnavailable('index-invalid', 'A pinned index reader cannot publish search data.');
@@ -358,11 +359,16 @@ export async function publishVectorIndex(
     }
   }
   records = [...byId.values()];
-  const dim = records[0]?.vector?.length ?? 0;
+  // A rename can temporarily remove the last function. Keep the vector schema
+  // on the empty, local generation so the next addition uses the same model.
+  const dim = records.length ? records[0].vector?.length ?? 0 : emptyDimension;
   if (records.some(row => (row.vector?.length ?? 0) !== dim || row.vector?.some(value => !Number.isFinite(value)))) {
     throw new IndexUnavailable('embedding-mismatch', 'Cannot publish a search index with mixed or invalid vector dimensions.');
   }
-  const backend = selectBackendKind({ qdrantUrl: dim > 0 ? qdrantUrl() : null, hasLancedb: records.length > 0 && hasLancedb() });
+  const backend = selectBackendKind({
+    qdrantUrl: dim > 0 && records.length > 0 ? qdrantUrl() : null,
+    hasLancedb: records.length > 0 && hasLancedb(),
+  });
   const descriptor: Descriptor = {
     version: 1, table, generation: randomUUID(), backend, count: records.length,
     source_sha256: sourceDigest(records), model: dim > 0 ? model || null : null, dim,

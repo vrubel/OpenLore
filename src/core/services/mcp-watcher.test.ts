@@ -451,7 +451,7 @@ describe('McpWatcher vector update (Spec 13.1 — row-level updateFiles)', () =>
 
     const mockUpdate = vi.fn().mockResolvedValue({ embedded: 0, reused: 0, total: 1, hasEmbeddings: false });
     vi.doMock('../analyzer/vector-index.js', () => ({
-      VectorIndex: { exists: vi.fn().mockReturnValue(true), updateFiles: mockUpdate },
+      VectorIndex: { exists: vi.fn().mockReturnValue(true), incrementalUpdateBlocker: vi.fn().mockResolvedValue(null), updateFiles: mockUpdate },
     }));
     vi.doMock('../analyzer/embedding-service.js', () => ({
       EmbeddingService: {
@@ -479,6 +479,7 @@ describe('McpWatcher vector update (Spec 13.1 — row-level updateFiles)', () =>
       expect.any(Set),     // entry ids
       null,                // embedder unavailable → BM25 refresh
       expect.any(Map),     // file contents
+      null,                // no published fingerprint in the fixture
     );
   });
 
@@ -490,6 +491,8 @@ describe('McpWatcher vector update (Spec 13.1 — row-level updateFiles)', () =>
     await mkdir(join(outputPath, 'vector-index'), { recursive: true });
     await writeFile(join(outputPath, 'vector-index', '.keep'), '', 'utf-8');
 
+    const basis = 'a'.repeat(64);
+    await writeFile(join(outputPath, 'fingerprint.json'), JSON.stringify({ hash: basis }));
     const mockUpdate = vi.fn().mockResolvedValue({ embedded: 3, reused: 1, total: 4, hasEmbeddings: true });
     const mockEmbedSvc = {};
 
@@ -522,6 +525,7 @@ describe('McpWatcher vector update (Spec 13.1 — row-level updateFiles)', () =>
       expect.any(Set),
       mockEmbedSvc,
       expect.any(Map),
+      basis,               // reuse the published fingerprint without re-reading the tree
     );
   });
 

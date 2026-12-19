@@ -6,12 +6,14 @@
  * No side effects (no process.exit, no console.log).
  */
 
+import { analysisInputs } from '../core/drift/analysis-inputs.js';
 import { join } from 'node:path';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
-import { DEFAULT_MAX_FILES, DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_COMPAT_MODEL, DEFAULT_COPILOT_MODEL, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, OPENLORE_LOGS_SUBDIR, OPENLORE_CONFIG_REL_PATH, OPENLORE_GENERATION_SUBDIR, OPENLORE_RUNS_SUBDIR, DEFAULT_OPENSPEC_PATH, ARTIFACT_REPO_STRUCTURE, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_LLM_CONTEXT } from '../constants.js';
+import { DEFAULT_ANTHROPIC_MODEL, DEFAULT_OPENAI_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_COMPAT_MODEL, DEFAULT_COPILOT_MODEL, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, OPENLORE_LOGS_SUBDIR, OPENLORE_CONFIG_REL_PATH, OPENLORE_GENERATION_SUBDIR, OPENLORE_RUNS_SUBDIR, DEFAULT_OPENSPEC_PATH, ARTIFACT_REPO_STRUCTURE, ARTIFACT_DEPENDENCY_GRAPH, ARTIFACT_LLM_CONTEXT } from '../constants.js';
 import { stringifyArtifact } from '../core/analyzer/artifact-json.js';
 import { fileExists, readJsonFile } from '../utils/command-helpers.js';
-import { isCacheFresh } from '../core/services/mcp-handlers/utils.js';
+import { captureAnalysisFingerprint, isCacheFresh, writeAnalysisFingerprint } from '../core/services/mcp-handlers/utils.js';
+import { hydrateDependencyGraph, encodeDependencyGraph } from '../core/analyzer/dependency-graph-io.js';
 import {
   detectProjectType,
   getProjectTypeName,
@@ -76,7 +78,6 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
   const rootPath = options.rootPath ?? process.cwd();
   const force = options.force ?? false;
   const reanalyze = options.reanalyze ?? false;
-  const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
   const adr = options.adr ?? false;
   const { onProgress } = options;
 
@@ -140,11 +141,12 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
   const analysisPath = join(rootPath, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
   let analyzeResult: AnalyzeResult;
 
-  // Check for existing fresh analysis (content-hash or TTL)
+  const { settings, maxFiles, includePatterns, excludePatterns } = analysisInputs(openloreConfig, options);
+  // Check for a full analysis of the current source contents.
   const repoStructurePath = join(analysisPath, ARTIFACT_REPO_STRUCTURE);
   let useExisting = false;
 
-  if (!reanalyze && !force && await fileExists(repoStructurePath) && await isCacheFresh(rootPath)) {
+  if (!reanalyze && !force && await fileExists(repoStructurePath) && await isCacheFresh(rootPath, analysisPath, settings)) {
     useExisting = true;
   }
 
@@ -153,10 +155,10 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
     if (!repoStructure) {
       throw new Error(`Failed to load ${ARTIFACT_REPO_STRUCTURE} — run openlore analyze to regenerate`);
     }
-    const depGraph = await readJsonFile<DependencyGraphResult>(
+    const depGraph = hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(
       join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH),
       ARTIFACT_DEPENDENCY_GRAPH,
-    ) ?? undefined;
+    ), rootPath) ?? undefined;
 
     analyzeResult = {
       repoMap: repoStructureToRepoMap(repoStructure),
@@ -168,12 +170,17 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
       artifacts: await loadCachedArtifacts(analysisPath, repoStructure),
       duration: 0,
     };
-    progress(onProgress, 'Analysis', 'skip', 'Recent analysis exists');
+    progress(onProgress, 'Analysis', 'skip', 'Source unchanged since analysis');
   } else {
     await mkdir(analysisPath, { recursive: true });
 
-    const mapper = new RepositoryMapper(rootPath, { maxFiles });
+    const fingerprintHash = await captureAnalysisFingerprint(rootPath, analysisPath, settings);
+    const mapper = new RepositoryMapper(rootPath, { maxFiles, includePatterns, excludePatterns });
     const repoMap = await mapper.map();
+    if (fingerprintHash && repoMap.summary.analyzedFiles >= maxFiles) {
+      fingerprintHash.truncated = true;
+      delete fingerprintHash.inputsSha256;
+    }
 
     const graphBuilder = new DependencyGraphBuilder({ rootDir: rootPath });
     const depGraph = await graphBuilder.build(repoMap.allFiles);
@@ -190,12 +197,13 @@ export async function openloreRun(options: RunApiOptions = {}): Promise<RunResul
     // artifact (CLI analyze, api/analyze, the watcher).
     await writeFile(
       join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH),
-      stringifyArtifact(depGraph, ARTIFACT_DEPENDENCY_GRAPH, {
+      stringifyArtifact(encodeDependencyGraph(depGraph, rootPath), ARTIFACT_DEPENDENCY_GRAPH, {
         scale: `${depGraph.statistics.nodeCount} node(s) / ${depGraph.statistics.edgeCount} edge(s)`,
         configPath: join(rootPath, OPENLORE_CONFIG_REL_PATH),
       })
     );
 
+    await writeAnalysisFingerprint(rootPath, analysisPath, repoMap.allFiles.length, fingerprintHash);
     analyzeResult = {
       repoMap,
       depGraph,

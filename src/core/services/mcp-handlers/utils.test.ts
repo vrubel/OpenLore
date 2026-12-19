@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { openSync, ftruncateSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -21,6 +21,8 @@ import {
   _resetContextCacheForTesting,
   isCacheFresh,
   computeProjectFingerprint,
+  writeAnalysisFingerprint,
+  transferInputsDigest,
   loadMappingIndex,
   clearMappingCache,
   specsForFile,
@@ -33,7 +35,6 @@ import {
   OPENLORE_ANALYSIS_SUBDIR,
   ARTIFACT_LLM_CONTEXT,
   ARTIFACT_FINGERPRINT,
-  ANALYSIS_STALE_THRESHOLD_MS,
 } from '../../../constants.js';
 
 // ============================================================================
@@ -275,7 +276,7 @@ describe('readCachedContext', () => {
     expect(result).not.toBeNull();
     expect(result!.edgeStore).toBeDefined();
     // Clean up
-    result!.edgeStore?.close();
+    _resetContextCacheForTesting();
   });
 
   it('edgeStore is absent when call-graph.db does not exist', async () => {
@@ -371,33 +372,133 @@ describe('isCacheFresh', () => {
     tmpDir = await mkdtemp(join(tmpdir(), 'mcp-freshness-test-'));
   });
 
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('binds offline reuse to effective analysis options and the checked out OpenSpec bytes', async () => {
+    const settings = ['nodejs', './openspec', 100000, [], []];
+    const a = join(tmpDir, 'a'), b = join(tmpDir, 'новое место');
+    const file = join('openspec', 'specs', 'billing', 'spec.md');
+    for (const root of [a, b]) {
+      await mkdir(join(root, 'openspec', 'specs', 'billing'), { recursive: true });
+      await writeFile(join(root, file), '# Test\n');
+    }
+    const digest = await transferInputsDigest(a, settings);
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(await transferInputsDigest(b, settings)).toEqual(digest);
+    expect(await transferInputsDigest(b, ['nodejs', './openspec', 2, [], []])).not.toEqual(digest);
+    await writeFile(join(b, file), 'version https://git-lfs.github.com/spec/v1\n');
+    expect(await transferInputsDigest(b, settings)).not.toEqual(digest);
+  });
+
   it('returns false when llm-context.json does not exist', async () => {
     const result = await isCacheFresh(tmpDir);
     expect(result).toBe(false);
   });
 
-  it('returns true when llm-context.json was just written', async () => {
+  it('rebuilds legacy, unknown, incomplete and corrupt fingerprints even with a new context', async () => {
     const dir = join(tmpDir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, ARTIFACT_LLM_CONTEXT), '{}', 'utf-8');
-    const result = await isCacheFresh(tmpDir);
-    expect(result).toBe(true);
+    expect(await isCacheFresh(tmpDir)).toBe(false);
+    const hash = await computeProjectFingerprint(tmpDir);
+    expect(hash).toBe('81aab6e71a9ea3a9c5dee8c9c8d6a69755f7cfc3099f555925556fa3ac9d919d');
+    for (const raw of ['{', JSON.stringify({ hash }), JSON.stringify({ algorithm: 'unknown', hash })]) {
+      await writeFile(join(dir, ARTIFACT_FINGERPRINT), raw);
+      expect(await isCacheFresh(tmpDir)).toBe(false);
+    }
+    await writeAnalysisFingerprint(tmpDir, dir, 0, null);
+    expect(await isCacheFresh(tmpDir)).toBe(false);
+    await writeAnalysisFingerprint(tmpDir, dir, 0, hash);
+    expect(await isCacheFresh(tmpDir)).toBe(true);
   });
 
-  it('returns false when cache is older than ANALYSIS_STALE_THRESHOLD_MS', async () => {
+  it('keeps the search metadata readable on large trees and checks the catch-up records separately', async () => {
+    const { publishedAnalysisFingerprint } = await import('../../analyzer/vector-store.js');
+    const { analysisBase } = await import('../../drift/reindex-state.js');
     const dir = join(tmpDir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
     await mkdir(dir, { recursive: true });
-    const filePath = join(dir, ARTIFACT_LLM_CONTEXT);
-    await writeFile(filePath, '{}', 'utf-8');
-
-    // Backdate the file's mtime well beyond the threshold
-    const { utimes } = await import('node:fs/promises');
-    const pastTime = new Date(Date.now() - ANALYSIS_STALE_THRESHOLD_MS - 10_000);
-    await utimes(filePath, pastTime, pastTime);
-
-    const result = await isCacheFresh(tmpDir);
-    expect(result).toBe(false);
+    const hash = 'c'.repeat(64);
+    const sourceStamps = Array.from({ length: 3100 }, (_, i) => String(i).padStart(44, 'x'));
+    await writeAnalysisFingerprint(tmpDir, dir, 3100, { hash, sourceStamps });
+    expect(publishedAnalysisFingerprint(dir)).toBe(hash);
+    expect((await analysisBase(dir)).sourceStamps).toEqual(sourceStamps);
+    await writeFile(join(dir, 'source-stamps.json'), '{}');
+    await expect(analysisBase(dir)).rejects.toThrow(/analyze --force/);
+    expect(publishedAnalysisFingerprint(dir)).toBe(hash);
   });
+
+  it('keeps a stable byte-level digest across roots and timestamps, independent of locale', async () => {
+    const root = join(tmpDir, 'from');
+    const moved = join(tmpDir, 'to');
+    const output = join(root, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+    await mkdir(output, { recursive: true });
+    await mkdir(join(root, 'под каталог'));
+    await writeFile(join(root, 'под каталог', 'ёж.py'), Buffer.from([0xff, 0x0a]));
+    await writeFile(join(root, 'a.js'), 'two');
+    await writeFile(join(root, 'Z.ts'), 'one');
+    // Portable format fixture shared with the external snapshot reader.
+    const hash = await computeProjectFingerprint(root);
+    expect(hash).toBe('3d8e30a4140613eb2cb041361283c2c91dfbfa2309db1c29bb69b09bbe2bc3e1');
+    await writeAnalysisFingerprint(root, output, 3, hash);
+    await rename(root, moved);
+    const file = join(moved, 'a.js');
+    const then = new Date('2001-01-01T00:00:00Z');
+    await utimes(file, then, then);
+    expect(await isCacheFresh(moved)).toBe(true);
+
+    await writeFile(file, 'ten'); // same byte count, same mtime
+    await utimes(file, then, then);
+    expect(await isCacheFresh(moved)).toBe(false);
+    await writeFile(file, 'two');
+    expect(await isCacheFresh(moved)).toBe(true);
+    await rename(file, join(moved, 'b.js'));
+    expect(await isCacheFresh(moved)).toBe(false);
+  });
+
+  it('checks a custom output against its own analysis, independently of the default one', async () => {
+    const dir = join(tmpDir, 'custom');
+    await mkdir(dir);
+    await writeAnalysisFingerprint(tmpDir, dir, 0, await computeProjectFingerprint(tmpDir));
+    expect(await isCacheFresh(tmpDir, dir)).toBe(true);
+    expect(await isCacheFresh(tmpDir)).toBe(false);
+    expect(await isCacheFresh(join(tmpDir, 'absent'), dir)).toBe(false);
+  });
+
+  it('rebuilds a legacy analysis via MCP and keeps a reindex delta distinct from a full analysis', async () => {
+    const { handleAnalyzeCodebase } = await import('./analysis.js');
+    const { McpWatcher } = await import('../mcp-watcher.js');
+    const { addRepo, evaluateRepoState } = await import('../../federation/registry.js');
+    const root = join(tmpDir, 'repo');
+    const home = join(tmpDir, 'home');
+    const output = join(root, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+    const source = join(root, 'app.ts');
+    await mkdir(output, { recursive: true });
+    await mkdir(home);
+    await writeFile(source, 'export function one() { return 1; }\n');
+    await writeFile(join(output, ARTIFACT_LLM_CONTEXT), '{}');
+    await writeFile(join(output, ARTIFACT_FINGERPRINT), JSON.stringify({ hash: '0'.repeat(64) }));
+    const watcher = new McpWatcher({ rootPath: root, outputPath: output, embed: false });
+    try {
+      expect((await handleAnalyzeCodebase(root, false)).stats).toBeDefined();
+      const { entry } = addRepo(home, root);
+      expect(entry.fingerprint).toBe(await computeProjectFingerprint(root));
+      expect(evaluateRepoState(entry)).toBe('indexed');
+      expect((await handleAnalyzeCodebase(root, false)).cached).toBe(true);
+
+      await writeFile(source, 'export function two() { return 2; }\n');
+      await watcher.reindexDelta({ changed: [source] });
+      expect(await isCacheFresh(root)).toBe(false);
+      expect((await handleAnalyzeCodebase(root, false)).stats).toBeDefined();
+      expect(await isCacheFresh(root)).toBe(true);
+      expect(evaluateRepoState(entry)).toBe('stale');
+      expect(evaluateRepoState(addRepo(home, root).entry)).toBe('indexed');
+    } finally {
+      await watcher.stop();
+      _resetContextCacheForTesting();
+    }
+  }, 30_000);
 
   it('stays fresh when only OpenLore-managed dirs (.openlore-live-cache) churn', async () => {
     // Regression: the fingerprint must exclude OpenLore's own scratch/fixture
@@ -412,7 +513,7 @@ describe('isCacheFresh', () => {
 
     // Pin the fingerprint as analyze would, then refresh a live-cache fixture.
     const before = await computeProjectFingerprint(tmpDir);
-    await writeFile(join(analysisDir, ARTIFACT_FINGERPRINT), JSON.stringify({ hash: before }), 'utf-8');
+    await writeAnalysisFingerprint(tmpDir, analysisDir, 1, before);
     const liveCache = join(tmpDir, '.openlore-live-cache', 'go-pkg-errors@abc');
     await mkdir(liveCache, { recursive: true });
     await writeFile(join(liveCache, 'errors.go'), 'package errors\nfunc New() {}\n', 'utf-8');

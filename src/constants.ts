@@ -77,6 +77,7 @@ export const ARTIFACT_REFACTOR_PRIORITIES = 'refactor-priorities.json';
 
 /** Filename for the content-hash fingerprint used for cache invalidation */
 export const ARTIFACT_FINGERPRINT = 'fingerprint.json';
+export const ARTIFACT_SOURCE_STAMPS = 'source-stamps.json';
 
 /** In distributed mode this is a logical address for root checks, never a graph file. */
 export const SNAPSHOT_GRAPH = process.env.PDLC_TRANSPORT === 'distributed';

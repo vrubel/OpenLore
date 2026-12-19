@@ -11,6 +11,7 @@ import { stat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration, formatAge, parseList, readJsonFile, resolveLLMProvider, estimateCost, resolvePathArg } from '../../utils/command-helpers.js';
+import { hydrateDependencyGraph } from '../../core/analyzer/dependency-graph-io.js';
 import {
   DEFAULT_ANTHROPIC_MODEL,
   DEFAULT_OPENAI_MODEL,
@@ -91,7 +92,7 @@ interface AnalysisData {
 /**
  * Load analysis data from disk
  */
-async function loadAnalysis(analysisPath: string): Promise<AnalysisData | null> {
+async function loadAnalysis(analysisPath: string, rootPath: string): Promise<AnalysisData | null> {
   try {
     const repoStructure = await readJsonFile<RepoStructure>(
       join(analysisPath, ARTIFACT_REPO_STRUCTURE),
@@ -108,10 +109,10 @@ async function loadAnalysis(analysisPath: string): Promise<AnalysisData | null> 
       phase3_validation: { purpose: 'Validation', files: [], totalTokens: 0 },
     };
 
-    const depGraph = await readJsonFile<DependencyGraphResult>(
+    const depGraph = hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(
       join(analysisPath, ARTIFACT_DEPENDENCY_GRAPH),
       ARTIFACT_DEPENDENCY_GRAPH,
-    ) ?? undefined;
+    ), rootPath) ?? undefined;
 
     // Get analysis age
     const stats = await stat(join(analysisPath, ARTIFACT_REPO_STRUCTURE));
@@ -339,7 +340,7 @@ Each spec.md follows OpenSpec conventions:
         logger.discovery('--force: cleared generation cache');
       }
 
-      const analysisData = await loadAnalysis(analysisPath);
+      const analysisData = await loadAnalysis(analysisPath, rootPath);
 
       if (!analysisData) {
         logger.error('No analysis found. Run "openlore analyze" first.');

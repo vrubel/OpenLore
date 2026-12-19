@@ -6,6 +6,7 @@
  */
 
 import { opendir, readFile, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join, relative, basename, extname, dirname } from 'node:path';
 import ignoreModule from 'ignore';
 import { DEFAULT_MAX_FILES, OPENLORE_DIR, OPENSPEC_DIR } from '../../constants.js';
@@ -335,10 +336,10 @@ async function isEntryPoint(
   return false;
 }
 
-/**
- * Load and combine ignore patterns
- */
-async function loadIgnorePatterns(rootPath: string): Promise<Ignore> {
+export const ROOT_IGNORE_FILES: readonly string[] = ['.gitignore', '.openlore-ignore'];
+
+/** Load and combine ignore patterns. */
+async function loadIgnorePatterns(rootPath: string) {
   const ig = ignore();
 
   // Add built-in patterns for directories
@@ -355,25 +356,14 @@ async function loadIgnorePatterns(rootPath: string): Promise<Ignore> {
     ig.add(filename);
   }
 
-  // Load .gitignore
-  try {
-    const gitignorePath = join(rootPath, '.gitignore');
-    const gitignoreContent = await readFile(gitignorePath, 'utf-8');
-    ig.add(gitignoreContent);
-  } catch {
-    // .gitignore not found, continue without it
+  // Hash the same rules we apply, including local rules Git may itself ignore.
+  const rules = createHash('sha256');
+  for (const name of ROOT_IGNORE_FILES) {
+    const content = await readFile(join(rootPath, name), 'utf-8').catch(() => null);
+    if (content !== null) ig.add(content);
+    rules.update(JSON.stringify([name, content]));
   }
-
-  // Load .openlore-ignore (optional)
-  try {
-    const openloreIgnorePath = join(rootPath, '.openlore-ignore');
-    const openloreIgnoreContent = await readFile(openloreIgnorePath, 'utf-8');
-    ig.add(openloreIgnoreContent);
-  } catch {
-    // .openlore-ignore not found, continue without it
-  }
-
-  return ig;
+  return { ig, ignoreRulesSha256: rules.digest('hex') };
 }
 
 /**
@@ -402,6 +392,22 @@ export class FileWalker {
       signal: options.signal ?? new AbortController().signal,
       concurrency: options.concurrency ?? 10,
     };
+  }
+
+  /** Apply the default walk's directory and file rules to Git paths without walking the repository. */
+  static async pathFilter(rootPath: string) {
+    const walker = new FileWalker(rootPath);
+    const { ig, ignoreRulesSha256 } = await loadIgnorePatterns(rootPath);
+    walker.ig = ig;
+    const accepts = (rel: string) => {
+      const parts = rel.split('/');
+      for (let depth = 0; depth < parts.length - 1; depth++) {
+        if (walker.shouldSkipDirectory(parts[depth], depth)) return false;
+      }
+      // ignore.ignores also evaluates the path's parent directories.
+      return !walker.shouldSkipFile(rel, parts[parts.length - 1]);
+    };
+    return Object.assign(accepts, { ignoreRulesSha256 });
   }
 
   /**
@@ -611,7 +617,7 @@ export class FileWalker {
    */
   async walk(): Promise<FileWalkerResult> {
     // Load ignore patterns
-    this.ig = await loadIgnorePatterns(this.rootPath);
+    this.ig = (await loadIgnorePatterns(this.rootPath)).ig;
 
     // Add user-specified exclude patterns
     for (const pattern of this.options.excludePatterns) {

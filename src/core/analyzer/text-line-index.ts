@@ -69,6 +69,9 @@ export interface TextFileInput {
 const DB_FOLDER = 'text-line-index';
 const TABLE_NAME = 'text_lines';
 
+/** The full analysis and delta updater must agree about oversized files. */
+export const TEXT_INDEX_MAX_FILE_BYTES = 2_000_000;
+
 /** Lines longer than this are truncated (not dropped) to keep rows bounded. */
 const MAX_LINE_LEN = 1000;
 

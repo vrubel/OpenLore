@@ -30,6 +30,8 @@
  */
 
 import { readFile } from 'node:fs/promises';
+import { sep } from 'node:path';
+import { dependencyFilePath } from '../../analyzer/dependency-graph-io.js';
 import { validateDirectory, readCachedContext } from './utils.js';
 import { resolveFederationScope, findCrossRepoConsumersBatch } from '../../federation/resolver.js';
 import { buildAdjacency } from './graph.js';
@@ -113,11 +115,11 @@ async function loadDepSignals(absDir: string): Promise<DepSignals | null> {
   try {
     const raw = await readFile(openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH), 'utf-8');
     const g = JSON.parse(raw) as {
-      nodes?: Array<{ id: string; file?: { path?: string } }>;
+      nodes?: Array<{ id: string; file?: { path?: string; absolutePath?: string } }>;
       edges?: Array<{ target?: string; importedNames?: string[] }>;
     };
     const names = new Set<string>();
-    const idToPath = new Map((g.nodes ?? []).map(n => [n.id, n.file?.path ?? '']));
+    const idToPath = new Map((g.nodes ?? []).map(n => [n.id, dependencyFilePath(n) ?? '']));
     const files = new Set<string>();
     for (const e of g.edges ?? []) {
       for (const n of e.importedNames ?? []) names.add(n);
@@ -133,7 +135,7 @@ async function loadDepSignals(absDir: string): Promise<DepSignals | null> {
 /** A candidate's module is imported somewhere → tolerant path match against the dep-graph file set. */
 function fileImported(filePath: string, importedFiles: Set<string>): boolean {
   if (importedFiles.has(filePath)) return true;
-  const a = filePath.replace(/^\/+/, '');
+  const a = filePath.split(sep).join('/').replace(/^\/+/, '');
   for (const f of importedFiles) {
     const b = f.replace(/^\/+/, '');
     if (a === b || a.endsWith('/' + b) || b.endsWith('/' + a)) return true;

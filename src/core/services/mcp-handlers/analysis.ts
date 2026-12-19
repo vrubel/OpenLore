@@ -56,6 +56,7 @@ import { openloreAudit } from '../../../api/audit.js';
 import type { DriftResult } from '../../../types/index.js';
 import { ensureWriteDir } from '../write-target.js';
 import { openloreReadTarget, tryOpenloreWriteTarget } from '../write-target.js';
+import { parseDependencyGraph } from '../../analyzer/dependency-graph-io.js';
 
 // ============================================================================
 // HANDLERS
@@ -100,7 +101,7 @@ export async function handleAnalyzeCodebase(
   }
 
   const result = await runAnalysis(absDir, outputPath, {
-    maxFiles: DEFAULT_MAX_FILES,
+    maxFiles: (await readOpenLoreConfig(absDir))?.analysis?.maxFiles ?? DEFAULT_MAX_FILES,
     include: [],
     exclude: [],
   });
@@ -158,7 +159,7 @@ export async function handleGetArchitectureOverview(directory: string): Promise<
   let depGraph: import('../../analyzer/dependency-graph.js').DependencyGraphResult | null = null;
   try {
     const raw = await readFile(openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH), 'utf-8');
-    depGraph = JSON.parse(raw) as import('../../analyzer/dependency-graph.js').DependencyGraphResult;
+    depGraph = parseDependencyGraph(raw, absDir);
   } catch { /* ignore */ }
 
   const ctx = await readCachedContext(absDir);

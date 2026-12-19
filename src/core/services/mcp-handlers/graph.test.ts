@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { EdgeStore } from '../edge-store.js';
 
 // Mock node:fs/promises so handleGetFileDependencies can be tested without disk I/O.
@@ -666,6 +666,23 @@ describe('handleGetFileDependencies — direction branches', () => {
     };
     expect(result.imports).toHaveLength(1);
     expect(result.importedBy).toHaveLength(1);
+  });
+
+  it.skipIf(sep === '\\')('prefers exact POSIX paths over the Windows-style query fallback', async () => {
+    const fs = await import('node:fs/promises');
+    const nested = 'src/a/b.ts';
+    const literal = 'src/a\\b.ts';
+    vi.mocked(fs.readFile).mockResolvedValue(JSON.stringify({
+      nodes: [nested, literal].map(id => ({ id, file: { path: id } })),
+      edges: [{ source: literal, target: nested, importedNames: ['value'] }],
+    }) as never);
+    for (const query of [literal, './' + literal, join('/proj', literal)]) {
+      expect(await handleGetFileDependencies('/proj', query)).toMatchObject({
+        filePath: literal, imports: [{ filePath: nested }],
+      });
+    }
+    expect(await handleGetFileDependencies('/proj', nested)).toMatchObject({ filePath: nested, importsCount: 0 });
+    expect(await handleGetFileDependencies('/proj', 'src\\a\\b.ts')).toMatchObject({ filePath: nested });
   });
 
   it('returns error when file not found in dependency graph', async () => {

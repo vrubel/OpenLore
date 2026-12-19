@@ -938,6 +938,11 @@ class SqliteEdgeStore {
       .run(filePath, hash, Date.now());
   }
 
+  /** A deleted or only partially indexed file must not be skipped on its next update. */
+  deleteFileHash(filePath: string): void {
+    this.db.prepare('DELETE FROM file_hashes WHERE file_path = ?').run(filePath);
+  }
+
   // ── Whole-graph access (the store replaced llm-context.json's copy) ───────────
 
   /**

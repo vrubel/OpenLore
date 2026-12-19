@@ -109,6 +109,23 @@ describe('runManifestEmit (end-to-end)', () => {
     expect(manifest.languages).toEqual([{ name: 'typescript', files: 2, functions: 2 }]);
   });
 
+  it('keeps an entry point from Windows separate from a POSIX file with a literal backslash', async () => {
+    const win = 'src\\api\\index.ts';
+    const literal = 'src/api\\index.ts';
+    write('.openlore/analysis/dependency-graph.json', JSON.stringify({
+      nodes: [
+        { id: 'D:\\repo\\' + win, file: { path: win }, exports: [{ name: 'entry', kind: 'function', line: 1 }] },
+        { id: literal, file: { path: literal }, exports: [{ name: 'other', kind: 'function', line: 2 }] },
+      ],
+    }));
+    const out = join(dir, 'manifest.json');
+    expect(await runManifestEmit({ projectRoot: dir, out })).toBe(0);
+    const manifest = JSON.parse(readFileSync(out, 'utf-8'));
+    const names = manifest.exports.public_symbols.map((s: { name: string }) => s.name);
+    expect(names).toContain('entry');
+    expect(names).not.toContain('other');
+  });
+
   it('defaults output to .well-known/openlore.json and stays valid without a git repo', async () => {
     const code = await runManifestEmit({ projectRoot: dir });
     expect(code).toBe(0);

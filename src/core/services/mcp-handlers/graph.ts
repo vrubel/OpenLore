@@ -5,6 +5,7 @@
  * trace_execution_path.
  */
 
+import { sep } from 'node:path';
 import { validateDirectory, readCachedContext } from './utils.js';
 import { resolveFederationScope, findCrossRepoConsumersBatch } from '../../federation/resolver.js';
 import type { CachedContext } from './utils.js';
@@ -16,6 +17,7 @@ import { isIacLanguage } from '../../analyzer/iac/types.js';
 import { getFileGodFunctions, extractSubgraph } from '../../analyzer/subgraph-extractor.js';
 import { readOpenLoreConfig } from '../config-manager.js';
 import { openloreReadTarget } from '../write-target.js';
+import { IncompatibleDependencyPathError, parseDependencyGraph } from '../../analyzer/dependency-graph-io.js';
 import {
   assembleBoundary,
   buildPairEdgeIndex,
@@ -959,39 +961,26 @@ export async function handleGetFileDependencies(
   // ordinary "no dependency graph found" and say nothing.
   const depGraphPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH);
 
-  interface DepEdge {
-    source: string;
-    target: string;
-    importedNames: string[];
-    isTypeOnly: boolean;
-    weight: number;
-  }
-  interface DepNode {
-    id: string;
-    file: { path: string; absolutePath: string };
-  }
-  interface DepGraph { nodes: DepNode[]; edges: DepEdge[] }
-
-  let graph: DepGraph;
+  let graph: ReturnType<typeof parseDependencyGraph>;
   try {
     const { readFile } = await import('node:fs/promises');
     const raw = await readFile(depGraphPath, 'utf-8');
-    graph = JSON.parse(raw) as DepGraph;
-  } catch {
+    graph = parseDependencyGraph(raw, absDir);
+  } catch (err) {
+    if (err instanceof IncompatibleDependencyPathError) return { error: err.message };
     return { error: 'No dependency graph found. Run "openlore analyze" first.' };
   }
 
-  // A valid-but-partial artifact (e.g. {} or an interrupted analyze) parses fine but has
-  // no nodes/edges arrays — guard the shape so .find()/.map() can't throw out of the handler.
-  if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
-    return { error: 'No dependency graph found. Run "openlore analyze" first.' };
-  }
-
-  // Resolve the file path to the same form used in the graph (relative or absolute).
-  // node.file may be absent on a malformed node — access it defensively.
-  const node = graph.nodes.find(
-    n => n.file?.path === filePath || n.file?.absolutePath?.endsWith('/' + filePath.replace(/^\//, ''))
-  );
+  // Prefer an exact path. On POSIX, a\b and a/b are distinct filenames.
+  // Accept Windows-style input as a fallback for clients on another OS.
+  const exact = filePath.replace(/^\.\//, '');
+  const requested = exact.replace(/\\/g, '/').replace(/^\.\//, '');
+  const node = graph.nodes.find(n => n.file?.path === exact || n.file?.absolutePath === exact)
+    ?? graph.nodes.find(n => n.file?.path === requested)
+    ?? graph.nodes.find(n => {
+      const absolute = n.file?.absolutePath?.split(sep).join('/');
+      return absolute === requested || absolute?.endsWith('/' + requested.replace(/^\//, ''));
+    });
   if (!node) {
     return { error: `File not found in dependency graph: ${filePath}`, hint: 'Use a relative path from the project root, e.g. "src/core/analyzer/vector-index.ts"' };
   }

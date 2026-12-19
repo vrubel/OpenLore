@@ -291,7 +291,7 @@ function incrementalUpdateBlocker(
   }
   if (!adding) return null;
   if (!embedSvc) {
-    return new VectorIndexRebuildRequired('no-embedder', 'No embedding service is configured for the saved semantic index.');
+    return new VectorIndexRebuildRequired('no-embedder', 'Embedding is disabled or unavailable for the saved semantic index.');
   }
   if (!embeddingVectorsReusable(identity.model, embedSvc.modelName)) {
     const name = (model: string | null | undefined) => model ? `"${model}"` : 'an unnamed model';
@@ -330,7 +330,7 @@ export class VectorIndex {
     incremental = false,
     analysisFingerprint: string | null = null,
   ): Promise<{ embedded: number; reused: number; total: number; hasEmbeddings: boolean }> {
-    if (nodes.length === 0) {
+    if (nodes.length === 0 && (embedSvc || !VectorIndex.exists(outputDir))) {
       throw new Error('No functions to index');
     }
 
@@ -594,7 +594,9 @@ export class VectorIndex {
     // is published — neither a keyword-only nor a partial index — and a full analysis
     // must rebuild it; the published index stays as it was.
     const blocker = incrementalUpdateBlocker(previous.identity, embedSvc, candidates.length > 0);
-    if (blocker) throw await VectorIndex.refused(outputDir, blocker);
+    // A comment or line-number edit may leave every embedding input identical.
+    // With no embedder we can still reuse those vectors, checked below.
+    if (blocker && blocker.reason !== 'no-embedder') throw await VectorIndex.refused(outputDir, blocker);
     const existingRows = await previous.backend.loadAll() as VectorRecord[];
     const survivors = existingRows.filter(row => !changedFilePaths.has(row.filePath as string));
     // An index written by v2.1.3-ru19 or earlier may hold two records with one id
@@ -620,7 +622,8 @@ export class VectorIndex {
       savedModel = model;
     } else if (dim > 0) {
       const pending = candidates.filter(row => vectorsByInput.get(JSON.stringify([row.id, row.text]))?.length !== dim);
-      const vectors = await embedSvc!.embed(pending.map(row => row.text));
+      if (pending.length && blocker) throw await VectorIndex.refused(outputDir, blocker);
+      const vectors = pending.length ? await embedSvc!.embed(pending.map(row => row.text)) : [];
       if (vectors.length !== pending.length || vectors.some(vector => vector.length !== dim)) {
         throw await VectorIndex.refused(outputDir, new VectorIndexRebuildRequired('dimension-differs', 'The embedding backend returned vectors that do not match the saved semantic index.'));
       }
@@ -633,12 +636,13 @@ export class VectorIndex {
     } else {
       // A keyword-only index stays keyword-only.
       records = [...survivors, ...candidates].map(row => {
-        const { vector: _vector, ...text } = row as VectorRecord;
+        const text: Partial<VectorRecord> = { ...row };
+        delete text.vector;
         return text as VectorRecord;
       });
     }
     try {
-      await publishVectorIndex(dbPath, TABLE_NAME, records, savedModel, analysisFingerprint);
+      await publishVectorIndex(dbPath, TABLE_NAME, records, savedModel, analysisFingerprint, dim);
     } catch (error) {
       // The graph already holds this delta and will not offer it again: a failed
       // publication leaves the index behind, which must not read as success.
@@ -647,16 +651,17 @@ export class VectorIndex {
       throw await VectorIndex.refused(outputDir, new VectorIndexRebuildRequired('publication-failed', cause));
     }
     _bm25Cache.delete(dbPath);
-    return { embedded, reused, total: records.length, hasEmbeddings: Boolean(records[0]?.vector?.length) };
+    return { embedded, reused, total: records.length, hasEmbeddings: dim > 0 };
   }
 
   /**
    * Preflight for `reindex`: whether the saved semantic index can be kept current
    * with this embedder, by the same rule updateFiles() applies (null — it can). A
-   * missing or unreadable index is not judged here; updateFiles() reports it.
+   * missing index is optional. An unreadable saved generation fails even when
+   * there are no changed files to trigger updateFiles().
    */
   static async incrementalUpdateBlocker(
-    outputDir: string, embedSvc: EmbeddingService | null | undefined,
+    outputDir: string, embedSvc: EmbeddingService | null | undefined, checkEmbedder = true,
   ): Promise<VectorIndexRebuildRequired | null> {
     if (!VectorIndex.exists(outputDir)) return null;
     const behind = join(outputDir, BEHIND_FILE);
@@ -665,13 +670,11 @@ export class VectorIndex {
       return new VectorIndexRebuildRequired('vectors-behind',
         'An earlier incremental update could not reach the saved semantic index' + (earlier ? ` (${earlier})` : '') + ', so it lacks those changes.');
     }
-    let identity: IndexIdentity;
-    try {
-      identity = (await openStoredVectorIndex(join(outputDir, DB_FOLDER), TABLE_NAME)).identity;
-    } catch {
-      return null;
-    }
-    return incrementalUpdateBlocker(identity, embedSvc, true);
+    const { identity } = await openStoredVectorIndex(join(outputDir, DB_FOLDER), TABLE_NAME);
+    // --no-embed still checks that the stored index is readable and in sync.
+    // Deletion-only and empty deltas need no model. Actual additions are checked
+    // by updateFiles once the changed files have been parsed.
+    return checkEmbedder ? incrementalUpdateBlocker(identity, embedSvc, true) : null;
   }
 
   /** Record the refusal as a lag marker, then hand it back to be thrown. */

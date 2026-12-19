@@ -6,6 +6,7 @@
  * Detects clusters, cycles, and special nodes (centers, leaves, bridges, orphans).
  */
 
+import { posix } from 'node:path';
 import { ImportExportParser, resolveImport, type ExportInfo, type FileAnalysis } from './import-parser.js';
 import { extractAllHttpEdges, type HttpEdge } from './http-route-parser.js';
 import { deriveDomainFromPath } from './domain-naming.js';
@@ -41,12 +42,17 @@ const CLUSTER_PALETTE = [
 // ============================================================================
 
 /**
- * Node in the dependency graph
+ * Node in the dependency graph. IDs are native absolute paths in memory.
+ * Persist and load the graph through dependency-graph-io to rebase all references.
  */
 export interface DependencyNode {
   id: string;
   file: ScoredFile;
   exports: ExportInfo[];
+  /** Undefined in older graphs. An empty array means a scan found no local imports. */
+  importStems?: string[];
+  /** Names of direct calls to a missing sibling in the same Go package, paired with its basename. */
+  missingGoCalls?: [name: string, sibling: string][];
   metrics: {
     inDegree: number;
     outDegree: number;
@@ -155,6 +161,26 @@ export interface DependencyGraphOptions {
 // ============================================================================
 
 /**
+ * Cheap reverse lookup for file additions. A missing target has no edge and a
+ * deleted edge carries no information about the importing file. Matching stems
+ * only selects candidates. The normal resolver still decides the actual edges.
+ */
+export function importStems(analysis: FileAnalysis): string[] {
+  const dotted = /\.(pyw?|java)$/.test(analysis.filePath);
+  const names = new Set<string>();
+  for (const imp of analysis.imports) {
+    if (!imp.isRelative && (!dotted || imp.isBuiltin)) continue;
+    const source = dotted ? imp.source.replaceAll('.', '/') : imp.source.replaceAll('\\', '/');
+    const name = posix.basename(source, posix.extname(source));
+    // Directory-only imports ('.', '..') may acquire an index module.
+    names.add(!name || name === '.' || name === '..' ? '*' : name);
+    // './api.v2' can resolve to api.v2/index.ts as well as to api.ts.
+    if (posix.extname(source)) names.add(posix.basename(source));
+  }
+  return [...names];
+}
+
+/**
  * Compute the outgoing dependency edges for a single file from its parsed
  * imports. The canonical edge-resolution logic, shared by the full-build
  * `buildEdges` and the watcher's incremental `dependency-graph.json` update so
@@ -252,6 +278,7 @@ export class DependencyGraphBuilder {
         id: file.absolutePath,
         file,
         exports: analysis?.exports ?? [],
+        importStems: analysis && importStems(analysis),
         metrics: {
           inDegree: 0,
           outDegree: 0,
@@ -555,7 +582,7 @@ export class DependencyGraphBuilder {
     const dirGroups = new Map<string, string[]>();
     for (const nodeId of nodeIds) {
       const node = this.nodes.get(nodeId)!;
-      const dir = node.file.directory || '(root)';
+      const dir = node.file.directory?.replace(/\\/g, '/') || '(root)';
 
       if (!dirGroups.has(dir)) {
         dirGroups.set(dir, []);

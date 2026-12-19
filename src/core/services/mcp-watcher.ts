@@ -1,13 +1,8 @@
 /**
  * McpWatcher — incremental re-indexer for the MCP server's --watch mode.
  *
- * Watches source files for changes and incrementally updates:
- *   1. signatures in llm-context.json (always)
- *   2. vector index (only when embed: true and an embedding server is reachable)
- *
- * The call graph is deliberately excluded — rebuilding it requires full
- * tree-sitter analysis of all call sites and is too expensive for a watch loop.
- * It stays current via the post-commit hook (openlore analyze --force --embed).
+ * Updates signatures, graph subsets, text lines and function records for
+ * changed files. Keyword indexes stay live with embedding calls disabled.
  *
  * Spec 13.1 (watch-mode performance): freshness is O(change), not O(repo).
  *   • Per-file events COALESCE into one batched flush (single debounce timer +
@@ -16,24 +11,26 @@
  *   • The patched llm-context is handed to the MCP read cache in place
  *     (primeContextCache), so the next tool call is a cache HIT — no 2.1 MB
  *     cold re-parse — even after the disk write.
- *   • Vector updates are row-level (VectorIndex.updateFiles), not a full-corpus
- *     read+overwrite, and run on a separate lower-priority lane so signature
- *     freshness never blocks on embedding.
+ *   • VectorIndex.updateFiles rebuilds changed rows and republishes the corpus
+ *     on a separate lane so signature freshness never blocks on embedding.
  *   • VCS-flood / bulk batches are detected and collapsed to a single refresh.
  *   • stderr emits one summary line per batch by default (per-file detail behind
  *     OPENLORE_WATCH_DEBUG).
  */
 
-import { readFile, writeFile, readdir, rename } from 'node:fs/promises';
+import { readFile, writeFile, readdir, rename, lstat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { join, relative } from 'node:path';
+import { basename, dirname, extname, join, relative, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import chokidar, { type FSWatcher } from 'chokidar';
 import { extractSignatures, detectLanguage } from '../analyzer/signature-extractor.js';
 import type { FunctionNode } from '../analyzer/call-graph.js';
 import { isTestFile } from '../analyzer/test-file.js';
+import { regularFile } from '../drift/index-worktree.js';
 import { EdgeStore } from './edge-store.js';
 import { computeProjectFingerprint, primeContextCache, type CachedContext } from './mcp-handlers/utils.js';
+import { publishedAnalysisFingerprint } from '../analyzer/vector-store.js';
+import { rememberDelta, readState, PENDING_FILE } from '../drift/reindex-state.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
@@ -47,6 +44,8 @@ import {
   OPENLORE_CONFIG_REL_PATH,
 } from '../../constants.js';
 import { stringifyArtifact } from '../analyzer/artifact-json.js';
+import { encodeDependencyGraph, parseDependencyGraph, refreshGraphCounts } from '../analyzer/dependency-graph-io.js';
+import type { DependencyGraphResult, DependencyNode } from '../analyzer/dependency-graph.js';
 import { attachCallGraphFromStore } from './call-graph-loader.js';
 import { ensureWriteDir } from './write-target.js';
 
@@ -85,6 +84,21 @@ function inlineCallGraph(context: CachedContext): CachedContext['callGraph'] | u
  */
 let backgroundRebuildTriggered = false;
 
+/**
+ * A full analysis indexes no lines for a file it cannot read. Reindex does the
+ * same instead of failing; a file removed meanwhile needs no notice. Returns
+ * whether the file was skipped, so the caller can read it again next time.
+ */
+export function skipUnreadableText(rel: string, err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+  process.stderr.write(
+    `[warn] The text index skips ${rel}, which cannot be read (${code ?? (err as Error).message}), as a full analysis does. ` +
+    'Make it readable; the next reindex reads it again, or run "openlore analyze --force".\n',
+  );
+  return true;
+}
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export interface McpWatcherOptions {
@@ -98,9 +112,9 @@ export interface McpWatcherOptions {
   maxBatchMs?: number;
   /** Batch size that trips VCS-flood handling (default: WATCH_BULK_THRESHOLD) */
   bulkThreshold?: number;
-  /** Run the live vector update; false = signatures-only (default: true) */
+  /** Allow embedding service calls. Keyword indexes always refresh. */
   embed?: boolean;
-  /** Above this many watched source files, auto-degrade to signatures-only */
+  /** Above this many watched source files, disable live embedding calls. */
   embedFileCeiling?: number;
   /** Extra glob patterns to ignore in addition to defaults */
   ignore?: string[];
@@ -119,7 +133,17 @@ interface ChangedFile {
   content: string;
 }
 
-export const SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|py|go|rs|rb|java|kt|php|cs|cpp|cc|cxx|h|hpp|c|swift)$/;
+interface BatchOptions {
+  syncFlush?: boolean;
+  /** A one-shot reindex must report failures before the CLI advances its marker. */
+  strict?: boolean;
+  fingerprint?: () => Promise<string | null>;
+  replay?: Set<string>;
+  /** Coalesce source and literal-only edits into a single text table publication. */
+  textBatch?: { changed: ChangedFile[]; deleted: string[] };
+}
+
+export const SOURCE_EXTENSIONS = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|php|cs|cpp|cc|cxx|h|hpp|c|swift)$/;
 // HTML is watched too. detectLanguage() returns 'unknown' for it, so it takes a
 // dedicated path: an edit refreshes the literal-text line index, the inline-
 // <script> call-graph nodes (blanked → JavaScript in buildGraphSubset), and the
@@ -222,7 +246,7 @@ export class McpWatcher {
   private pendingDeletions = new Set<string>();     // absolute paths of unlinked files
   private debounceTimer?: ReturnType<typeof setTimeout>;
   private maxBatchTimer?: ReturnType<typeof setTimeout>;
-  private running = false;                           // single-flight for the signature flush
+  private running?: Promise<void>;                   // single-flight for the signature flush
   private vcsBulkFlag = false;                       // set by the .git ref watcher
 
   // ── Embedding lane (Step 4 — decoupled, lower priority) ─────────────────────
@@ -231,10 +255,11 @@ export class McpWatcher {
   private embedFiles = new Map<string, string>();    // rel → content awaiting embed
   private embedNodes = new Map<string, FunctionNode>(); // id → node awaiting embed
   private embedTimer?: ReturnType<typeof setTimeout>;
-  private embedRunning = false;
+  private embedRunning?: Promise<void>;
   private lastEmbedContext?: CachedContext;
   private vectorRebuild: string | null = null;      // semantic index refused an incremental update
   private vectorPublished = false;                   // an incremental vector update was published
+  private textSkipped = new Set<string>();           // files the text index could not read in reindexDelta
 
   constructor(options: McpWatcherOptions) {
     this.rootPath   = options.rootPath;
@@ -268,7 +293,7 @@ export class McpWatcher {
         this.embedDegraded = true;
         process.stderr.write(
           `[mcp-watcher] ${count}+ source files exceed the live-embed ceiling ` +
-          `(${this.embedFileCeiling}); running signatures-only — embeddings refresh at commit\n`
+          `(${this.embedFileCeiling}); live embedding calls disabled\n`
         );
       }
     }
@@ -331,31 +356,31 @@ export class McpWatcher {
 
     process.stderr.write(
       `[mcp-watcher] watching ${this.rootPath}` +
-      `${this.embed && !this.embedDegraded ? '' : ' (signatures-only)'}\n`
+      `${this.embed && !this.embedDegraded ? '' : ' (no live embeddings)'}\n`
     );
   }
 
   async stop(): Promise<void> {
+    await this.fsWatcher?.close();
+    await this.gitWatcher?.close();
+    await this.running;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     if (this.maxBatchTimer) clearTimeout(this.maxBatchTimer);
     if (this.embedTimer) clearTimeout(this.embedTimer);
     this.debounceTimer = this.maxBatchTimer = this.embedTimer = undefined;
     // Best-effort: drain anything still queued so a save/delete right before
     // shutdown is not lost. Deletions first, then changes (same order as flush).
-    if (!this.running) {
-      if (this.pendingDeletions.size > 0) {
-        const dels = Array.from(this.pendingDeletions);
-        this.pendingDeletions.clear();
-        try { await this.handleDeletions(dels); } catch { /* ignore */ }
-      }
-      if (this.pending.size > 0) {
-        const batch = Array.from(this.pending);
-        this.pending.clear();
-        try { await this.handleBatch(batch, { syncFlush: true }); } catch { /* ignore */ }
-      }
+    if (this.pendingDeletions.size > 0) {
+      const dels = Array.from(this.pendingDeletions);
+      this.pendingDeletions.clear();
+      try { await this.handleDeletions(dels); } catch { /* ignore */ }
     }
-    await this.fsWatcher?.close();
-    await this.gitWatcher?.close();
+    await this.drainEmbeds();
+    if (this.pending.size > 0) {
+      const batch = Array.from(this.pending);
+      this.pending.clear();
+      try { await this.handleBatch(batch, { syncFlush: true }); } catch { /* ignore */ }
+    }
     process.stderr.write('[mcp-watcher] stopped\n');
   }
 
@@ -413,15 +438,14 @@ export class McpWatcher {
     const deletions = Array.from(this.pendingDeletions);
     this.pending.clear();
     this.pendingDeletions.clear();
-    this.running = true;
     // Deletions first (remove stale state), then re-index the changed/added files.
-    (async () => {
+    this.running = (async () => {
       if (deletions.length > 0) await this.handleDeletions(deletions);
       if (batch.length > 0) await this.handleBatch(batch);
     })()
-      .catch((err) => process.stderr.write(`[mcp-watcher] error: ${(err as Error).message}\n`))
+      .catch((err) => { process.stderr.write(`[mcp-watcher] error: ${(err as Error).message}\n`); })
       .finally(() => {
-        this.running = false;
+        this.running = undefined;
         if (this.pending.size > 0 || this.pendingDeletions.size > 0) {
           this.debounceTimer = setTimeout(() => this.flush(), this.debounceMs);
         }
@@ -467,6 +491,15 @@ export class McpWatcher {
     return this.vectorPublished;
   }
 
+  /** Files the last reindexDelta left without text lines because it could not read them. */
+  get skippedTextPaths(): string[] {
+    return [...this.textSkipped].sort();
+  }
+
+  private skipText(rel: string, err: unknown): void {
+    if (skipUnreadableText(rel, err)) this.textSkipped.add(rel.split(sep).join('/'));
+  }
+
   /**
    * A refused vector update is an outcome, not a transient error: say it on every
    * occurrence (not only in debug) and keep it for the caller. No retry is
@@ -480,12 +513,129 @@ export class McpWatcher {
     return true;
   }
 
-  async reindexDelta(delta: { changed?: string[]; deleted?: string[] }): Promise<{ changed: number; deleted: number }> {
+  async reindexDelta(
+    delta: {
+      changed?: string[]; deleted?: string[]; textOnly?: ReadonlySet<string>;
+      /** Republish whole search tables when their previous contents cannot be trusted. */
+      rebuild?: { text?: boolean; functions?: boolean };
+    },
+    verifiedHash?: string | null,
+  ): Promise<{ changed: number; deleted: number }> {
     const deleted = delta.deleted ?? [];
     const changed = delta.changed ?? [];
-    if (deleted.length > 0) await this.handleDeletions(deleted);
-    if (changed.length > 0) await this.handleBatch(changed, { syncFlush: true });
+    // A live graph can already have the new content hash when a search
+    // publication failed. Replay pending files even after a watcher restart.
+    const prior = await readState(this.resolveOutputPath(), PENDING_FILE);
+    await rememberDelta(this.rootPath, this.resolveOutputPath(), [...deleted, ...changed]);
+    this.vectorRebuild = null;
+    this.vectorPublished = false;
+    this.textSkipped.clear();
+    // Bind all search tables in this delta to the same source snapshot.
+    // A full analysis has its own fingerprint and is deliberately not advanced.
+    let basis = verifiedHash === undefined ? undefined : Promise.resolve(verifiedHash);
+    const opts: BatchOptions = {
+      strict: true, syncFlush: true, replay: new Set(prior?.dirty),
+      fingerprint: () => basis ??= computeProjectFingerprint(this.rootPath).catch(error => {
+        if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(error.code)) return null;
+        throw error;
+      }),
+    };
+    const textOnly = delta.textOnly;
+    let graphChanged = changed, graphDeleted = deleted;
+    // A full text rebuild supersedes per-file line updates of this delta.
+    if (delta.rebuild?.text) opts.textBatch = { changed: [], deleted: [] };
+    if (textOnly?.size) {
+      graphDeleted = deleted.filter(abs => !textOnly.has(abs));
+      graphChanged = changed.filter(abs => !textOnly.has(abs));
+    }
+    if (textOnly?.size && !delta.rebuild?.text) {
+      const { TEXT_INDEX_MAX_FILE_BYTES } = await import('../analyzer/text-line-index.js');
+      const batch: NonNullable<BatchOptions['textBatch']> = { changed: [], deleted: [] };
+      opts.textBatch = batch;
+      for (const abs of deleted) {
+        if (textOnly.has(abs)) batch.deleted.push(relative(this.rootPath, abs));
+      }
+      for (const abs of changed) {
+        if (!textOnly.has(abs)) continue;
+        const rel = relative(this.rootPath, abs);
+        try {
+          // A file which grew beyond the full walk's size limit must drop its old lines.
+          const info = await lstat(abs);
+          if (!info.isFile() || info.size > TEXT_INDEX_MAX_FILE_BYTES) batch.deleted.push(rel);
+          else batch.changed.push({ rel, content: await readFile(abs, 'utf8') });
+        } catch (err) {
+          this.skipText(rel, err);
+          batch.deleted.push(rel);
+        }
+      }
+    }
+    if (graphDeleted.length > 0) await this.handleDeletions(graphDeleted, opts);
+    if (graphChanged.length > 0) await this.handleBatch(graphChanged, opts);
+    if (delta.rebuild?.functions) await this.rebuildFunctionIndex(opts);
+    if (delta.rebuild?.text) {
+      await this.rebuildTextIndex(opts);
+    } else if (opts.textBatch) {
+      const { changed: lines, deleted: removed } = opts.textBatch;
+      await this.updateTextLines(lines, opts, removed);
+    }
     return { changed: changed.length, deleted: deleted.length };
+  }
+
+  /** Same walk, size limit and line split as the full CLI analysis. */
+  private async rebuildTextIndex(opts: BatchOptions): Promise<void> {
+    const { TextLineIndex, TEXT_INDEX_MAX_FILE_BYTES } = await import('../analyzer/text-line-index.js');
+    if (!TextLineIndex.exists(this.outputPath)) return;
+    const { FileWalker } = await import('../analyzer/file-walker.js');
+    const walk = await new FileWalker(this.rootPath).walk();
+    const files: Array<{ filePath: string; content: string }> = [];
+    for (const f of walk.files) {
+      if (f.size > TEXT_INDEX_MAX_FILE_BYTES) continue;
+      try {
+        // The walker's relative path, as the full analysis and per-file updates write it.
+        files.push({ filePath: f.path, content: await readFile(f.absolutePath, 'utf8') });
+      } catch (err) {
+        this.skipText(f.path, err);
+      }
+    }
+    const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);
+    await TextLineIndex.build(this.outputPath, files, basis);
+  }
+
+  /** Republish the function table from the whole current graph, reusing cached vectors. */
+  private async rebuildFunctionIndex(opts: BatchOptions): Promise<void> {
+    const { VectorIndex } = await import('../analyzer/vector-index.js');
+    if (!VectorIndex.exists(this.outputPath)) return;
+    const context = await this.loadContext();
+    const graph = context?.callGraph;
+    if (!context || !graph) throw new Error('The call graph is unavailable. Run "openlore analyze --force".');
+    let embedSvc = null;
+    if (this.embed) {
+      const { EmbeddingService } = await import('../analyzer/embedding-service.js');
+      try {
+        embedSvc = EmbeddingService.fromEnv();
+      } catch {
+        const { readOpenLoreConfig } = await import('./config-manager.js');
+        const cfg = await readOpenLoreConfig(this.rootPath);
+        embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
+      }
+    }
+    const fileContents = new Map<string, string>();
+    for (const path of new Set(graph.nodes.map(n => n.filePath))) {
+      try {
+        fileContents.set(path, await readFile(join(this.rootPath, path), 'utf-8'));
+      } catch { /* a deleted file contributes no skeleton body */ }
+    }
+    const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);
+    try {
+      await VectorIndex.build(
+        this.outputPath, graph.nodes, context.signatures ?? [],
+        new Set(graph.hubFunctions.map(f => f.id)), new Set(graph.entryPoints.map(f => f.id)),
+        embedSvc, fileContents, /* incremental */ true, basis,
+      );
+      this.vectorPublished = true;
+    } catch (err) {
+      if (!this.refusedVectorUpdate(err)) throw err;
+    }
   }
 
   /**
@@ -495,12 +645,13 @@ export class McpWatcher {
    *   • ONE signature patch + ONE llm-context persist + ONE read-cache handoff;
    *   • ONE vector update (inline when syncFlush, else on the embed lane).
    */
-  private async handleBatch(absPaths: string[], opts: { syncFlush?: boolean } = {}): Promise<void> {
+  private async handleBatch(absPaths: string[], opts: BatchOptions = {}): Promise<void> {
     // Re-derive through the perimeter at the head of every write cycle — see
     // resolveOutputPath(). A refusal here must stop the cycle, not crash the watcher.
     try {
       this.resolveOutputPath();
     } catch (err) {
+      if (opts.strict) throw err;
       process.stderr.write(
         `Watcher: re-indexing of ${this.rootPath} stopped — its analysis directory is no longer inside ` +
         `this server's write perimeter (${err instanceof Error ? err.message : String(err)}).
@@ -523,17 +674,20 @@ export class McpWatcher {
       let content: string;
       try {
         content = await readFile(abs, 'utf-8');
-      } catch {
+      } catch (err) {
+        if (opts.strict) throw err;
         continue; // file may have been deleted between the event and now
       }
       files.push({ rel, abs, content });
     }
     if (files.length === 0) return;
+    if (!opts.strict) await rememberDelta(this.rootPath, this.resolveOutputPath(), files.map(f => f.abs));
 
     // 2. Incremental edge update (CGC _handle_modification algorithm), one open
     //    store for the whole batch. Content-hash skip drops no-op autosaves.
     const changedFiles: ChangedFile[] = [];
     const changedNodes: FunctionNode[] = [];
+    const pendingHashes = new Map<string, string>();
     if (EdgeStore.exists(this.outputPath)) {
       const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
       try {
@@ -541,6 +695,7 @@ export class McpWatcher {
         // An incremental per-file update on a wiped store would leave a PARTIAL graph
         // (only the changed file's nodes). Skip it — a full `analyze` must rebuild.
         if (store.wasReset) {
+          if (opts.strict) throw new Error('The graph index was reset. Run "openlore analyze --force".');
           process.stderr.write(
             '[mcp-watcher] graph index was reset by a schema-version upgrade — scheduling a background rebuild. ' +
             'Skipping incremental update to avoid a partial graph.\n'
@@ -550,7 +705,7 @@ export class McpWatcher {
         for (const f of files) {
           if (store.wasReset) break;
           const newHash = createHash('sha256').update(f.content).digest('hex');
-          if (store.getFileHash(f.rel) === newHash) continue; // no-op autosave
+          if (store.getFileHash(f.rel) === newHash && !opts.replay?.has(f.rel.split(sep).join('/'))) continue; // no-op autosave
 
           // Reverse lookup BEFORE delete so we know which files call into this one.
           const callerFiles = store.getCallerFiles(f.rel);
@@ -576,7 +731,14 @@ export class McpWatcher {
             store.replaceFileNodes(f.rel, newNodes);
             store.insertEdges(newEdges);
             store.insertCfgs(newCfgs);
-            store.setFileHash(f.rel, newHash);
+            // A failed one-shot pass must replay this file, even when the graph
+            // already contains the new nodes or the user reverts the edit.
+            if (opts.strict) {
+              store.deleteFileHash(f.rel);
+              pendingHashes.set(f.rel, newHash);
+            } else {
+              store.setFileHash(f.rel, newHash);
+            }
           });
 
           changedFiles.push({ rel: f.rel, content: f.content });
@@ -602,6 +764,7 @@ export class McpWatcher {
     //    means the next tool call is a cache HIT — no cold 2.1 MB re-parse.
     const context = await this.loadContext();
     if (!context) {
+      if (opts.strict) throw new Error(`Cannot read ${this.contextPath}. Run "openlore analyze".`);
       process.stderr.write(`[mcp-watcher] no context at ${this.contextPath} — run analyze first\n`);
       return;
     }
@@ -618,25 +781,39 @@ export class McpWatcher {
     //      (source + HTML). Runs regardless of the embed setting (BM25-only).
     //      File deletions are handled separately by handleDeletions (the 'unlink'
     //      lane), which drops the removed file's lines from this index.
-    await this.updateTextLines(changedFiles);
+    if (opts.textBatch) {
+      for (const f of changedFiles) opts.textBatch.changed.push(f);
+    } else await this.updateTextLines(changedFiles, opts);
 
     // 3.6. Dependency graph — keep dependency-graph.json's file→file import edges
     //      live (get_file_dependencies reads that static artifact). Incremental,
     //      O(change): re-resolve the changed files' imports and splice their
     //      edges, recompute in/out-degree. Global metrics (pageRank, clusters,
     //      betweenness) are O(graph) and left to the next full `analyze`.
-    await this.updateDependencyGraph(changedFiles);
+    await this.updateDependencyGraph(changedFiles, opts.strict);
 
     // 4. Vector update — decoupled from signature freshness (Step 4).
     const isBulk = consumedVcsBulk || changedFiles.length >= this.bulkThreshold;
-    if (this.embed && !this.embedDegraded && this.hasGraph(context)) {
+    // An empty graph after removing the last function is still a real change.
+    if (EdgeStore.exists(this.outputPath) || inlineCallGraph(context)) {
       if (opts.syncFlush) {
         // Direct handleChange path: inline so callers/tests observe it.
-        await this.updateVectors(context, changedFiles, changedNodes);
+        await this.updateVectors(context, changedFiles, changedNodes, opts);
       } else {
         // Watcher path: schedule on the lower-priority embed lane. On a bulk
         // event this still collapses to a single deferred pass.
         this.scheduleEmbed(context, changedFiles, changedNodes);
+      }
+    }
+
+    if (pendingHashes.size && !this.vectorRebuild) {
+      const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
+      try {
+        store.transaction(() => {
+          for (const [rel, hash] of pendingHashes) store.setFileHash(rel, hash);
+        });
+      } finally {
+        store.close();
       }
     }
 
@@ -691,22 +868,6 @@ export class McpWatcher {
    * in-memory read cache (primeContextCache) the right channel to prime; a custom
    * `outputPath` (tests / non-standard installs) writes only to disk.
    */
-  /**
-   * Is there a call graph at all — WITHOUT materializing it. The store answers
-   * with a COUNT; an analysis from an older version answers with its inline copy.
-   */
-  private hasGraph(context: CachedContext): boolean {
-    if (EdgeStore.exists(this.outputPath)) {
-      const es = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
-      try {
-        if (es.countNodes() > 0) return true;
-      } finally {
-        es.close();
-      }
-    }
-    return !!inlineCallGraph(context);
-  }
-
   private get usesStandardLayout(): boolean {
     return this.outputPath === join(this.rootPath, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
   }
@@ -771,7 +932,16 @@ export class McpWatcher {
 
   // ── Embedding lane (Step 4) ──────────────────────────────────────────────────
 
+  /** Re-parsing a file also supersedes functions dropped since its previous save. */
+  private dropQueuedFiles(rels: Set<string>): void {
+    for (const rel of rels) this.embedFiles.delete(rel);
+    for (const [id, node] of this.embedNodes) {
+      if (rels.has(node.filePath)) this.embedNodes.delete(id);
+    }
+  }
+
   private scheduleEmbed(context: CachedContext, changedFiles: ChangedFile[], nodes: FunctionNode[]): void {
+    this.dropQueuedFiles(new Set(changedFiles.map(f => f.rel)));
     for (const f of changedFiles) this.embedFiles.set(f.rel, f.content);
     for (const node of nodes) this.embedNodes.set(node.id, node);
     this.lastEmbedContext = context;
@@ -781,25 +951,29 @@ export class McpWatcher {
     this.embedTimer = setTimeout(() => void this.runEmbedLane(), this.debounceMs);
   }
 
+  /** A delete or shutdown must not race a queued read/modify/publish. */
+  private async drainEmbeds(): Promise<void> {
+    await this.embedRunning;
+    if (this.embedTimer) clearTimeout(this.embedTimer);
+    this.embedTimer = undefined;
+    await this.runEmbedLane();
+  }
+
   private async runEmbedLane(): Promise<void> {
-    if (this.embedRunning) {
-      // Re-arm: drain again once the in-flight pass finishes.
-      this.embedTimer = setTimeout(() => void this.runEmbedLane(), this.debounceMs);
-      return;
-    }
+    if (this.embedRunning) return; // the in-flight pass re-arms in finally
     if (this.embedFiles.size === 0 || !this.lastEmbedContext) return;
     const changedFiles: ChangedFile[] = Array.from(this.embedFiles, ([rel, content]) => ({ rel, content }));
     const nodes = Array.from(this.embedNodes.values());
     const context = this.lastEmbedContext;
     this.embedFiles.clear();
     this.embedNodes.clear();
-    this.embedRunning = true;
+    this.embedRunning = this.updateVectors(context, changedFiles, nodes);
     try {
-      await this.updateVectors(context, changedFiles, nodes);
+      await this.embedRunning;
     } catch (err) {
       process.stderr.write(`[mcp-watcher] embed error: ${(err as Error).message}\n`);
     } finally {
-      this.embedRunning = false;
+      this.embedRunning = undefined;
       if (this.embedFiles.size > 0) {
         this.embedTimer = setTimeout(() => void this.runEmbedLane(), this.debounceMs);
       }
@@ -810,7 +984,9 @@ export class McpWatcher {
    * Row-level vector update for the changed files only (Step 3). Falls back to a
    * silent no-op when no embedding service and no index are available.
    */
-  private async updateVectors(context: CachedContext, changedFiles: ChangedFile[], changedNodes: FunctionNode[]): Promise<void> {
+  private async updateVectors(
+    context: CachedContext, changedFiles: ChangedFile[], changedNodes: FunctionNode[], opts: BatchOptions = {},
+  ): Promise<void> {
     try {
       const { VectorIndex } = await import('../analyzer/vector-index.js');
       const { EmbeddingService } = await import('../analyzer/embedding-service.js');
@@ -818,12 +994,23 @@ export class McpWatcher {
 
       if (!VectorIndex.exists(this.outputPath)) return;
 
-      let embedSvc: InstanceType<typeof EmbeddingService> | null;
-      try {
-        embedSvc = EmbeddingService.fromEnv();
-      } catch {
-        const cfg = await readOpenLoreConfig(this.rootPath);
-        embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
+      let embedSvc: InstanceType<typeof EmbeddingService> | null = null;
+      if (this.embed && !this.embedDegraded) {
+        try {
+          embedSvc = EmbeddingService.fromEnv();
+        } catch {
+          const cfg = await readOpenLoreConfig(this.rootPath);
+          embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
+        }
+      }
+      // Watch mode can run without an embedder. Its durable pending paths
+      // let the next configured reindex fill missing vectors incrementally.
+      if (!opts.strict && !embedSvc) {
+        const blocker = await VectorIndex.incrementalUpdateBlocker(this.outputPath, null, true);
+        if (blocker?.reason === 'no-embedder') {
+          process.stderr.write('[mcp-watcher] Semantic update pending. Run openlore reindex with the configured embedder.\n');
+          return;
+        }
       }
       // embedSvc may be null: updateFiles then refreshes a BM25-only corpus,
       // keeping the keyword index live in watch mode; a semantic index it cannot
@@ -841,7 +1028,6 @@ export class McpWatcher {
       const storeHasGraph = EdgeStore.exists(this.outputPath) && (() => {
         const es = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
         try {
-          if (es.countNodes() === 0) return false;
           hubIds = new Set(es.getHubs(Number.MAX_SAFE_INTEGER).map((n) => n.id));
           entryIds = new Set(es.getEntryPoints(Number.MAX_SAFE_INTEGER).map((n) => n.id));
           if (changedNodes.length === 0) {
@@ -875,7 +1061,7 @@ export class McpWatcher {
         entryIds,
         embedSvc,
         fileContents,
-        await computeProjectFingerprint(this.rootPath),
+        opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath),
       );
       this.vectorPublished = true;
 
@@ -888,6 +1074,7 @@ export class McpWatcher {
       }
     } catch (err) {
       if (this.refusedVectorUpdate(err)) return;
+      if (opts.strict) throw err;
       process.stderr.write(`[mcp-watcher] embed error: ${(err as Error).message}\n`);
     }
   }
@@ -896,112 +1083,246 @@ export class McpWatcher {
    * Row-level literal-text line update for the changed files. No-op when the
    * text-line index has not been built. Never throws into the batch loop.
    */
-  private async updateTextLines(changedFiles: ChangedFile[]): Promise<void> {
+  private async updateTextLines(changedFiles: ChangedFile[], opts: BatchOptions, deleted: string[] = []): Promise<void> {
     try {
       const { TextLineIndex } = await import('../analyzer/text-line-index.js');
       if (!TextLineIndex.exists(this.outputPath)) return;
       const changed = changedFiles.map((f) => ({ filePath: f.rel, content: f.content }));
-      await TextLineIndex.updateFiles(this.outputPath, changed, [], await computeProjectFingerprint(this.rootPath));
+      const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);
+      await TextLineIndex.updateFiles(this.outputPath, changed, deleted, basis);
       if (this.debug) {
         process.stderr.write(`[mcp-watcher] text-line index: updated ${changed.length} file(s)\n`);
       }
     } catch (err) {
+      if (opts.strict) throw err;
       process.stderr.write(`[mcp-watcher] text-line error: ${(err as Error).message}\n`);
     }
   }
 
   /**
    * Incrementally patch dependency-graph.json's file→file import edges for the
-   * changed files. `get_file_dependencies` reads that static artifact, so without
-   * this an import edit goes stale until a full `analyze`. O(change): re-resolve
-   * each changed file's imports (reusing the builder's `computeFileImportEdges`,
-   * so resolution can't drift), replace that file's import edges, and recompute
+   * changed files and their affected importers. Reuse the full builder's
+   * resolver for both existing edges and imports that had no target. Recompute
    * in/out-degree. HTTP- and call-graph-synthesized edges are preserved (the
    * watcher does not rebuild them). Global metrics (pageRank, betweenness,
    * clusters) are O(graph) and deliberately left to the next full `analyze`.
-   * No-op when no dependency graph exists. Never throws into the batch loop.
+   * No-op when no dependency graph exists. Never throws into the watch loop.
    */
-  private async updateDependencyGraph(changedFiles: ChangedFile[]): Promise<void> {
+  private async updateDependencyGraph(changedFiles: ChangedFile[], strict = false, removed = new Set<string>()): Promise<void> {
+    await this.patchDependencyGraph(strict, async (graph) => {
+      const { ImportExportParser } = await import('../analyzer/import-parser.js');
+      const { computeFileImportEdges, importStems } = await import('../analyzer/dependency-graph.js');
+      const nodes = new Map(graph.nodes.map(n => [n.id, n]));
+      const changed = new Set(changedFiles.map(f => join(this.rootPath, f.rel)));
+      const added = new Set([...changed].filter(abs => !nodes.has(abs)));
+      const recheck = new Set(changed);
+      const relink = new Map<string, Map<string, string>>(); // caller → imported name → target
+      if (removed.size) {
+        // Remember importers even when the input graph predates importStems.
+        // Re-resolution also discovers a fallback file (e.g. lib/index.ts).
+        for (const e of graph.edges) {
+          if (!e.httpEdge && !e.isCallEdge && removed.has(e.target) && !removed.has(e.source)) recheck.add(e.source);
+        }
+        graph.nodes = graph.nodes.filter(n => !removed.has(n.id));
+      }
+      const stems = new Set<string>();
+      if (added.size || changedFiles.some(f => f.rel.endsWith('.go'))) {
+        for (const abs of added) {
+          const name = basename(abs, extname(abs));
+          stems.add(name);
+          if (name === 'index' || name === '__init__') {
+            const dir = basename(dirname(abs));
+            stems.add(dir);
+            stems.add(basename(dir, extname(dir))); // snapshots with an extension-stripped hint
+            stems.add('*');
+          }
+        }
+        for (const n of graph.nodes) {
+          // Older snapshots have no hint for an unresolved import. Scan each
+          // import-capable file once on the first addition and persist even [].
+          if (added.size && ((!n.importStems && /\.(?:[cm]?[jt]sx?|pyw?|java|html?)$/i.test(n.id)) ||
+              n.importStems?.some(s => stems.has(s)))) recheck.add(n.id);
+          if (n.id.endsWith('.go') && n.missingGoCalls) {
+            for (const [name, sibling] of n.missingGoCalls) {
+              const target = join(dirname(n.id), sibling);
+              if (!sibling.endsWith('.go') || basename(sibling) !== sibling || !changed.has(target)) continue;
+              const caller = relative(this.rootPath, n.id);
+              const bindings = relink.get(caller) ?? new Map<string, string>();
+              bindings.set(name, relative(this.rootPath, target));
+              relink.set(caller, bindings);
+              recheck.add(n.id);
+            }
+          }
+        }
+      }
+      // Candidates from a transferred graph must still be local regular files.
+      // Split only on native separators. On POSIX a backslash is literal data.
+      for (const abs of recheck) {
+        if (changed.has(abs)) continue;
+        const parts = relative(this.rootPath, abs).split(sep);
+        if (parts.some(p => !p || p === '..' || p === '.' || p.toLowerCase() === '.git') ||
+            !await regularFile(this.rootPath, parts.join('/'))) {
+          recheck.delete(abs);
+          relink.delete(relative(this.rootPath, abs));
+        }
+      }
+      const analyses = await new ImportExportParser().parseFiles([...recheck]);
+
+      // Register the entire batch before resolving imports. A renamed/new file
+      // can be a dependency of a file listed earlier in the same Git delta.
+      for (const [abs, analysis] of analyses) {
+        const node = nodes.get(abs);
+        if (node) {
+          node.importStems = importStems(analysis);
+          if (added.size && !changed.has(abs) && !relink.has(relative(this.rootPath, abs)) &&
+              !node.importStems.some(s => stems.has(s))) {
+            // Migration found no relevant import. Keep this file's graph untouched.
+            analyses.delete(abs);
+            continue;
+          }
+          node.exports = analysis.exports;
+          continue;
+        }
+        // As before, newly watched files acquire full scoring on the next analyze.
+        graph.nodes.push({
+          id: abs,
+          file: { path: relative(this.rootPath, abs), absolutePath: abs } as DependencyNode['file'],
+          exports: analysis.exports,
+          importStems: importStems(analysis),
+          metrics: { inDegree: 0, outDegree: 0, betweenness: 0, pageRank: 0 },
+        });
+      }
+
+      const fileSet = new Set(graph.nodes.map(n => n.id));
+      const previousTargets = new Map<string, Set<string>>();
+      graph.edges = graph.edges.filter(e => {
+        if (!analyses.has(e.source) || e.httpEdge || e.isCallEdge) return true;
+        const targets = previousTargets.get(e.source) ?? new Set<string>();
+        targets.add(e.target);
+        previousTargets.set(e.source, targets);
+        return false;
+      });
+      for (const [abs, analysis] of analyses) {
+        const imports = await computeFileImportEdges(abs, analysis, fileSet, this.rootPath);
+        graph.edges.push(...imports);
+        const caller = relative(this.rootPath, abs);
+        const bindings = relink.get(caller) ?? new Map<string, string>();
+        for (const edge of imports) {
+          const fallback = removed.size > 0 && !previousTargets.get(abs)?.has(edge.target);
+          if (edge.isTypeOnly || (!added.has(edge.target) && !fallback)) continue;
+          for (const name of edge.importedNames) bindings.set(name, relative(this.rootPath, edge.target));
+        }
+        if (bindings.size) relink.set(caller, bindings);
+      }
+      await this.relinkIncomingCalls(relink, changedFiles, nodes);
+      return analyses.size > 0 || graph.nodes.length !== nodes.size;
+    });
+  }
+
+  /** The reverse SQL lookup is empty after a delete or a previously unresolved
+   * import. Revisit only matching callers against the now-complete batch. */
+  private async relinkIncomingCalls(
+    importers: Map<string, Map<string, string>>, changed: ChangedFile[], nodes: ReadonlyMap<string, DependencyNode>,
+  ): Promise<void> {
+    if (!importers.size || !EdgeStore.exists(this.outputPath)) return;
+    const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
+    try {
+      const known = store.getAllInternalNodes();
+      const goPackage = (content: string) => /^\s*package\s+(\w+)\b/m.exec(content)?.[1];
+      const packages = new Map(changed.filter(f => f.rel.endsWith('.go')).map(f => [f.rel, goPackage(f.content)]));
+      for (const [rel, bindings] of importers) {
+        if (isTestFile(rel) || !store.getNodesForFile(rel).length) continue;
+        const content = await readFile(join(this.rootPath, rel), 'utf-8');
+        if (rel.endsWith('.go')) {
+          const pkg = goPackage(content);
+          for (const [name, target] of bindings) {
+            if (!pkg || pkg !== packages.get(target)) bindings.delete(name);
+          }
+          if (!bindings.size) continue;
+        }
+        // Prefer nodes from the resolved module over homonyms in unrelated
+        // files. A restored module is usually last in the database.
+        const imported = (n: FunctionNode) => bindings.get(n.name) === n.filePath;
+        const seeds = known.filter(imported);
+        for (const n of known) if (!imported(n)) seeds.push(n);
+        const { edges } = await buildGraphSubset(rel, content, [], this.rootPath, seeds);
+        const restored = edges.filter(e => e.callerId.startsWith(rel + '::') &&
+          bindings.get(e.calleeName) === e.calleeId.split('::')[0]);
+        if (!restored.length) continue;
+        // Keep other outgoing calls, including synthesized cross-file links.
+        // Replace a stale external:: call at the same site instead of duplicating it.
+        const site = (e: (typeof edges)[number]) => JSON.stringify([e.callerId, e.calleeName, e.line, e.callType]);
+        const replaced = new Set(restored.map(site));
+        const keep = store.getEdgesForFile(rel).outgoing.filter(old => old.synthesizedBy || !replaced.has(site(old)));
+        store.transaction(() => {
+          store.deleteOutgoingEdgesForFile(rel);
+          store.insertEdges([...keep, ...restored]);
+        });
+        // A file can reappear before its package or function does. Retire only
+        // the sibling calls whose edges were actually committed above.
+        const node = nodes.get(join(this.rootPath, rel));
+        if (node?.missingGoCalls) {
+          node.missingGoCalls = node.missingGoCalls.filter(([name, sibling]) =>
+            !restored.some(e => e.calleeName === name && basename(e.calleeId.split('::')[0]) === sibling));
+          if (!node.missingGoCalls.length) delete node.missingGoCalls;
+        }
+      }
+    } finally {
+      store.close();
+    }
+  }
+
+  /** Go package siblings have no import declaration. Save only proven calls
+   * before removing their SQL edges, so a later checkout can recheck the site. */
+  private async rememberGoCallers(store: EdgeStore, deleted: string[], strict: boolean): Promise<void> {
+    const missing = new Map<string, Map<string, string>>();
+    for (const rel of deleted) {
+      if (!rel.endsWith('.go')) continue;
+      for (const edge of store.getEdgesForFile(rel).incoming) {
+        const caller = edge.callerId.split('::')[0];
+        if (edge.callType !== 'direct' || !caller.endsWith('.go') ||
+            caller === rel || dirname(caller) !== dirname(rel)) continue;
+        const abs = join(this.rootPath, caller);
+        const names = missing.get(abs) ?? new Map<string, string>();
+        names.set(edge.calleeName, basename(rel));
+        missing.set(abs, names);
+      }
+    }
+    if (!missing.size) return;
+    await this.patchDependencyGraph(strict, graph => {
+      for (const node of graph.nodes) {
+        const calls = missing.get(node.id);
+        if (calls) node.missingGoCalls = [...new Map([...(node.missingGoCalls ?? []), ...calls])];
+      }
+      return true;
+    });
+  }
+
+  /** Share the same rebase and atomic persistence for adds, edits and deletes. */
+  private async patchDependencyGraph(
+    strict: boolean,
+    patch: (graph: DependencyGraphResult) => boolean | Promise<boolean>,
+  ): Promise<void> {
     const graphPath = join(this.outputPath, ARTIFACT_DEPENDENCY_GRAPH);
     try {
       let raw: string;
       try {
         raw = await readFile(graphPath, 'utf-8');
-      } catch {
-        return; // no dependency graph yet — nothing to keep fresh
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return; // optional artifact
+        throw err;
       }
-      // Narrow view for the fields we touch. We MUTATE the parsed object in place
-      // and re-serialize it, so untyped node fields not modeled here (file,
-      // exports, cluster, metrics.pageRank/betweenness) survive the round-trip.
-      const graph = JSON.parse(raw) as {
-        nodes: Array<{ id: string; file?: { path: string; absolutePath: string }; exports?: unknown[]; metrics?: Record<string, number> }>;
-        edges: Array<{ source: string; target: string; httpEdge?: unknown; isCallEdge?: boolean }>;
-      };
-      if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) return;
-
-      const { ImportExportParser } = await import('../analyzer/import-parser.js');
-      const { computeFileImportEdges } = await import('../analyzer/dependency-graph.js');
-      const fileSet = new Set(graph.nodes.map((n) => n.id)); // absolute paths
-      const parser = new ImportExportParser();
-      let changed = false;
-
-      for (const f of changedFiles) {
-        const abs = join(this.rootPath, f.rel);
-        let analysis;
-        try {
-          analysis = await parser.parseFile(abs);
-        } catch {
-          continue;
-        }
-        if (!fileSet.has(abs)) {
-          // New file (watch 'add'): create a node so its OUTGOING imports are
-          // tracked. Added AFTER a successful parse so a parse failure can't leave
-          // a bogus edgeless node. Incoming edges (importers of this file) refresh
-          // when those importers are next touched, or on the next full analyze.
-          graph.nodes.push({ id: abs, file: { path: f.rel, absolutePath: abs }, exports: [], metrics: { inDegree: 0, outDegree: 0 } });
-          fileSet.add(abs);
-        }
-        const newEdges = await computeFileImportEdges(abs, analysis, fileSet, this.rootPath);
-        // Drop this file's previous IMPORT edges (keep HTTP / call-synthesized
-        // edges, which the watcher does not rebuild), then splice in the fresh set.
-        graph.edges = graph.edges.filter(
-          (e) => e.source !== abs || e.httpEdge !== undefined || e.isCallEdge === true,
-        );
-        graph.edges.push(...(newEdges as typeof graph.edges));
-        changed = true;
-      }
-      if (!changed) return;
-
-      // Recompute file-level in/out degree from the patched edge set (cheap).
-      const out = new Map<string, Set<string>>();
-      const inn = new Map<string, Set<string>>();
-      for (const n of graph.nodes) {
-        out.set(n.id, new Set());
-        inn.set(n.id, new Set());
-      }
-      for (const e of graph.edges) {
-        out.get(e.source)?.add(e.target);
-        inn.get(e.target)?.add(e.source);
-      }
-      for (const n of graph.nodes) {
-        if (!n.metrics) n.metrics = {};
-        n.metrics.outDegree = out.get(n.id)?.size ?? 0;
-        n.metrics.inDegree = inn.get(n.id)?.size ?? 0;
-      }
-
-      // Atomic write (tmp + rename) so a concurrent MCP read never sees a torn
-      // JSON — matching the watcher's "readers never see a torn graph" invariant.
+      const graph = parseDependencyGraph(raw, this.rootPath);
+      if (!await patch(graph)) return;
+      const stored = encodeDependencyGraph(graph, this.rootPath);
+      refreshGraphCounts(stored);
       const tmp = `${graphPath}.${process.pid}.tmp`;
-      await writeFile(tmp, stringifyArtifact(graph, ARTIFACT_DEPENDENCY_GRAPH, {
+      await writeFile(tmp, stringifyArtifact(stored, ARTIFACT_DEPENDENCY_GRAPH, {
         configPath: join(this.rootPath, OPENLORE_CONFIG_REL_PATH),
       }));
       await rename(tmp, graphPath);
-      if (this.debug) {
-        process.stderr.write(
-          `[mcp-watcher] dependency graph: patched import edges for ${changedFiles.length} file(s)\n`,
-        );
-      }
     } catch (err) {
+      if (strict) throw err;
       process.stderr.write(`[mcp-watcher] dependency-graph error: ${(err as Error).message}\n`);
     }
   }
@@ -1012,27 +1333,32 @@ export class McpWatcher {
    * text-line rows, vector rows, and dependency-graph node + edges. Best-effort;
    * a failure in one lane does not block the others.
    */
-  private async handleDeletions(absPaths: string[]): Promise<void> {
+  private async handleDeletions(absPaths: string[], opts: BatchOptions = {}): Promise<void> {
+    if (!opts.strict) await rememberDelta(this.rootPath, this.resolveOutputPath(), absPaths);
     // Deletion is idempotent removal, so no need to filter — each lane no-ops for
     // a path it never indexed. (Watch-ignored paths like *.test.ts never reach
     // here anyway: chokidar prunes them, so no unlink fires.)
     const rels = absPaths.map((abs) => relative(this.rootPath, abs));
     if (rels.length === 0) return;
+    this.dropQueuedFiles(new Set(rels));
 
     // 1. Call-graph store — deleteEdgesForFile removes edges where the file is
     //    caller OR callee, so incoming edges don't dangle.
     if (EdgeStore.exists(this.outputPath)) {
       const store = EdgeStore.open(EdgeStore.dbPath(this.outputPath));
       try {
+        await this.rememberGoCallers(store, rels, opts.strict ?? false);
         store.transaction(() => {
           for (const rel of rels) {
             store.deleteEdgesForFile(rel);
             store.deleteNodesForFile(rel);
             store.deleteCfgForFile(rel);
             store.deleteClassesForFile(rel);
+            store.deleteFileHash(rel);
           }
         });
       } catch (err) {
+        if (opts.strict) throw err;
         process.stderr.write(`[mcp-watcher] delete (graph) error: ${(err as Error).message}\n`);
       } finally {
         store.close();
@@ -1041,6 +1367,7 @@ export class McpWatcher {
 
     // 2. Signatures in llm-context.json.
     const context = await this.loadContext();
+    if (!context && opts.strict) throw new Error(`Cannot read ${this.contextPath}. Run "openlore analyze".`);
     if (context?.signatures) {
       const relSet = new Set(rels);
       const kept = context.signatures.filter((m) => !relSet.has(m.path));
@@ -1050,23 +1377,19 @@ export class McpWatcher {
       }
     }
 
-    let basis: Promise<string> | undefined;
-    const fingerprint = () => basis ??= computeProjectFingerprint(this.rootPath);
+    const fingerprint = opts.fingerprint ?? (() => publishedAnalysisFingerprint(this.outputPath));
 
     // 3. Text-line index — drop the deleted files' lines.
-    try {
-      const { TextLineIndex } = await import('../analyzer/text-line-index.js');
-      if (TextLineIndex.exists(this.outputPath)) {
-        await TextLineIndex.updateFiles(this.outputPath, [], rels, await fingerprint());
-      }
-    } catch (err) {
-      process.stderr.write(`[mcp-watcher] delete (text) error: ${(err as Error).message}\n`);
-    }
+    if (opts.textBatch) {
+      for (const rel of rels) opts.textBatch.deleted.push(rel);
+    } else await this.updateTextLines([], opts, rels);
 
     // 4. Vector index — delete the deleted files' rows (no nodes to add).
     try {
       const { VectorIndex } = await import('../analyzer/vector-index.js');
       if (VectorIndex.exists(this.outputPath)) {
+        // Wait for an in-flight publication, or its old copy can undo this delete.
+        await this.drainEmbeds();
         await VectorIndex.updateFiles(
           this.outputPath, [], new Set(rels), context?.signatures ?? [],
           new Set(), new Set(), undefined, undefined, await fingerprint(),
@@ -1075,12 +1398,13 @@ export class McpWatcher {
       }
     } catch (err) {
       if (!this.refusedVectorUpdate(err)) {
+        if (opts.strict) throw err;
         process.stderr.write(`[mcp-watcher] delete (vector) error: ${(err as Error).message}\n`);
       }
     }
 
     // 5. Dependency graph — remove the deleted nodes and every edge touching them.
-    await this.removeFromDependencyGraph(absPaths);
+    await this.removeFromDependencyGraph(absPaths, opts.strict);
 
     if (this.debug) {
       process.stderr.write(`[mcp-watcher] reconciled ${rels.length} deletion(s)\n`);
@@ -1091,46 +1415,9 @@ export class McpWatcher {
    * Remove deleted files' nodes and any edge referencing them from
    * dependency-graph.json, recompute degrees, and persist atomically.
    */
-  private async removeFromDependencyGraph(absPaths: string[]): Promise<void> {
-    const graphPath = join(this.outputPath, ARTIFACT_DEPENDENCY_GRAPH);
-    try {
-      let raw: string;
-      try {
-        raw = await readFile(graphPath, 'utf-8');
-      } catch {
-        return;
-      }
-      const graph = JSON.parse(raw) as {
-        nodes: Array<{ id: string; metrics?: Record<string, number> }>;
-        edges: Array<{ source: string; target: string }>;
-      };
-      if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) return;
-
-      const removed = new Set(absPaths);
-      const nodesBefore = graph.nodes.length;
-      graph.nodes = graph.nodes.filter((n) => !removed.has(n.id));
-      const edgesBefore = graph.edges.length;
-      graph.edges = graph.edges.filter((e) => !removed.has(e.source) && !removed.has(e.target));
-      if (graph.nodes.length === nodesBefore && graph.edges.length === edgesBefore) return;
-
-      const out = new Map<string, Set<string>>();
-      const inn = new Map<string, Set<string>>();
-      for (const n of graph.nodes) { out.set(n.id, new Set()); inn.set(n.id, new Set()); }
-      for (const e of graph.edges) { out.get(e.source)?.add(e.target); inn.get(e.target)?.add(e.source); }
-      for (const n of graph.nodes) {
-        if (!n.metrics) n.metrics = {};
-        n.metrics.outDegree = out.get(n.id)?.size ?? 0;
-        n.metrics.inDegree = inn.get(n.id)?.size ?? 0;
-      }
-
-      const tmp = `${graphPath}.${process.pid}.tmp`;
-      await writeFile(tmp, stringifyArtifact(graph, ARTIFACT_DEPENDENCY_GRAPH, {
-        configPath: join(this.rootPath, OPENLORE_CONFIG_REL_PATH),
-      }));
-      await rename(tmp, graphPath);
-    } catch (err) {
-      process.stderr.write(`[mcp-watcher] delete (dep-graph) error: ${(err as Error).message}\n`);
-    }
+  private async removeFromDependencyGraph(absPaths: string[], strict = false): Promise<void> {
+    // Encoding prunes non-import edges, rankings and cycles touching removed nodes.
+    await this.updateDependencyGraph([], strict, new Set(absPaths));
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────────────

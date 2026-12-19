@@ -163,12 +163,12 @@ describe('McpWatcher — real fs watcher', () => {
       edges: Array<{ source: string; target: string }>;
     };
     // Old edge gone, new edge present.
-    expect(g.edges.some(e => e.source === absA && e.target === absB)).toBe(false);
-    expect(g.edges.some(e => e.source === absA && e.target === absC)).toBe(true);
+    expect(g.edges.some(e => e.source === 'a.ts' && e.target === 'b.ts')).toBe(false);
+    expect(g.edges.some(e => e.source === 'a.ts' && e.target === 'c.ts')).toBe(true);
     // Degrees recomputed: c now consumed, b no longer.
-    expect(g.nodes.find(n => n.id === absC)!.metrics.inDegree).toBe(1);
-    expect(g.nodes.find(n => n.id === absB)!.metrics.inDegree).toBe(0);
-    expect(g.nodes.find(n => n.id === absA)!.metrics.outDegree).toBe(1);
+    expect(g.nodes.find(n => n.id === 'c.ts')!.metrics.inDegree).toBe(1);
+    expect(g.nodes.find(n => n.id === 'b.ts')!.metrics.inDegree).toBe(0);
+    expect(g.nodes.find(n => n.id === 'a.ts')!.metrics.outDegree).toBe(1);
   }, 15_000);
 
   it('preserves call-synthesized edges and drops all import edges when imports are removed', async () => {
@@ -204,9 +204,9 @@ describe('McpWatcher — real fs watcher', () => {
       edges: Array<{ source: string; target: string; isCallEdge?: boolean }>;
     };
     // The import edge is gone…
-    expect(g.edges.some(e => e.source === absA && e.target === absB && !e.isCallEdge)).toBe(false);
+    expect(g.edges.some(e => e.source === 'a.ts' && e.target === 'b.ts' && !e.isCallEdge)).toBe(false);
     // …but the call-synthesized edge survives (watcher doesn't rebuild those).
-    expect(g.edges.some(e => e.source === absA && e.isCallEdge === true)).toBe(true);
+    expect(g.edges.some(e => e.source === 'a.ts' && e.isCallEdge === true)).toBe(true);
   }, 15_000);
 
   it('keeps HTML asset edges live when an inline <script src> changes', async () => {
@@ -238,8 +238,8 @@ describe('McpWatcher — real fs watcher', () => {
     const g = JSON.parse(await readFile(graphPath, 'utf-8')) as {
       edges: Array<{ source: string; target: string; assetKind?: string }>;
     };
-    expect(g.edges.some(e => e.source === absHtml && e.target === absOld)).toBe(false);
-    const appEdge = g.edges.find(e => e.source === absHtml && e.target === absApp);
+    expect(g.edges.some(e => e.source === 'index.html' && e.target === 'old.js')).toBe(false);
+    const appEdge = g.edges.find(e => e.source === 'index.html' && e.target === 'app.js');
     expect(appEdge, 'index.html → app.js asset edge').toBeDefined();
     expect(appEdge!.assetKind).toBe('script');
   }, 15_000);
@@ -247,7 +247,7 @@ describe('McpWatcher — real fs watcher', () => {
   it('adds a node for a file not yet in the graph (new file / first edit after analyze)', async () => {
     const { rootPath, outputPath } = await setupProject();
     const aFile = join(rootPath, 'a.ts');
-    const absA = aFile, absOther = join(rootPath, 'other.ts');
+    const absOther = join(rootPath, 'other.ts');
     await writeFile(aFile, "import { z } from './other';\nexport const y = z;\n", 'utf-8');
     await writeFile(absOther, 'export const z = 1;\n', 'utf-8');
 
@@ -269,8 +269,8 @@ describe('McpWatcher — real fs watcher', () => {
       edges: Array<{ source: string; target: string }>;
     };
     // a.ts is now a node, with its outgoing edge to other.ts.
-    expect(g.nodes.some(n => n.id === absA)).toBe(true);
-    expect(g.edges.some(e => e.source === absA && e.target === absOther)).toBe(true);
+    expect(g.nodes.some(n => n.id === 'a.ts')).toBe(true);
+    expect(g.edges.some(e => e.source === 'a.ts' && e.target === 'other.ts')).toBe(true);
   }, 15_000);
 
   it('removes a deleted file node and its edges from the dependency graph', async () => {
@@ -300,9 +300,9 @@ describe('McpWatcher — real fs watcher', () => {
       nodes: Array<{ id: string }>;
       edges: Array<{ source: string; target: string }>;
     };
-    expect(g.nodes.some(n => n.id === absB), 'b.ts node should be gone').toBe(false);
-    expect(g.edges.some(e => e.target === absB), 'edges to b.ts should be gone').toBe(false);
-    expect(g.nodes.some(n => n.id === absA), 'a.ts node should remain').toBe(true);
+    expect(g.nodes.some(n => n.id === 'b.ts'), 'b.ts node should be gone').toBe(false);
+    expect(g.edges.some(e => e.target === 'b.ts'), 'edges to b.ts should be gone').toBe(false);
+    expect(g.nodes.some(n => n.id === 'a.ts'), 'a.ts node should remain').toBe(true);
   }, 15_000);
 
   it('supersession: delete-then-recreate ends indexed; recreate-then-delete ends removed', async () => {
@@ -329,7 +329,7 @@ describe('McpWatcher — real fs watcher', () => {
     await rm(absA);
     await writeFile(absA, "import { x } from './b';\nexport const y = x + 1;\n", 'utf-8');
     await wait(WAIT_MS);
-    expect((await nodes()).some(n => n.id === absA), 'delete→recreate ⇒ present').toBe(true);
+    expect((await nodes()).some(n => n.id === 'a.ts'), 'delete→recreate ⇒ present').toBe(true);
 
     // recreate (change) → delete ends with a.ts removed (deletion wins — the
     // supersession guard prevents a re-add after the delete in one flush).
@@ -337,7 +337,7 @@ describe('McpWatcher — real fs watcher', () => {
     await writeFile(absA, "import { x } from './b';\nexport const y = x + 2;\n", 'utf-8');
     await rm(absA);
     await wait(WAIT_MS);
-    expect((await nodes()).some(n => n.id === absA), 'recreate→delete ⇒ removed').toBe(false);
+    expect((await nodes()).some(n => n.id === 'a.ts'), 'recreate→delete ⇒ removed').toBe(false);
   }, 20_000);
 
   it('G1: a real save primes the read cache — the next tool-call read is a HIT, not a cold re-parse', async () => {

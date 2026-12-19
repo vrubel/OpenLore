@@ -5,13 +5,14 @@
  * Smart defaults skip unnecessary steps and detect existing setups.
  */
 
+import { analysisInputs } from '../../core/drift/analysis-inputs.js';
 import { Command } from 'commander';
 import { stat, mkdir, writeFile } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { createRequire } from 'node:module';
 import { formatDuration, formatAge, readJsonFile, resolveLLMProvider, getAnalysisAge, estimateCost } from '../../utils/command-helpers.js';
+import { hydrateDependencyGraph } from '../../core/analyzer/dependency-graph-io.js';
 import {
-  ANALYSIS_REUSE_THRESHOLD_MS,
   DEFAULT_MAX_FILES,
   DEFAULT_ANTHROPIC_MODEL,
   OPENLORE_DIR,
@@ -42,6 +43,7 @@ import {
 } from '../../core/services/config-manager.js';
 import { ensureGitignored } from '../../core/services/gitignore-manager.js';
 import { runAnalysis } from './analyze.js';
+import { isCacheFresh } from '../../core/services/mcp-handlers/utils.js';
 import {
   createLLMService,
   type LLMService,
@@ -103,7 +105,7 @@ interface RunMetadata {
 /**
  * Load analysis data from disk
  */
-async function loadAnalysis(analysisPath: string): Promise<{
+async function loadAnalysis(analysisPath: string, rootPath: string): Promise<{
   repoStructure: RepoStructure;
   llmContext: LLMContext;
   depGraph?: DependencyGraphResult;
@@ -123,7 +125,7 @@ async function loadAnalysis(analysisPath: string): Promise<{
       phase3_validation: { purpose: 'Validation', files: [], totalTokens: 0 },
     };
 
-    const depGraph = await readJsonFile<DependencyGraphResult>(depGraphPath, ARTIFACT_DEPENDENCY_GRAPH) ?? undefined;
+    const depGraph = hydrateDependencyGraph(await readJsonFile<DependencyGraphResult>(depGraphPath, ARTIFACT_DEPENDENCY_GRAPH), rootPath) ?? undefined;
 
     const stats = await stat(repoStructurePath);
     const age = Date.now() - stats.mtime.getTime();
@@ -202,7 +204,7 @@ export const runCommand = new Command('run')
   )
   .option(
     '--reanalyze',
-    'Force fresh analysis even if recent exists',
+    'Force fresh analysis even when the source is unchanged',
     false
   )
   .option(
@@ -244,7 +246,7 @@ Examples:
 
 Smart Defaults:
   - Skips init if .openlore/config.json exists
-  - Skips analyze if recent analysis exists (< 1 hour old)
+  - Skips analyze if the source fingerprint matches the previous full analysis
   - Always runs generate (the main purpose)
   - Detects and works with existing openspec/ setup
 
@@ -372,6 +374,9 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
 
       const analysisPath = join(rootPath, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
       const analysisAge = await getAnalysisAge(analysisPath);
+      const { settings, maxFiles } = analysisInputs(openloreConfig, {
+        maxFiles: this.getOptionValueSource('maxFiles') === 'default' ? undefined : opts.maxFiles,
+      });
 
       let analysisData: {
         repoStructure: RepoStructure;
@@ -380,18 +385,18 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
         age: number;
       } | null = null;
 
-      if (analysisAge !== null && analysisAge < ANALYSIS_REUSE_THRESHOLD_MS && !opts.reanalyze && !opts.force) {
+      if (analysisAge !== null && !opts.reanalyze && !opts.force && await isCacheFresh(rootPath, analysisPath, settings)) {
         // Use existing analysis
-        console.log(`   ✓ Recent analysis found (${formatAge(analysisAge)})`);
+        console.log(`   ✓ Source unchanged since analysis (${formatAge(analysisAge)})`);
 
-        analysisData = await loadAnalysis(analysisPath);
+        analysisData = await loadAnalysis(analysisPath, rootPath);
         if (analysisData) {
           const { repoStructure } = analysisData;
           console.log(`   Using existing analysis: ${repoStructure.statistics.analyzedFiles} files, ${repoStructure.domains.length} domains`);
           console.log(`   Detected domains: ${repoStructure.domains.map(d => d.name).join(', ') || 'None'}`);
           metadata.steps.analyze = {
             status: 'skipped',
-            reason: `Recent analysis (${formatAge(analysisAge)})`,
+            reason: `Source unchanged since analysis (${formatAge(analysisAge)})`,
             filesAnalyzed: repoStructure.statistics.analyzedFiles,
           };
         }
@@ -408,7 +413,7 @@ The pipeline saves run metadata to .openlore/runs/ for tracking.
           await mkdir(analysisPath, { recursive: true });
 
           const result = await runAnalysis(rootPath, analysisPath, {
-            maxFiles: opts.maxFiles,
+            maxFiles,
             include: [],
             exclude: [],
           });

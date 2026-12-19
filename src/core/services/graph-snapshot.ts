@@ -236,6 +236,9 @@ export class GraphSnapshot implements EdgeStore {
   setFileHash(path: string, value: string) {
     this.change(t => { t.hashes = [...new Map(t.hashes).set(path, value)]; });
   }
+  deleteFileHash(path: string) {
+    this.change(t => { t.hashes = t.hashes.filter(([k]) => k !== path); });
+  }
   getAllNodes() { return this.data.nodes.map(r => r.node); }
   getAllEdges() { return this.data.edges.map(r => r.edge); }
   getAllClasses() { return this.data.classes.slice(); }

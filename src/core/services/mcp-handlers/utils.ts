@@ -3,12 +3,17 @@
  */
 
 import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { readFile, readdir, stat } from 'node:fs/promises';
-import { extname, join, relative, resolve, sep } from 'node:path';
+import { extname, join, resolve, sep } from 'node:path';
 import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
+import { FileWalker } from '../../analyzer/file-walker.js';
 import { EdgeStore } from '../edge-store.js';
-import { ANALYSIS_STALE_THRESHOLD_MS, ARTIFACT_FINGERPRINT, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
+import { carrySearchDelta, writeAtomically } from '../../drift/reindex-state.js';
+import { dirtyPaths, gitIgnoredDirectory } from '../../drift/index-worktree.js';
+import { analysisInputs } from '../../drift/analysis-inputs.js';
+import { ARTIFACT_FINGERPRINT, ARTIFACT_SOURCE_STAMPS, ARTIFACT_LLM_CONTEXT, ARTIFACT_MAPPING, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR } from '../../../constants.js';
 
 /** LLMContext with optional SQLite edge store attached (present when call-graph.db exists). */
 export type CachedContext = LLMContext & {
@@ -72,7 +77,7 @@ import { emit } from '../telemetry.js';
 import { redactSecretString } from '../secret-redaction.js';
 import { assertRootAllowed, canonicalPath } from './root-allowlist.js';
 import { openEdgeStoreForPerimeter } from '../edge-store-access.js';
-import { openloreReadTarget } from '../write-target.js';
+import { openloreReadTarget, readTarget } from '../write-target.js';
 
 /**
  * Resolve and validate a caller-supplied project root.
@@ -502,21 +507,26 @@ const FINGERPRINT_SKIP_DIRS = new Set([
 const FINGERPRINT_SOURCE_EXTS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
   '.py', '.go', '.rs', '.rb', '.java', '.kt', '.swift',
-  '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cs',
+  '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cs', '.php',
 ]);
 
-async function walkForFingerprint(
-  dir: string,
-  root: string,
-  out: Array<{ path: string; mtime: number; size: number }>
-): Promise<void> {
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
+function fingerprintSource(path: string): boolean {
+  return FINGERPRINT_SOURCE_EXTS.has(extname(path)) || /\.html?$/i.test(path);
+}
+
+const FINGERPRINT_ALGORITHM = 'sha256-path-content-v1';
+
+async function walkForFingerprint(root: string, dir: string, out: string[]): Promise<void> {
+  // An unreadable subtree cannot prove freshness. Let the caller treat an
+  // incomplete walk as a miss instead of silently hashing a smaller tree.
+  const entries = await readdir(readTarget(root, dir), { withFileTypes: true }).catch(async error => {
+    if (['EACCES', 'EPERM', 'ENOENT', 'ESTALE'].includes(error.code) && await gitIgnoredDirectory(root, dir)) return [];
+    throw error;
+  });
   for (const entry of entries) {
+    // Build a portable relative path from actual names. A literal backslash
+    // on POSIX is part of the name, not a separator.
+    const path = dir ? dir + '/' + entry.name : entry.name;
     if (entry.isDirectory()) {
       // Skip the static skip set AND every OpenLore-managed dir (any `.openlore`
       // prefix: `.openlore` analysis output, `.openlore-live-cache` cloned
@@ -524,46 +534,185 @@ async function walkForFingerprint(
       // them makes the content-hash flap, so isCacheFresh would force needless
       // re-analysis whenever the live-data fixture cache is refreshed.
       if (!FINGERPRINT_SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.openlore')) {
-        await walkForFingerprint(join(dir, entry.name), root, out);
+        await walkForFingerprint(root, path, out);
       }
-    } else if (entry.isFile() && FINGERPRINT_SOURCE_EXTS.has(extname(entry.name))) {
-      try {
-        const s = await stat(join(dir, entry.name));
-        out.push({ path: relative(root, join(dir, entry.name)), mtime: s.mtimeMs, size: s.size });
-      } catch {
-        // skip unreadable
-      }
+    } else if (entry.isFile() && fingerprintSource(entry.name)) {
+      out.push(path);
     }
   }
 }
 
-/** Compute a SHA-256 fingerprint of all source file mtimes+sizes under rootDir. */
-export async function computeProjectFingerprint(rootDir: string): Promise<string> {
-  const files: Array<{ path: string; mtime: number; size: number }> = [];
-  await walkForFingerprint(rootDir, rootDir, files);
-  files.sort((a, b) => a.path.localeCompare(b.path));
-  const payload = files.map(f => `${f.path}:${f.mtime}:${f.size}`).join('\n');
-  return createHash('sha256').update(payload).digest('hex');
+/**
+ * SHA-256 of the algorithm name and JSON [path, SHA-256(raw bytes)] records.
+ * Each UTF-8 line ends in LF, including the header for an empty source tree.
+ * Default string sort compares UTF-16 code units independently of the locale.
+ */
+export async function computeProjectFingerprint(rootDir: string, visit?: (path: string, stamp: string) => void): Promise<string> {
+  const files: string[] = [];
+  await walkForFingerprint(rootDir, '', files);
+  const hash = createHash('sha256').update(FINGERPRINT_ALGORITHM + '\n');
+  for (const path of files.sort()) {
+    const content = createHash('sha256');
+    for await (const bytes of createReadStream(readTarget(rootDir, path))) {
+      content.update(bytes);
+    }
+    const line = JSON.stringify([path, content.digest('hex')]) + '\n';
+    hash.update(line);
+    if (visit) visit(path, createHash('sha256').update(line).digest('base64'));
+  }
+  return hash.digest('hex');
 }
 
 /**
- * Returns true if the cached analysis matches the current source files.
- * Uses content-hash fingerprint when available; falls back to TTL check.
+ * A source outside the mapper's scope can be inaccessible or disappear while
+ * walking. Allow a full analysis to finish in that case, without certifying a
+ * partial fingerprint. Perimeter refusals and storage errors still propagate.
  */
-export async function isCacheFresh(directory: string): Promise<boolean> {
-  const fingerprintPath = openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_FINGERPRINT);
-  try {
-    const stored = JSON.parse(await readFile(fingerprintPath, 'utf-8')) as { hash: string };
-    const current = await computeProjectFingerprint(directory);
-    return current === stored.hash;
-  } catch {
-    // No fingerprint yet — fall back to TTL
-    try {
-      const s = await stat(openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_LLM_CONTEXT));
-      return Date.now() - s.mtimeMs < ANALYSIS_STALE_THRESHOLD_MS;
-    } catch {
-      return false;
+interface FullFingerprint { hash: string; sourceStamps: string[]; inputsSha256?: string; settingsSha256?: string; truncated?: boolean }
+
+/** Bind the optional offline transfer to the effective mapper options and
+ * OpenSpec bytes seen during analysis. This is independent of code freshness. */
+export async function transferInputsDigest(root: string, settings: unknown[]): Promise<string | undefined> {
+  const digest = createHash('sha256').update(JSON.stringify(settings) + '\n');
+  async function visit(dir: string): Promise<void> {
+    const entries = await readdir(readTarget(root, dir), { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
+      if (dir === OPENSPEC_DIR && !['decisions', 'specs'].includes(entry.name)) continue;
+      const rel = dir + '/' + entry.name;
+      if (entry.isDirectory()) { await visit(rel); continue; }
+      if (!entry.isFile()) throw new Error('Non-regular OpenSpec input');
+      const content = createHash('sha256');
+      for await (const bytes of createReadStream(readTarget(root, rel))) content.update(bytes);
+      digest.update(JSON.stringify([rel, content.digest('hex')]) + '\n');
     }
+  }
+  try {
+    const entries = await readdir(readTarget(root, '.'), { withFileTypes: true });
+    const spec = entries.find(entry => entry.name === OPENSPEC_DIR);
+    if (spec && !spec.isDirectory()) return undefined;
+    if (spec) await visit(OPENSPEC_DIR);
+    return digest.digest('hex');
+  } catch {
+    // A local analysis can still be useful without a transferable snapshot.
+    return undefined;
+  }
+}
+
+// A subsequent build may replace only some of the graph and search tables.
+// Invalidate the earlier transfer proof before the first such write.
+export async function invalidateBuildProof(output: string): Promise<string | undefined> {
+  let metadata;
+  try {
+    metadata = JSON.parse(await readFile(readTarget(output, ARTIFACT_FINGERPRINT), 'utf8'));
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  if (!metadata?.cleanBuildCommit) return;
+  const proof = metadata.cleanBuildCommit;
+  delete metadata.cleanBuildCommit;
+  delete metadata.specGeneration;
+  delete metadata.textGeneration;
+  delete metadata.textInputsSha256;
+  await writeAtomically(output, ARTIFACT_FINGERPRINT, JSON.stringify(metadata));
+  return proof;
+}
+
+export async function captureAnalysisFingerprint(root: string, output?: string, settings?: unknown[]): Promise<FullFingerprint | null> {
+  if (output) await invalidateBuildProof(output);
+  try {
+    // Retain hashes of the path/content records, never an inventory of private
+    // names. The first incremental pass can validate the *unchanged* files too.
+    const sourceStamps: string[] = [];
+    const hash = await computeProjectFingerprint(root, (_, stamp) => sourceStamps.push(stamp));
+    const inputsSha256 = settings ? await transferInputsDigest(root, settings) : undefined;
+    const settingsSha256 = settings && createHash('sha256').update(JSON.stringify(settings)).digest('hex');
+    return { hash, sourceStamps, inputsSha256, settingsSha256 };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code && ['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(code)) return null;
+    throw error;
+  }
+}
+
+/** The build commit anchors reindex and confidence reports, never the source hash. */
+async function captureBuildCommit(rootPath: string): Promise<string | null> {
+  try {
+    const { promisify } = await import('node:util');
+    const { execFile } = await import('node:child_process');
+    const { stdout } = await promisify(execFile)('git', ['rev-parse', '--verify', 'HEAD'], { cwd: rootPath });
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Publish only after a full analysis. Incremental updates leave summaries unchanged. */
+export async function writeAnalysisFingerprint(root: string, outputPath: string, fileCount: number, value: FullFingerprint | string | null): Promise<void> {
+  const { hash, sourceStamps } = typeof value === 'string' || value === null
+    ? { hash: value, sourceStamps: undefined } : value;
+  const commit = await captureBuildCommit(root);
+  const walked = await FileWalker.pathFilter(root);
+  const { ignoreRulesSha256 } = walked;
+  // A later checkout may have neither the local edits nor the untracked
+  // modules we indexed. Git no longer lists them in the recipient's status.
+  const dirty = commit ? await dirtyPaths(root).then(paths => {
+    if (!paths.length) return [];
+    // A full CLI build also indexes uncommitted documentation. Remember it
+    // even if a later restore makes the worktree clean before reindex.
+    return paths.filter(path => fingerprintSource(path) || walked(path));
+  }).catch(() => null) : [];
+  // Keep the public fingerprint below the search reader's 8 KiB metadata cap.
+  // The sidecar is for Git catch-up only. Bind it to this exact analysis.
+  const records = JSON.stringify({ sourceStamps, dirty: dirty ?? [] });
+  const recordsSha256 = createHash('sha256').update(records).digest('hex');
+  const computedAt = new Date().toISOString();
+  await carrySearchDelta(outputPath, root, { commit, computedAt, dirty, hash, ignoreRulesSha256 });
+  // A watcher or reindex in another process can read these at any time.
+  await writeAtomically(outputPath, ARTIFACT_SOURCE_STAMPS, records);
+  await writeAtomically(
+    outputPath, ARTIFACT_FINGERPRINT,
+    JSON.stringify({ algorithm: FINGERPRINT_ALGORITHM, hash: dirty ? hash : null, recordsSha256, commit,
+      truncated: value && typeof value !== 'string' ? value.truncated ?? false : undefined,
+      inputsSha256: value && typeof value !== 'string' ? value.inputsSha256 : undefined,
+      settingsSha256: value && typeof value !== 'string' ? value.settingsSha256 : undefined,
+      computedAt, fileCount, ignoreRulesSha256 })
+  );
+}
+
+/** A legacy, partial or missing fingerprint permits a normal rebuild on a cache miss. */
+export async function isCacheFresh(directory: string, outputPath?: string, settings?: unknown[]): Promise<boolean> {
+  const fingerprintPath = outputPath
+    ? readTarget(outputPath, ARTIFACT_FINGERPRINT)
+    : openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_FINGERPRINT);
+  try {
+    const stored = JSON.parse(await readFile(fingerprintPath, 'utf-8'));
+    if (stored?.truncated) return false;
+    // MCP uses the configured mapper limits without CLI overrides.
+    if (!settings && !outputPath) {
+      const { readOpenLoreConfig } = await import('../config-manager.js');
+      settings = analysisInputs(await readOpenLoreConfig(directory)).settings;
+      if (stored?.inputsSha256 && !settings) return false;
+    }
+    if (settings) {
+      const inputs = await transferInputsDigest(directory, settings);
+      if (stored?.inputsSha256 !== inputs) return false;
+      // A non-portable OpenSpec layout can still reuse a local analysis.
+      if (!inputs && stored?.settingsSha256 !== createHash('sha256').update(JSON.stringify(settings)).digest('hex')) return false;
+    }
+    const directoryPath = outputPath ?? openloreReadTarget(directory, OPENLORE_ANALYSIS_SUBDIR);
+    for (const name of ['reindex-pending.json', 'reindex-state.json']) {
+      try {
+        const state = JSON.parse(await readFile(readTarget(directoryPath, name), 'utf8'));
+        if (state.analysis === stored.computedAt && state.incremental) return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      }
+    }
+    return stored?.algorithm === FINGERPRINT_ALGORITHM &&
+      typeof stored.hash === 'string' && stored.hash === await computeProjectFingerprint(directory);
+  } catch {
+    return false;
   }
 }
 

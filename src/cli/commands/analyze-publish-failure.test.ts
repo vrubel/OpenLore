@@ -28,6 +28,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     mkdir:     vi.fn().mockResolvedValue(undefined),
     readFile:  vi.fn().mockResolvedValue('{}'),
     writeFile: vi.fn().mockResolvedValue(undefined),
+    // Atomic writes rename the temporary file the mocked writeFile never created.
+    rename:    vi.fn().mockResolvedValue(undefined),
   };
 });
 
