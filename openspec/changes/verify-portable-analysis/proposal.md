@@ -1,5 +1,7 @@
 # Verify portable analysis before reuse
 
+Локальное изменение форка `vrubel/openlore` для эпика `pdlc-4400-unified-product-store` хранилища OpenSpec продукта `vrubel/pdlc-maestro-spec-store` (`openspec/changes/pdlc-4400-unified-product-store`), карточка Jira PDLC-4400.
+
 ## Why
 
 A cache copied to another checkout can match source bytes while missing files due to the analysis limit or using different mapper settings. Search tables may also belong to an older build. A clean working tree at packaging time gives no assurance about local data read during indexing.

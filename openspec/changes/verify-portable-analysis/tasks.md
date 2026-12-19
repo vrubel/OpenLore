@@ -14,4 +14,7 @@
 - [x] 2.5 Keep paths another process adds to the pending marker during a reindex; write fingerprint, source stamps and markers atomically.
 - [x] 2.6 Resolve the reindex base without `--end-of-options`.
 - [x] 2.7 Specify `source-stamps.json`, `recordsSha256`, `ignoreRulesSha256`, `text-sources.json`, `textInputsSha256` and `textGeneration`.
-
+- [x] 2.8 Skip unreadable files in the reindex text rebuild and in updates of text files outside the graph, with a warning, as a full analysis does.
+- [x] 2.9 Write rebuilt text index paths with the native separator, as the other text index writers do.
+- [x] 2.10 Say when a Git filter does not reproduce the checked-out file, and that receivers then run local analysis.
+- [x] 2.11 Require a path in the proof reason only when the obstacle is a file.
