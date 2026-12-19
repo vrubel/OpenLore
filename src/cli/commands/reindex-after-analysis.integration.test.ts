@@ -195,9 +195,10 @@ it.each(['rules', 'baseline', 'dirty'])('skips an unreadable file in the text in
       '--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../index.ts', import.meta.url)), 'reindex', '--no-embed', '--json',
     ], { cwd: root, encoding: 'utf8' });
     expect(run.status, run.stderr).toBe(0);
-    expect(JSON.parse(run.stdout)).toMatchObject(
-      cause === 'baseline' ? { rebuilt: ['text', 'functions'] } : cause === 'rules' ? { rebuilt: ['text'] } : { changed: 2 },
-    );
+    expect(JSON.parse(run.stdout)).toMatchObject({
+      ...cause === 'baseline' ? { rebuilt: ['text', 'functions'] } : cause === 'rules' ? { rebuilt: ['text'] } : { changed: 2 },
+      skipped: ['notes/' + basename(secret)],
+    });
     expect(run.stderr).toContain('The text index skips notes/' + basename(secret) + ', which cannot be read (EACCES)');
     expect(run.stderr).toContain('run "openlore analyze --force"');
     await checkSearch('bazQux');
@@ -205,6 +206,40 @@ it.each(['rules', 'baseline', 'dirty'])('skips an unreadable file in the text in
   } finally {
     chmodSync(secret, 0o600);
   }
+});
+
+it.each([false, true])('reads a file again on the next reindex after a text rebuild could not read it (graph-only build between %s)', async between => {
+  // Git ignores notes/doc.md by a nested rule, so no Git delta names it later.
+  const dir = join(root, 'notes');
+  const doc = join(dir, 'doc.md');
+  mkdirSync(dir);
+  writeFileSync(join(dir, '.gitignore'), 'doc.md\n');
+  writeFileSync(doc, 'firstword\n');
+  commitAll('notes');
+  cli('analyze', '--force', '--no-embed');
+  const search = (term: string) => TextLineIndex.searchText(output, term, { filePath: join('notes', 'doc.md') });
+  expect(await search('firstword')).toHaveLength(1);
+  writeFileSync(doc, 'firstword\nsecondword\n');
+  // A root rule change rebuilds the text index from a new walk.
+  writeFileSync(join(root, '.gitignore'), '.openlore/\n*.log\n');
+  commitAll('ignore logs');
+  chmodSync(doc, 0);
+  let first: Record<string, unknown>;
+  try {
+    first = update();
+  } finally {
+    chmodSync(doc, 0o644);
+  }
+  expect(first).toMatchObject({ rebuilt: ['text'], skipped: ['notes/doc.md'] });
+  expect(await search('firstword')).toHaveLength(0);
+  // A graph-only build leaves the text lines alone, so the file stays pending.
+  if (between) await graphOnly();
+  expect(update()).not.toHaveProperty('skipped');
+  expect(await search('firstword')).toHaveLength(1);
+  expect(await search('secondword')).toHaveLength(1);
+  expect(existsSync(join(output, 'reindex-pending.json'))).toBe(false);
+  expect(update()).toMatchObject({ upToDate: true });
+  await checkSearch('oldSymbol');
 });
 
 it.each(['nested', 'exclude'])('updates a source the walker indexes but Git ignores (%s rule)', async mode => {

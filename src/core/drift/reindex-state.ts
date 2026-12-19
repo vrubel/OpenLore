@@ -25,6 +25,8 @@ interface ReindexState {
   ignoreRulesSha256?: string;
   /** The rules changed before their digest was recorded: rebuild the text index. */
   textRebuildRequired?: boolean;
+  /** Files the text index has no lines for because a reindex could not read them. */
+  textSkipped?: string[];
 }
 
 export async function readState(outputPath: string, name = REINDEX_STATE_FILE): Promise<ReindexState | null> {
@@ -121,6 +123,7 @@ export async function carrySearchDelta(
   // the rules it was built with. Keep them so reindex can rebuild it.
   let searchRules: string | undefined;
   let textRebuildRequired: boolean | undefined;
+  let textSkipped: string[] | undefined;
   try {
     const previous = await analysisBase(output);
     const saved = await readState(output);
@@ -129,6 +132,8 @@ export async function carrySearchDelta(
     const base = state?.baseRef ?? previous.commit;
     searchRules = pending?.ignoreRulesSha256 ?? state?.ignoreRulesSha256 ?? previous.ignoreRulesSha256;
     textRebuildRequired = pending?.textRebuildRequired;
+    // The graph-only build does not touch text lines. These files still lack them.
+    textSkipped = textIndex && pending?.textSkipped?.length ? pending.textSkipped : undefined;
     if (commit && base && /^[a-f0-9]{40,64}$/.test(base) && dirty && !pending?.searchRebuildRequired) {
       paths = [...new Set([
         ...(state?.dirty ?? previous.dirty ?? []), ...(pending?.dirty ?? []),
@@ -144,10 +149,11 @@ export async function carrySearchDelta(
     // The next reindex rebuilds both search tables from the current graph.
   }
   const rulesChanged = textIndex && (textRebuildRequired || (!!searchRules && searchRules !== ignoreRulesSha256));
-  if (paths?.length === 0 && !rulesChanged) return clearDelta(output);
+  if (paths?.length === 0 && !rulesChanged && !textSkipped) return clearDelta(output);
   await writeState(output, PENDING_FILE, {
     baseRef: commit ?? 'HEAD', analysis: computedAt, dirty: paths, searchRebuildRequired: paths ? undefined : true,
     ignoreRulesSha256: textIndex ? searchRules : undefined, textRebuildRequired: textIndex ? textRebuildRequired : undefined,
+    textSkipped,
   });
   await rm(writeUnderApprovedDir(output, REINDEX_STATE_FILE), { force: true });
 }
@@ -171,5 +177,19 @@ export async function rememberDelta(root: string, outputPath: string, paths: str
     baseRef: fp.commit ?? 'HEAD', analysis: fp.computedAt, incremental: true, dirty: [...dirty],
     searchRebuildRequired: pending?.searchRebuildRequired,
     ignoreRulesSha256: pending?.ignoreRulesSha256, textRebuildRequired: pending?.textRebuildRequired,
+    textSkipped: pending?.textSkipped,
+  });
+}
+
+// Git may never report an ignored or unchanged file again. Keep the files a
+// reindex could not read for the text index, so the next reindex reads them.
+// `paths` replaces the previous list: this run has just tried those files.
+export async function rememberTextSkips(outputPath: string, paths: string[]): Promise<void> {
+  const pending = await readState(outputPath, PENDING_FILE);
+  if (!paths.length && !pending?.textSkipped?.length) return;
+  const fp = await analysisBase(outputPath, false);
+  await writeState(outputPath, PENDING_FILE, {
+    ...pending, baseRef: pending?.baseRef ?? fp.commit ?? 'HEAD', analysis: pending?.analysis ?? fp.computedAt,
+    incremental: true, textSkipped: paths.length ? paths : undefined,
   });
 }

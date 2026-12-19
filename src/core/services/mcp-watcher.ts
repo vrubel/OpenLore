@@ -86,15 +86,17 @@ let backgroundRebuildTriggered = false;
 
 /**
  * A full analysis indexes no lines for a file it cannot read. Reindex does the
- * same instead of failing; a file removed meanwhile needs no notice.
+ * same instead of failing; a file removed meanwhile needs no notice. Returns
+ * whether the file was skipped, so the caller can read it again next time.
  */
-function skipUnreadableText(rel: string, err: unknown): void {
+function skipUnreadableText(rel: string, err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException).code;
-  if (code === 'ENOENT' || code === 'ENOTDIR') return;
+  if (code === 'ENOENT' || code === 'ENOTDIR') return false;
   process.stderr.write(
     `[warn] The text index skips ${rel}, which cannot be read (${code ?? (err as Error).message}), as a full analysis does. ` +
-    'Make it readable and run "openlore analyze --force" to search its lines.\n',
+    'Make it readable; the next reindex reads it again, or run "openlore analyze --force".\n',
   );
+  return true;
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -257,6 +259,7 @@ export class McpWatcher {
   private lastEmbedContext?: CachedContext;
   private vectorRebuild: string | null = null;      // semantic index refused an incremental update
   private vectorPublished = false;                   // an incremental vector update was published
+  private textSkipped = new Set<string>();           // files the text index could not read in reindexDelta
 
   constructor(options: McpWatcherOptions) {
     this.rootPath   = options.rootPath;
@@ -488,6 +491,15 @@ export class McpWatcher {
     return this.vectorPublished;
   }
 
+  /** Files the last reindexDelta left without text lines because it could not read them. */
+  get skippedTextPaths(): string[] {
+    return [...this.textSkipped].sort();
+  }
+
+  private skipText(rel: string, err: unknown): void {
+    if (skipUnreadableText(rel, err)) this.textSkipped.add(rel.split(sep).join('/'));
+  }
+
   /**
    * A refused vector update is an outcome, not a transient error: say it on every
    * occurrence (not only in debug) and keep it for the caller. No retry is
@@ -517,6 +529,7 @@ export class McpWatcher {
     await rememberDelta(this.rootPath, this.resolveOutputPath(), [...deleted, ...changed]);
     this.vectorRebuild = null;
     this.vectorPublished = false;
+    this.textSkipped.clear();
     // Bind all search tables in this delta to the same source snapshot.
     // A full analysis has its own fingerprint and is deliberately not advanced.
     let basis = verifiedHash === undefined ? undefined : Promise.resolve(verifiedHash);
@@ -551,7 +564,7 @@ export class McpWatcher {
           if (!info.isFile() || info.size > TEXT_INDEX_MAX_FILE_BYTES) batch.deleted.push(rel);
           else batch.changed.push({ rel, content: await readFile(abs, 'utf8') });
         } catch (err) {
-          skipUnreadableText(rel, err);
+          this.skipText(rel, err);
           batch.deleted.push(rel);
         }
       }
@@ -581,7 +594,7 @@ export class McpWatcher {
         // The walker's relative path, as the full analysis and per-file updates write it.
         files.push({ filePath: f.path, content: await readFile(f.absolutePath, 'utf8') });
       } catch (err) {
-        skipUnreadableText(f.path, err);
+        this.skipText(f.path, err);
       }
     }
     const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);

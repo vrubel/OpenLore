@@ -50,9 +50,9 @@ import {
   isSkippableFile,
   classifyFile,
 } from '../../core/drift/git-diff.js';
-import { indexWorktreeDelta } from '../../core/drift/index-worktree.js';
+import { indexWorktreeDelta, regularFile } from '../../core/drift/index-worktree.js';
 import {
-  analysisBase, PENDING_FILE, readState, REINDEX_STATE_FILE, writeState,
+  analysisBase, PENDING_FILE, readState, rememberTextSkips, REINDEX_STATE_FILE, writeState,
 } from '../../core/drift/reindex-state.js';
 import type { ChangedFile } from '../../types/index.js';
 
@@ -226,6 +226,17 @@ export const reindexCommand = new Command('reindex')
         textOnly.add(join(rootPath, path));
         return true;
       });
+      // An earlier reindex could not read these files for the text index. Git
+      // may never report them again, so read their lines again here.
+      if (walked && Array.isArray(pending?.textSkipped)) {
+        const listed = new Set([...changed, ...deleted]);
+        for (const path of pending.textSkipped) {
+          const abs = join(rootPath, path);
+          if (listed.has(abs) || !(await regularFile(rootPath, path)) || !walked(path)) continue;
+          changed.push(abs);
+          textOnly.add(abs);
+        }
+      }
 
       // Git may report a clean checkout with different bytes after line-ending
       // conversion, and it does not report files ignored by nested or personal
@@ -294,6 +305,9 @@ export const reindexCommand = new Command('reindex')
         { changed, deleted, textOnly, rebuild: { text: rebuildText, functions: rebuildSearch && !blocker } }, verifiedHash,
       );
       const durationMs = Date.now() - startTime;
+      // Files left without text lines because they could not be read. The next
+      // reindex reads them again; a full analysis also clears the list.
+      const skipped = watcher.skippedTextPaths;
       if (notice && jsonOnly) process.stderr.write(`[warn] ${notice}\n`);
       else if (notice) logger.warning(notice);
 
@@ -302,9 +316,10 @@ export const reindexCommand = new Command('reindex')
       // plane then runs the full analysis) and keep the marker.
       const refusal = watcher.vectorRebuildRequired ?? blocker?.detail;
       if (refusal) {
+        await rememberTextSkips(outputPath, skipped);
         failVectorIndex(refusal, watcher.vectorIndexPublished, {
           base, changed: applied.changed, deleted: applied.deleted,
-          embed, durationMs, ...(rebuilt.length ? { rebuilt } : {}),
+          embed, durationMs, ...(rebuilt.length ? { rebuilt } : {}), ...(skipped.length ? { skipped } : {}),
         });
         return;
       }
@@ -312,6 +327,8 @@ export const reindexCommand = new Command('reindex')
       // Advance the marker to the current HEAD so the next reindex diffs from here.
       if (head) await writeState(outputPath, REINDEX_STATE_FILE,
         { baseRef: head, dirty, analysis: fp.computedAt, incremental: true, ignoreRulesSha256: rules }, settled);
+      // Writing the state drops the skipped files from the pending marker. Keep them.
+      await rememberTextSkips(outputPath, skipped);
 
       if (jsonOnly) {
         process.stdout.write(JSON.stringify({
@@ -321,6 +338,7 @@ export const reindexCommand = new Command('reindex')
           embed,
           durationMs,
           ...(rebuilt.length ? { rebuilt, warning: notice } : {}),
+          ...(skipped.length ? { skipped } : {}),
         }) + '\n');
       } else {
         logger.success(`Re-indexed ${applied.changed} changed + ${applied.deleted} deleted file(s) in ${formatDuration(durationMs)}.`);
