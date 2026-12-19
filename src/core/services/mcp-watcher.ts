@@ -84,6 +84,19 @@ function inlineCallGraph(context: CachedContext): CachedContext['callGraph'] | u
  */
 let backgroundRebuildTriggered = false;
 
+/**
+ * A full analysis indexes no lines for a file it cannot read. Reindex does the
+ * same instead of failing; a file removed meanwhile needs no notice.
+ */
+function skipUnreadableText(rel: string, err: unknown): void {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === 'ENOENT' || code === 'ENOTDIR') return;
+  process.stderr.write(
+    `[warn] The text index skips ${rel}, which cannot be read (${code ?? (err as Error).message}), as a full analysis does. ` +
+    'Make it readable and run "openlore analyze --force" to search its lines.\n',
+  );
+}
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export interface McpWatcherOptions {
@@ -532,10 +545,15 @@ export class McpWatcher {
       for (const abs of changed) {
         if (!textOnly.has(abs)) continue;
         const rel = relative(this.rootPath, abs);
-        // A file which grew beyond the full walk's size limit must drop its old lines.
-        const info = await lstat(abs);
-        if (!info.isFile() || info.size > TEXT_INDEX_MAX_FILE_BYTES) batch.deleted.push(rel);
-        else batch.changed.push({ rel, content: await readFile(abs, 'utf8') });
+        try {
+          // A file which grew beyond the full walk's size limit must drop its old lines.
+          const info = await lstat(abs);
+          if (!info.isFile() || info.size > TEXT_INDEX_MAX_FILE_BYTES) batch.deleted.push(rel);
+          else batch.changed.push({ rel, content: await readFile(abs, 'utf8') });
+        } catch (err) {
+          skipUnreadableText(rel, err);
+          batch.deleted.push(rel);
+        }
       }
     }
     if (graphDeleted.length > 0) await this.handleDeletions(graphDeleted, opts);
@@ -562,8 +580,7 @@ export class McpWatcher {
       try {
         files.push({ filePath: f.path.split(sep).join('/'), content: await readFile(f.absolutePath, 'utf8') });
       } catch (err) {
-        // A file can disappear during the walk. It has no lines to keep.
-        if (!['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
+        skipUnreadableText(f.path, err);
       }
     }
     const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);

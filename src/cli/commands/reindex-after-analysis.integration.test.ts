@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TextLineIndex, TEXT_INDEX_MAX_FILE_BYTES } from '../../core/analyzer/text-line-index.js';
 import { openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
@@ -165,6 +165,45 @@ it('rebuilds both search tables when a graph-only build cannot prove the search 
     expect(update()).toMatchObject({ upToDate: true });
   } finally {
     chmodSync(data, 0o700);
+  }
+});
+
+it.each(['rules', 'baseline', 'dirty'])('skips an unreadable file in the text index as a full analysis does (%s)', async cause => {
+  // rules: a root rule change rebuilds the text index. baseline: an unreadable
+  // source leaves no source hash, so after a graph-only build reindex rebuilds
+  // both search tables. dirty: Git reports an unreadable tracked file as changed.
+  const dir = join(root, 'notes');
+  mkdirSync(dir);
+  const secret = join(dir, cause === 'baseline' ? 'out.ts' : 'secret.md');
+  if (cause !== 'dirty') writeFileSync(join(dir, '.gitignore'), basename(secret) + '\n');
+  writeFileSync(secret, cause === 'baseline' ? 'export const secretword = 1;\n' : 'secretword\n');
+  commitAll('notes');
+  if (cause !== 'dirty') chmodSync(secret, 0);
+  try {
+    cli('analyze', '--force', '--no-embed');
+    if (cause === 'baseline') {
+      expect(JSON.parse(readFileSync(join(output, 'fingerprint.json'), 'utf8')).hash).toBeNull();
+      await graphOnly();
+    }
+    if (cause === 'rules') {
+      writeFileSync(join(root, '.gitignore'), '.openlore/\n*.log\n');
+      commitAll('ignore logs');
+    }
+    if (cause === 'dirty') chmodSync(secret, 0);
+    edit('bazQux');
+    const run = spawnSync(process.execPath, [
+      '--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../index.ts', import.meta.url)), 'reindex', '--no-embed', '--json',
+    ], { cwd: root, encoding: 'utf8' });
+    expect(run.status, run.stderr).toBe(0);
+    expect(JSON.parse(run.stdout)).toMatchObject(
+      cause === 'baseline' ? { rebuilt: ['text', 'functions'] } : cause === 'rules' ? { rebuilt: ['text'] } : { changed: 2 },
+    );
+    expect(run.stderr).toContain('The text index skips notes/' + basename(secret) + ', which cannot be read (EACCES)');
+    expect(run.stderr).toContain('run "openlore analyze --force"');
+    await checkSearch('bazQux');
+    expect(await TextLineIndex.searchText(output, 'secretword')).toHaveLength(0);
+  } finally {
+    chmodSync(secret, 0o600);
   }
 });
 
