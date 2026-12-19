@@ -242,6 +242,74 @@ it.each([false, true])('reads a file again on the next reindex after a text rebu
   await checkSearch('oldSymbol');
 });
 
+it('keeps a skipped file pending while its directory cannot be read', async () => {
+  const dir = join(root, 'notes');
+  const doc = join(dir, 'doc.md');
+  mkdirSync(dir);
+  writeFileSync(join(dir, '.gitignore'), 'doc.md\n');
+  writeFileSync(doc, 'firstword\n');
+  commitAll('notes');
+  cli('analyze', '--force', '--no-embed');
+  const search = (term: string) => TextLineIndex.searchText(output, term, { filePath: join('notes', 'doc.md') });
+  writeFileSync(doc, 'firstword\nsecondword\n');
+  writeFileSync(join(root, '.gitignore'), '.openlore/\n*.log\n');
+  commitAll('ignore logs');
+  chmodSync(doc, 0);
+  try {
+    expect(update()).toMatchObject({ rebuilt: ['text'], skipped: ['notes/doc.md'] });
+  } finally {
+    chmodSync(doc, 0o644);
+  }
+  chmodSync(dir, 0);
+  let run: import('node:child_process').SpawnSyncReturns<string>;
+  try {
+    run = spawnSync(process.execPath, [
+      '--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../index.ts', import.meta.url)), 'reindex', '--no-embed', '--json',
+    ], { cwd: root, encoding: 'utf8' });
+  } finally {
+    chmodSync(dir, 0o755);
+  }
+  expect(run.status, run.stderr).toBe(0);
+  expect(JSON.parse(run.stdout)).toMatchObject({ skipped: ['notes/doc.md'] });
+  expect(run.stderr).toContain('The text index skips notes/doc.md, which cannot be read (EACCES)');
+  expect(await search('firstword')).toHaveLength(0);
+  expect(update()).not.toHaveProperty('skipped');
+  expect(await search('secondword')).toHaveLength(1);
+  expect(existsSync(join(output, 'reindex-pending.json'))).toBe(false);
+});
+
+it('sends an edited graph source to the graph after a text rebuild could not read it', async () => {
+  // Git ignores gen/out.ts by a nested rule. Only the source stamps reveal its edit.
+  const dir = join(root, 'gen');
+  const source = join(dir, 'out.ts');
+  mkdirSync(dir);
+  writeFileSync(join(dir, '.gitignore'), 'out.ts\n');
+  writeFileSync(source, 'export function genOld() { return 1; }\n');
+  commitAll('gen');
+  cli('analyze', '--force', '--no-embed');
+  writeFileSync(join(root, '.gitignore'), '.openlore/\n*.log\n');
+  commitAll('ignore logs');
+  chmodSync(source, 0);
+  try {
+    expect(update()).toMatchObject({ rebuilt: ['text'], skipped: ['gen/out.ts'] });
+  } finally {
+    chmodSync(source, 0o644);
+  }
+  // A graph-only build drops the reindex marker, so the next reindex checks source stamps.
+  await graphOnly();
+  writeFileSync(source, 'export function genNew() { return 2; }\n');
+  const nodes = () => {
+    const graph = EdgeStore.open(EdgeStore.dbPath(output));
+    try { return graph.getNodesForFile('gen/out.ts').map(node => node.name); } finally { graph.close(); }
+  };
+  expect(update()).not.toHaveProperty('upToDate');
+  expect(nodes()).toEqual(['genNew']);
+  expect(await TextLineIndex.searchText(output, 'genNew')).toHaveLength(1);
+  expect(await TextLineIndex.searchText(output, 'genOld')).toHaveLength(0);
+  expect(update()).toMatchObject({ upToDate: true });
+  expect(nodes()).toEqual(['genNew']);
+});
+
 it.each(['nested', 'exclude'])('updates a source the walker indexes but Git ignores (%s rule)', async mode => {
   mkdirSync(join(root, 'sub'));
   const generated = join(root, 'sub', 'gen.ts');

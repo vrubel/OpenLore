@@ -89,7 +89,7 @@ let backgroundRebuildTriggered = false;
  * same instead of failing; a file removed meanwhile needs no notice. Returns
  * whether the file was skipped, so the caller can read it again next time.
  */
-function skipUnreadableText(rel: string, err: unknown): boolean {
+export function skipUnreadableText(rel: string, err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException).code;
   if (code === 'ENOENT' || code === 'ENOTDIR') return false;
   process.stderr.write(

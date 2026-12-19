@@ -44,7 +44,9 @@ import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vec
 import { configuredEmbedder } from '../../core/analyzer/index-capabilities.js';
 import { IndexUnavailable } from '../../core/analyzer/vector-store.js';
 import { computeProjectFingerprint } from '../../core/services/mcp-handlers/utils.js';
-import { McpWatcher, SOURCE_EXTENSIONS, HTML_EXTENSIONS, isIgnoredRelPath } from '../../core/services/mcp-watcher.js';
+import {
+  McpWatcher, SOURCE_EXTENSIONS, HTML_EXTENSIONS, isIgnoredRelPath, skipUnreadableText,
+} from '../../core/services/mcp-watcher.js';
 import {
   isGitRepository,
   isSkippableFile,
@@ -227,14 +229,24 @@ export const reindexCommand = new Command('reindex')
         return true;
       });
       // An earlier reindex could not read these files for the text index. Git
-      // may never report them again, so read their lines again here.
+      // may never report them again, so read their lines again below.
+      const retry: string[] = [];
+      // Files this run still cannot reach. They stay pending for the next reindex.
+      const unreachable: string[] = [];
       if (walked && Array.isArray(pending?.textSkipped)) {
         const listed = new Set([...changed, ...deleted]);
         for (const path of pending.textSkipped) {
           const abs = join(rootPath, path);
-          if (listed.has(abs) || !(await regularFile(rootPath, path)) || !walked(path)) continue;
-          changed.push(abs);
-          textOnly.add(abs);
+          if (listed.has(abs)) continue;
+          let regular: boolean;
+          try {
+            regular = await regularFile(rootPath, path);
+          } catch (error) {
+            // An unreadable directory hides the file as an unreadable file does.
+            if (walked(path) && skipUnreadableText(path, error)) unreachable.push(path);
+            continue;
+          }
+          if (regular && walked(path)) retry.push(abs);
         }
       }
 
@@ -258,11 +270,21 @@ export const reindexCommand = new Command('reindex')
           throw error;
         });
         changed.push(...outside);
-        if (!fp.sourceStamps && verifiedHash && !changed.length && !deleted.length &&
+        if (!fp.sourceStamps && verifiedHash && !changed.length && !retry.length && !deleted.length &&
             fp.commit === head && verifiedHash !== fp.hash) {
           logger.error('Source bytes outside the Git delta differ from the saved analysis. Run "openlore analyze --force" locally.');
           process.exitCode = 1;
           return;
+        }
+      }
+      // The walk above sends a changed graph source to the graph. Read the
+      // other files again for the text index only.
+      {
+        const listed = new Set(changed);
+        for (const abs of retry) {
+          if (listed.has(abs)) continue;
+          changed.push(abs);
+          textOnly.add(abs);
         }
       }
 
@@ -271,18 +293,21 @@ export const reindexCommand = new Command('reindex')
       // Paths a watcher adds to the pending marker during this run stay pending.
       const settled = [...priorDirty, ...[...changed, ...deleted].map(abs => relative(rootPath, abs).split(sep).join('/'))];
       if (changed.length === 0 && deleted.length === 0 && !rebuilt.length) {
+        const unread = unreachable.length ? { skipped: unreachable } : {};
         if (blocker) {
-          failVectorIndex(blocker.detail, false, { base, changed: 0, deleted: 0 });
+          failVectorIndex(blocker.detail, false, { base, changed: 0, deleted: 0, ...unread });
           return;
         }
         if (jsonOnly) {
-          process.stdout.write(JSON.stringify({ base, changed: 0, deleted: 0, upToDate: true }) + '\n');
+          process.stdout.write(JSON.stringify({ base, changed: 0, deleted: 0, upToDate: true, ...unread }) + '\n');
         } else {
           logger.success(`Index is up to date — no indexed files changed since ${base.slice(0, 12)}.`);
         }
         if (head) await writeState(outputPath, REINDEX_STATE_FILE,
           { baseRef: head, dirty, analysis: fp.computedAt, incremental: state?.incremental, ignoreRulesSha256: rules },
           settled);
+        // Writing the state drops the pending marker. Keep the files still out of reach.
+        await rememberTextSkips(outputPath, unreachable);
         return;
       }
 
@@ -307,7 +332,7 @@ export const reindexCommand = new Command('reindex')
       const durationMs = Date.now() - startTime;
       // Files left without text lines because they could not be read. The next
       // reindex reads them again; a full analysis also clears the list.
-      const skipped = watcher.skippedTextPaths;
+      const skipped = [...new Set([...watcher.skippedTextPaths, ...unreachable])].sort();
       if (notice && jsonOnly) process.stderr.write(`[warn] ${notice}\n`);
       else if (notice) logger.warning(notice);
 
