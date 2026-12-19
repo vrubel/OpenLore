@@ -578,7 +578,8 @@ export class McpWatcher {
     for (const f of walk.files) {
       if (f.size > TEXT_INDEX_MAX_FILE_BYTES) continue;
       try {
-        files.push({ filePath: f.path.split(sep).join('/'), content: await readFile(f.absolutePath, 'utf8') });
+        // The walker's relative path, as the full analysis and per-file updates write it.
+        files.push({ filePath: f.path, content: await readFile(f.absolutePath, 'utf8') });
       } catch (err) {
         skipUnreadableText(f.path, err);
       }
