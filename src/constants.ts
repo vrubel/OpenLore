@@ -79,8 +79,9 @@ export const ARTIFACT_REFACTOR_PRIORITIES = 'refactor-priorities.json';
 export const ARTIFACT_FINGERPRINT = 'fingerprint.json';
 export const ARTIFACT_SOURCE_STAMPS = 'source-stamps.json';
 
-/** Filename for the SQLite call-graph edge store */
-export const ARTIFACT_CALL_GRAPH_DB = 'call-graph.db';
+/** In distributed mode this is a logical address for root checks, never a graph file. */
+export const SNAPSHOT_GRAPH = process.env.PDLC_TRANSPORT === 'distributed';
+export const ARTIFACT_CALL_GRAPH_DB = SNAPSHOT_GRAPH ? 'call-graph.pg' : 'call-graph.db';
 
 /** Filename for the repository map artifact (saved by RepositoryMapper) */
 export const ARTIFACT_REPOSITORY_MAP = 'repository-map.json';

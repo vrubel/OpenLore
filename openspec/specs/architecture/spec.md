@@ -14,6 +14,23 @@ scalability.
 
 ## Requirements
 
+### Requirement: Хранение графа вызовов (PDLC-4066)
+
+OpenLore SHALL сохранять единый граф анализа для CLI, проверки изменений и MCP.
+Исходники: `src/core/services/edge-store.ts`, `src/core/services/graph-snapshot.ts`,
+`src/core/services/graph-snapshot-io.ts`, `src/core/services/graph-postgres.ts`, `src/core/services/graph-worker.ts`, `src/cli/preflight/score.ts`.
+
+#### Scenario: Повторное открытие в серверном режиме
+- **GIVEN** `PDLC_TRANSPORT=distributed` и выделенная схема PostgreSQL `maestro_openlore`
+- **WHEN** анализ или переиндексация фиксируют версию графа рабочей копии
+- **THEN** OpenLore обращается напрямую к своей схеме PostgreSQL. При смене пути монтирования того же дерева MUST открываться тот же граф по идентификатору индекса. Данные графа на том не записываются. Индекс ru23 при первом открытии по старому пути сохраняет привязку к прежнему графу. У копии рабочего дерева агента свой идентификатор. В автономном режиме сохраняется SQLite.
+- **AND** данные и версия меняются в одной транзакции с проверкой исходной версии. Недоступность БД не переключает на SQLite или файлы.
+
+#### Scenario: Стендалон
+- **GIVEN** локальный запуск и существующий `call-graph.db` из v2.1.3-ru21
+- **WHEN** выполняется чтение или переиндексация
+- **THEN** OpenLore SHALL использовать прежний формат SQLite без конвертации.
+
 ### Requirement: LayeredArchitecture
 
 The system SHALL maintain separation between:

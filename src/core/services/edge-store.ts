@@ -1,17 +1,22 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { createRequire } from 'node:module';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type { CallEdge, FunctionNode, ClassNode, InheritanceEdge, SerializedCallGraph } from '../analyzer/call-graph.js';
 import type { FunctionCfg } from '../analyzer/cfg.js';
 import type { DecisionNode, DecisionAffectsEdge } from '../decisions/project.js';
 import type { FileProvenance } from '../provenance/git-provenance.js';
 import type { FileChangeCoupling, CoupledFile, ChangeCouplingResult } from '../provenance/change-coupling.js';
 import type { DecisionStatus } from '../../types/index.js';
-import { ARTIFACT_CALL_GRAPH_DB } from '../../constants.js';
+import { ARTIFACT_CALL_GRAPH_DB, SNAPSHOT_GRAPH } from '../../constants.js';
+import { GraphSnapshot } from './graph-snapshot.js';
+import { generation } from './graph-snapshot-io.js';
 
+const require = createRequire(import.meta.url);
 
 function openDatabase(dbPath: string): DatabaseSync {
+  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = NORMAL');
@@ -55,7 +60,7 @@ function runTransaction(db: DatabaseSync, fn: () => void): void {
 /** Bump when schema changes. Old DBs are dropped and rebuilt on next analyze --force. */
 const SCHEMA_VERSION = 9;
 
-export class EdgeStore {
+class SqliteEdgeStore {
   /**
    * True when opening this DB found a stale SCHEMA_VERSION and wiped it (rebuild-on-bump).
    * The data is gone until the next analyze repopulates it — callers that READ
@@ -1034,8 +1039,9 @@ export class EdgeStore {
 
   // ── Factory ───────────────────────────────────────────────────────────────────
 
-  static open(dbPath: string): EdgeStore {
-    return new EdgeStore(openDatabase(dbPath));
+  static open(dbPath: string, rebuild = false): EdgeStore {
+    if (SNAPSHOT_GRAPH) return new GraphSnapshot(dbPath, false, rebuild);
+    return new SqliteEdgeStore(openDatabase(dbPath));
   }
 
   /**
@@ -1058,11 +1064,14 @@ export class EdgeStore {
    * Throws when the database cannot be served this way — the caller degrades and says so.
    */
   static openReadOnly(dbPath: string): EdgeStore {
+    if (SNAPSHOT_GRAPH) return new GraphSnapshot(dbPath, true);
+    const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
     const uri = `${pathToFileURL(dbPath).href}?immutable=1`;
-    return new EdgeStore(new DatabaseSync(uri, { readOnly: true }), true);
+    return new SqliteEdgeStore(new DatabaseSync(uri, { readOnly: true }), true);
   }
 
   static exists(outputDir: string): boolean {
+    if (SNAPSHOT_GRAPH) return existsSync(outputDir) && !!generation(this.dbPath(outputDir));
     return existsSync(join(outputDir, ARTIFACT_CALL_GRAPH_DB));
   }
 
@@ -1070,6 +1079,10 @@ export class EdgeStore {
     return join(outputDir, ARTIFACT_CALL_GRAPH_DB);
   }
 }
+
+/** Both stores must implement the complete public graph API, including overlays. */
+export type EdgeStore = Pick<SqliteEdgeStore, keyof SqliteEdgeStore>;
+export const EdgeStore = SqliteEdgeStore;
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 

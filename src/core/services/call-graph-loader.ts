@@ -13,7 +13,6 @@
  * owns the handle for the duration of a single materialization.
  */
 
-import { existsSync } from 'node:fs';
 import { EdgeStore } from './edge-store.js';
 import type { SerializedCallGraph } from '../analyzer/call-graph.js';
 import { logger } from '../../utils/logger.js';
@@ -75,7 +74,7 @@ export function attachCallGraphFromStore<T extends ContextWithCallGraph>(
  */
 export function loadCallGraph(analysisDir: string): SerializedCallGraph | null {
   const dbPath = EdgeStore.dbPath(analysisDir);
-  if (!existsSync(dbPath)) {
+  if (!EdgeStore.exists(analysisDir)) {
     logger.debug(`No call graph store at ${dbPath} — graph-dependent output will be omitted.`);
     return null;
   }
