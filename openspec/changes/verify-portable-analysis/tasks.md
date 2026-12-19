@@ -18,3 +18,5 @@
 - [x] 2.9 Write rebuilt text index paths with the native separator, as the other text index writers do.
 - [x] 2.10 Say when a Git filter does not reproduce the checked-out file, and that receivers then run local analysis.
 - [x] 2.11 Require a path in the proof reason only when the obstacle is a file.
+- [x] 2.12 Retry reading a text file skipped as unreadable in the next reindex and name skipped paths in the `skipped` field of `reindex --json`.
+- [x] 2.13 Merge release `v2.1.3-ru24` (server graph without SQLite) and give the server graph snapshot the file-hash removal the SQLite store has.
