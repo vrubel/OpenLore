@@ -59,17 +59,19 @@ function blobId(file: TreeFile, input: Buffer): string {
 // committed text: either it differs only by CR before LF, or Git's clean filter
 // turns it into the blob and checking the blob out yields exactly these bytes.
 // A lossy clean filter alone could hide private lines, hence the second test.
-function matchesBlob(file: TreeFile, bytes: Buffer): boolean {
-  if (blobId(file, bytes) === file.oid) return true;
+// 'filter' means only that second test failed: the filter maps the file to the
+// blob, but its checkout of the blob is different.
+function blobMismatch(file: TreeFile, bytes: Buffer): 'content' | 'filter' | undefined {
+  if (blobId(file, bytes) === file.oid) return;
   if (bytes.includes(13) && blobId(file, Buffer.from(bytes.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')) === file.oid) {
-    return true;
+    return;
   }
   const opts = { cwd: file.root, maxBuffer, stdio: 'pipe' as const };
   try {
     const clean = execFileSync('git', [...flags, 'hash-object', '--path=' + file.path, '--stdin'], { ...opts, input: bytes });
-    if (clean.toString().trim() !== file.oid) return false;
-    return execFileSync('git', [...flags, 'cat-file', '--filters', '--path=' + file.path, file.oid], opts).equals(bytes);
-  } catch { return false; }
+    if (clean.toString().trim() !== file.oid) return 'content';
+    return execFileSync('git', [...flags, 'cat-file', '--filters', '--path=' + file.path, file.oid], opts).equals(bytes) ? undefined : 'filter';
+  } catch { return 'content'; }
 }
 
 export async function textInputProof(root: string, commit: string) {
@@ -97,9 +99,15 @@ export async function textInputProof(root: string, commit: string) {
       const name = path.split(sep).join('/');
       const file = blobs.get(name);
       if (!file || hashes.has(name)) return withhold(outside(name));
-      if (!matchesBlob(file, bytes)) {
-        return withhold(`${name} differs from the committed file after Git line-ending and filter conversion`);
+      const mismatch = blobMismatch(file, bytes);
+      // Either a local edit the filter hides, or a filter whose checkout varies.
+      // A fresh clone tells them apart; only the second is beyond the publisher.
+      if (mismatch === 'filter') {
+        return withhold(`Git filter for ${name} does not reproduce the checked-out file from the commit ` +
+          '(a local edit the filter hides, or filter output that varies); if a fresh clone reports this too, ' +
+          'this repository cannot certify a transfer and receivers run local analysis');
       }
+      if (mismatch) return withhold(`${name} differs from the committed file after Git line-ending and filter conversion`);
       hashes.set(name, createHash('sha256').update(bytes).digest('hex'));
     },
     /** Local search stays available. Only the transfer proof is withheld. */

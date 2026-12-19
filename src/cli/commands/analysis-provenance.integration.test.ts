@@ -247,7 +247,26 @@ it('certifies text restored by a reversible Git filter and names a lossy one', (
   writeFileSync(join(root, 'notes.txt'), 'shared words\nPRIVATE local words\n');
   git('add', 'notes.txt');
   expect(git('status', '--porcelain')).toBe('');
-  expect(analyze('--force')).toMatch(/proof not issued: notes\.txt differs from the committed file/);
+  // Git checks the blob out without the local line; the filter hides the edit.
+  expect(analyze('--force')).toMatch(/proof not issued: Git filter for notes\.txt does not reproduce the checked-out file from the commit \(a local edit the filter hides/);
+  expect(fingerprint().cleanBuildCommit).toBeUndefined();
+});
+
+it('says when a Git filter cannot reproduce a fresh checkout, so receivers run local analysis', () => {
+  // The smudge filter appends a line that differs on every checkout; clean drops it.
+  git('config', 'filter.stamp.clean', "sed '/^stamp /d'");
+  git('config', 'filter.stamp.smudge', 'cat; echo "stamp $$"');
+  writeFileSync(join(root, '.gitattributes'), 'notes.txt filter=stamp\n');
+  writeFileSync(join(root, 'notes.txt'), 'shared words\n');
+  save();
+  rmSync(join(root, 'notes.txt'));
+  git('checkout', '--', 'notes.txt');
+  expect(readFileSync(join(root, 'notes.txt'), 'utf8')).toMatch(/^shared words\nstamp \d+\n$/);
+  expect(git('status', '--porcelain', '--ignored=matching')).toBe('!! .openlore/');
+  const out = analyze('--force');
+  expect(out).not.toContain('differs from the committed file');
+  expect(out).toContain('Index transfer proof not issued: Git filter for notes.txt does not reproduce the checked-out file from the commit');
+  expect(out).toContain('this repository cannot certify a transfer and receivers run local analysis. Local search is unaffected.');
   expect(fingerprint().cleanBuildCommit).toBeUndefined();
 });
 
