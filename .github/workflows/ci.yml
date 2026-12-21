@@ -74,6 +74,8 @@ jobs:
         run: npm run lint
 
       - name: Run TypeScript type check
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run typecheck
 
   test:
@@ -97,6 +99,8 @@ jobs:
       # Hook-installation tests pin the same built, external OpenLore launcher
       # that production installs. Build it before exercising those tests.
       - name: Build trusted hook launcher
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       - name: Certify derived-artifact answer equivalence
@@ -137,6 +141,8 @@ jobs:
       - run: npm ci
 
       - name: Build
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       - name: Verify API analysis and dry-run parity
@@ -198,10 +204,17 @@ jobs:
       - run: npm ci
 
       - name: Build compiled integration fixtures
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       - name: Run deterministic integration tests
-        run: npm run test:integration:ci
+        run: |
+          # The chmod(000) fixtures must also deny access inside root-run containers.
+          if [ "$(id -u)" = 0 ]; then
+            exec setpriv --bounding-set=-dac_override,-dac_read_search --no-new-privs npm run test:integration:ci
+          fi
+          exec npm run test:integration:ci
 
   # Answer accuracy against sources that do not use OpenLore's graph: the TypeScript compiler on a
   # pinned snapshot of OpenLore's source and on a fixture, Python's ast on a fixture, and the
@@ -289,16 +302,25 @@ jobs:
       - run: npm ci
 
       - name: Type check at the supported Node floor
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run typecheck
 
       - name: Build at the supported Node floor
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       - name: Verify the public API consumer contract
         run: npm run test:api-consumer
 
       - name: Run deterministic integration tests
-        run: npm run test:integration:ci
+        run: |
+          # The chmod(000) fixtures must also deny access inside root-run containers.
+          if [ "$(id -u)" = 0 ]; then
+            exec setpriv --bounding-set=-dac_override,-dac_read_search --no-new-privs npm run test:integration:ci
+          fi
+          exec npm run test:integration:ci
 
   windows-unit:
     name: Windows Unit Tests
@@ -323,6 +345,8 @@ jobs:
       # before they run. Without it `resolveTrustedHookLauncher()` returns null, the
       # installer refuses to pin a launcher, and every hook test fails on ANY platform.
       - name: Build trusted hook launcher
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
       # Before this job, exactly ONE test file ran on Windows in CI, so every path, filesystem and
@@ -377,11 +401,14 @@ jobs:
 
       - run: npm ci
 
-      - name: Build and install the packed CLI
+      - name: Build the CLI
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: npm run build
+
+      - name: Test and install the packed CLI
         shell: pwsh
         run: |
-          npm run build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx vitest run src/cli/install/pi-surface.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $package = (npm pack --silent | Select-Object -Last 1).Trim()
