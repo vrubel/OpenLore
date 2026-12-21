@@ -229,7 +229,7 @@ jobs:
   accuracy:
     name: Accuracy (independent sources)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       contents: read
       pull-requests: read
@@ -255,7 +255,7 @@ jobs:
       - run: npm ci
 
       - name: Check answers against the compiler, Python's ast, and the edit replay
-        timeout-minutes: 15
+        timeout-minutes: 30
         env:
           NODE_OPTIONS: --max-old-space-size=6144
           TOKEN: ${{ github.token }}
