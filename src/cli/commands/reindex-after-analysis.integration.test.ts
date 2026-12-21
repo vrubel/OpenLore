@@ -277,7 +277,7 @@ it('keeps a skipped file pending while its directory cannot be read', async () =
     chmodSync(dir, 0o755);
   }
   expect(run.status, run.stderr).toBe(0);
-  expect(JSON.parse(run.stdout)).toMatchObject({ skipped: ['notes/doc.md'] });
+  expect(JSON.parse(run.stdout)).toMatchObject({ upToDate: false, skipped: ['notes/doc.md'] });
   expect(run.stderr).toContain('The text index skips notes/doc.md, which cannot be read (EACCES)');
   expect(await search('firstword')).toHaveLength(0);
   expect(update()).not.toHaveProperty('skipped');

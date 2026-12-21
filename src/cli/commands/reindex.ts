@@ -238,8 +238,9 @@ export const reindexCommand = new Command('reindex')
           try {
             regular = await regularFile(rootPath, path);
           } catch (error) {
-            // An unreadable directory hides the file as an unreadable file does.
-            if (walked(path) && skipUnreadableText(path, error)) unreachable.push(path);
+            // A directory permission error can hide its .gitignore too. Keep
+            // the retry until the regular file and its rules can both be checked.
+            if (skipUnreadableText(path, error)) unreachable.push(path);
             continue;
           }
           if (regular && walked(path)) retry.push(abs);
@@ -295,8 +296,8 @@ export const reindexCommand = new Command('reindex')
           return;
         }
         if (jsonOnly) {
-          process.stdout.write(JSON.stringify({ base, changed: 0, deleted: 0, upToDate: true, ...unread }) + '\n');
-        } else {
+          process.stdout.write(JSON.stringify({ base, changed: 0, deleted: 0, upToDate: unreachable.length === 0, ...unread }) + '\n');
+        } else if (!unreachable.length) {
           logger.success(`Index is up to date — no indexed files changed since ${base.slice(0, 12)}.`);
         }
         if (head) await writeState(outputPath, REINDEX_STATE_FILE,
