@@ -5,28 +5,39 @@
  */
 
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { EdgeStore } from '../edge-store.js';
 
-// Mock node:fs/promises so handleGetFileDependencies can be tested without disk I/O.
-// Default: readFile throws (simulates missing dep-graph file).
-vi.mock('node:fs/promises', () => ({
-  readFile: vi.fn(async () => { throw new Error('ENOENT'); }),
+// handleGetFileDependencies reads dependency-graph.json through the shared, stamp-keyed
+// artifact cache. Mock that one function rather than the filesystem: the handler's
+// contract is "given this graph (or none), produce this answer", and mocking the reader
+// keeps the test independent of how the cache reads and validates bytes.
+vi.mock('./artifact-cache.js', () => ({
+  readDependencyGraphCached: vi.fn(async () => null),
+  // The partial-index-aware reader `handleGetFileDependencies` now uses. Stubbed to the same
+  // default so these tests keep exercising the published-graph path (change:
+  // refine-first-run-partial-serving).
+  readDependencyGraphOrPartial: vi.fn(async () => null),
 }));
 
 // Static mocks for handler tests
 vi.mock('./utils.js', () => ({
   validateDirectory: vi.fn(async (dir: string) => dir),
   readCachedContext: vi.fn(async () => null),
+  // The no-index verdict the real diagnosis returns when nothing is on disk.
+  diagnoseIndexUnservable: vi.fn(async () => ({ error: 'No analysis found. Run analyze_codebase first.', notReady: true, reason: 'index-absent', remedy: 'openlore analyze' })),
   loadMappingIndex: vi.fn(async () => null),
   specsForFile: vi.fn(() => []),
   functionsForDomain: vi.fn(() => []),
   isCacheFresh: vi.fn(async () => false),
+  notReadyResult: (error: string, reason: string) => ({ error, notReady: true, reason, remedy: 'openlore analyze' }),
 }));
 
 import {
+  resolveQualifiedSymbol,
   buildAdjacency,
   bfs,
   buildWeightedAdjacency,
@@ -488,20 +499,95 @@ describe('handleTraceExecutionPath', () => {
       makeNode({ id: 'c.ts::chargeCard', fanOut: 0 }),
     ];
     const edges = [
-      makeEdge('a.ts::processOrder', 'b.ts::applyDiscounts'),
-      makeEdge('b.ts::applyDiscounts', 'c.ts::chargeCard'),
+      { ...makeEdge('a.ts::processOrder', 'b.ts::applyDiscounts'), line: 12 },
+      { ...makeEdge('a.ts::processOrder', 'b.ts::applyDiscounts'), line: 18 },
+      { ...makeEdge('b.ts::applyDiscounts', 'c.ts::chargeCard'), line: 27 },
     ];
     vi.mocked(readCachedContext).mockResolvedValue({ callGraph: makeGraph(nodes, edges) } as never);
 
     const result = await handleTraceExecutionPath('/tmp/proj', 'processOrder', 'chargeCard') as {
       pathsFound: number;
       shortestPath: string;
-      paths: Array<{ hops: number; chain: string }>;
+      paths: Array<{ hops: number; chain: string; steps: Array<{ callsNext?: Array<{ file: string; line: number }> }> }>;
     };
 
     expect(result.pathsFound).toBe(1);
     expect(result.paths[0].hops).toBe(2);
     expect(result.paths[0].chain).toBe('processOrder → applyDiscounts → chargeCard');
+    expect(result.paths[0].steps[0].callsNext).toEqual([
+      expect.objectContaining({ file: 'a.ts', line: 12 }),
+      expect.objectContaining({ file: 'a.ts', line: 18 }),
+    ]);
+    expect(result.paths[0].steps[1].callsNext).toEqual([
+      expect.objectContaining({ file: 'b.ts', line: 27 }),
+    ]);
+    expect(result.paths[0].steps[2].callsNext).toBeUndefined();
+  });
+
+  it('answers fast when the target is out of reach in a wide, deep graph', async () => {
+    // Layers of 6 fully connected nodes, 20 deep: ~6^20 simple paths, none ending at the
+    // target. Before the distance bound this blocked the event loop for minutes.
+    const width = 6;
+    const depth = 20;
+    const id = (layer: number, i: number) => `l.ts::n${layer}_${i}`;
+    const nodes = [makeNode({ id: 'e.ts::entry' }), makeNode({ id: 't.ts::target' })];
+    const edges = [];
+    for (let layer = 0; layer < depth; layer++) {
+      for (let i = 0; i < width; i++) {
+        nodes.push(makeNode({ id: id(layer, i) }));
+        if (layer === 0) edges.push(makeEdge('e.ts::entry', id(0, i)));
+        else for (let j = 0; j < width; j++) edges.push(makeEdge(id(layer - 1, j), id(layer, i)));
+      }
+    }
+    // The target hangs off the last layer: reachable, but only past maxDepth.
+    edges.push(makeEdge(id(depth - 2, 0), 't.ts::target')); // 20 hops from entry
+    vi.mocked(readCachedContext).mockResolvedValue({ callGraph: makeGraph(nodes, edges) } as never);
+
+    const started = Date.now();
+    const result = await handleTraceExecutionPath('/tmp/proj', 'entry', 'target', 12) as { pathsFound: number };
+    expect(result.pathsFound).toBe(0);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    // Within depth it is still found.
+    const reachable = await handleTraceExecutionPath('/tmp/proj', 'entry', 'target', 20) as { pathsFound: number };
+    expect(reachable.pathsFound).toBeGreaterThan(0);
+  });
+
+  it('bounds parallel call-site evidence and reports truncation', async () => {
+    const nodes = [makeNode({ id: 'a.ts::A' }), makeNode({ id: 'b.ts::B' })];
+    const edges = Array.from({ length: 12 }, (_, index) => ({ ...makeEdge('a.ts::A', 'b.ts::B'), line: index + 1 }));
+    vi.mocked(readCachedContext).mockResolvedValue({ callGraph: makeGraph(nodes, edges) } as never);
+    const result = await handleTraceExecutionPath('/tmp/proj', 'A', 'B') as {
+      paths: Array<{ steps: Array<{ callsNext?: unknown[]; callsNextReceipt?: Record<string, number> }> }>;
+    };
+    expect(result.paths[0].steps[0].callsNext).toHaveLength(8);
+    expect(result.paths[0].steps[0].callsNextReceipt).toMatchObject({ returned: 8, totalAtLeast: 9, omittedAtLeast: 1, limit: 8, truncated: true });
+  });
+
+  it('selects the same deduplicated receipt under adversarial edge order', async () => {
+    const nodes = [makeNode({ id: 'a.ts::A' }), makeNode({ id: 'b.ts::B' })];
+    const duplicates = Array.from({ length: 20 }, () => ({ ...makeEdge('a.ts::A', 'b.ts::B'), line: 1 }));
+    const distinct = Array.from({ length: 11 }, (_, index) => ({ ...makeEdge('a.ts::A', 'b.ts::B'), line: index + 2 }));
+    const run = async (edges: CallEdge[]) => {
+      vi.mocked(readCachedContext).mockResolvedValueOnce({ callGraph: makeGraph(nodes, edges) } as never);
+      const result = await handleTraceExecutionPath('/tmp/proj', 'A', 'B') as {
+        paths: Array<{ steps: Array<{ callsNext?: Array<{ line: number }>; callsNextReceipt?: Record<string, number | boolean> }> }>;
+      };
+      return result.paths[0].steps[0];
+    };
+    const forward = await run([...duplicates, ...distinct]);
+    const reversed = await run([...distinct, ...duplicates].reverse());
+    expect(reversed).toEqual(forward);
+    expect(forward.callsNext?.map(item => item.line)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(forward.callsNextReceipt).toMatchObject({ totalAtLeast: 9, returned: 8, omittedAtLeast: 1, truncated: true });
+  });
+
+  it('does not guess a call-site line when the edge has none', async () => {
+    const nodes = [makeNode({ id: 'a.ts::A' }), makeNode({ id: 'b.ts::B' })];
+    vi.mocked(readCachedContext).mockResolvedValue({ callGraph: makeGraph(nodes, [makeEdge('a.ts::A', 'b.ts::B')]) } as never);
+    const result = await handleTraceExecutionPath('/tmp/proj', 'A', 'B') as {
+      paths: Array<{ steps: Array<{ callsNext?: unknown[] }> }>;
+    };
+    expect(result.paths[0].steps[0].callsNext).toBeUndefined();
   });
 
   it('returns multiple paths ordered by length (shortest first)', async () => {
@@ -552,11 +638,14 @@ describe('handleTraceExecutionPath', () => {
     const result = await handleTraceExecutionPath('/tmp/proj', 'main', 'area') as {
       pathsFound: number;
       shortestPath: string;
+      paths: Array<{ steps: Array<{ name: string; via?: string }> }>;
       confidenceBoundary: { complete: boolean };
     };
 
     expect(result.pathsFound).toBe(1);
-    expect(result.shortestPath).toBe('main → totalArea → area'); // reached the literal target
+    // Reached the literal target, and the synthesized hop names its rule (change: label-synthesized-hops).
+    expect(result.shortestPath).toBe('main → totalArea → area [via cha-name-only]');
+    expect(result.paths[0].steps.map(s => s.via)).toEqual([undefined, undefined, 'cha-name-only']);
     expect(result.confidenceBoundary.complete).toBe(false);      // leaned on a synthesized edge — disclosed
   });
 
@@ -630,13 +719,13 @@ const DEP_GRAPH_FIXTURE = JSON.stringify({
 
 describe('handleGetFileDependencies — direction branches', () => {
   afterEach(async () => {
-    const fs = await import('node:fs/promises');
-    vi.mocked(fs.readFile).mockRejectedValue(new Error('ENOENT'));
+    const { readDependencyGraphOrPartial } = await import('./artifact-cache.js');
+    vi.mocked(readDependencyGraphOrPartial).mockResolvedValue(null);
   });
 
   async function mockDepGraph() {
-    const fs = await import('node:fs/promises');
-    vi.mocked(fs.readFile).mockResolvedValue(DEP_GRAPH_FIXTURE as never);
+    const { readDependencyGraphOrPartial } = await import('./artifact-cache.js');
+    vi.mocked(readDependencyGraphOrPartial).mockResolvedValue(JSON.parse(DEP_GRAPH_FIXTURE) as never);
   }
 
   it('returns imports only when direction is "imports"', async () => {
@@ -669,10 +758,10 @@ describe('handleGetFileDependencies — direction branches', () => {
   });
 
   it.skipIf(sep === '\\')('prefers exact POSIX paths over the Windows-style query fallback', async () => {
-    const fs = await import('node:fs/promises');
+    const { readDependencyGraphOrPartial } = await import('./artifact-cache.js');
     const nested = 'src/a/b.ts';
     const literal = 'src/a\\b.ts';
-    vi.mocked(fs.readFile).mockResolvedValue(JSON.stringify({
+    vi.mocked(readDependencyGraphOrPartial).mockResolvedValue(({
       nodes: [nested, literal].map(id => ({ id, file: { path: id } })),
       edges: [{ source: literal, target: nested, importedNames: ['value'] }],
     }) as never);
@@ -693,15 +782,16 @@ describe('handleGetFileDependencies — direction branches', () => {
 
   it('returns the friendly error (not a TypeError) on a valid-but-partial graph artifact', async () => {
     // {} parses fine but has no nodes array — must not crash on graph.nodes.find().
-    const fs = await import('node:fs/promises');
-    vi.mocked(fs.readFile).mockResolvedValue('{}' as never);
+    // A valid-but-partial artifact is rejected by the shared reader, which returns null.
+    const { readDependencyGraphOrPartial } = await import('./artifact-cache.js');
+    vi.mocked(readDependencyGraphOrPartial).mockResolvedValue(null);
     const result = await handleGetFileDependencies('/proj', 'src/a.ts') as { error: string };
     expect(result.error).toContain('No dependency graph found');
   });
 
   it('does not throw on a node missing its file field', async () => {
-    const fs = await import('node:fs/promises');
-    vi.mocked(fs.readFile).mockResolvedValue(JSON.stringify({
+    const { readDependencyGraphOrPartial } = await import('./artifact-cache.js');
+    vi.mocked(readDependencyGraphOrPartial).mockResolvedValue(({
       nodes: [{ id: 'n1' }, { id: 'n2', file: { path: 'src/b.ts', absolutePath: '/proj/src/b.ts' } }],
       edges: [],
     }) as never);
@@ -729,8 +819,8 @@ describe('handleGetSubgraph — edgeStore fast path', () => {
       makeNode({ id: 'src/c.ts::leaf',   fanOut: 0 }),
     ]);
     store.insertEdges([
-      makeEdge('src/a.ts::entry',  'src/b.ts::middle'),
-      makeEdge('src/b.ts::middle', 'src/c.ts::leaf'),
+      { ...makeEdge('src/a.ts::entry',  'src/b.ts::middle'), line: 11 },
+      { ...makeEdge('src/b.ts::middle', 'src/c.ts::leaf'), line: 22 },
     ]);
   });
 
@@ -747,6 +837,9 @@ describe('handleGetSubgraph — edgeStore fast path', () => {
     expect(nodes.map(n => n.name)).toContain('entry');
     expect(nodes.map(n => n.name)).toContain('middle');
     expect(nodes.map(n => n.name)).toContain('leaf');
+    expect((result.indexStaleness as { staleFiles: string[] }).staleFiles).toEqual([
+      'src/a.ts', 'src/b.ts', 'src/c.ts',
+    ]);
   });
 
   it('subgraph edges connect visited nodes correctly', async () => {
@@ -800,8 +893,8 @@ describe('handleAnalyzeImpact — edgeStore fast path', () => {
       makeNode({ id: 'src/c.ts::leaf',   fanIn: 1, fanOut: 0 }),
     ]);
     store.insertEdges([
-      makeEdge('src/a.ts::entry',  'src/b.ts::middle'),
-      makeEdge('src/b.ts::middle', 'src/c.ts::leaf'),
+      { ...makeEdge('src/a.ts::entry',  'src/b.ts::middle'), line: 11 },
+      { ...makeEdge('src/b.ts::middle', 'src/c.ts::leaf'), line: 22 },
     ]);
   });
 
@@ -817,6 +910,13 @@ describe('handleAnalyzeImpact — edgeStore fast path', () => {
     const blast = result.blastRadius as { total: number; downstream: number; upstream: number };
     expect(blast.downstream).toBe(2); // middle + leaf
     expect(blast.upstream).toBe(0);   // nothing calls entry
+    const chain = result.downstreamCriticalPath as Array<{ name: string; callSites?: Array<{ file: string; line: number }> }>;
+    expect(chain.find(node => node.name === 'middle')?.callSites).toEqual([
+      expect.objectContaining({ file: 'src/a.ts', line: 11 }),
+    ]);
+    expect(chain.find(node => node.name === 'leaf')?.callSites).toEqual([
+      expect.objectContaining({ file: 'src/b.ts', line: 22 }),
+    ]);
   });
 
   it('computes upstream chain for a leaf node', async () => {
@@ -825,12 +925,128 @@ describe('handleAnalyzeImpact — edgeStore fast path', () => {
 
     const blast = result.blastRadius as { total: number; upstream: number };
     expect(blast.upstream).toBe(2); // middle + entry call into leaf
+    const chain = result.upstreamChain as Array<{ name: string; callSites?: Array<{ file: string; line: number }> }>;
+    expect(chain.find(node => node.name === 'middle')?.callSites).toEqual([
+      expect.objectContaining({ file: 'src/b.ts', line: 22 }),
+    ]);
+  });
+
+  it('preserves call sites from every shortest-depth parent', async () => {
+    store.insertNodes([makeNode({ id: 'src/b.ts::other', fanIn: 1, fanOut: 1 })]);
+    store.insertEdges([
+      { ...makeEdge('src/a.ts::entry', 'src/b.ts::other'), line: 12 },
+      { ...makeEdge('src/b.ts::other', 'src/c.ts::leaf'), line: 22 },
+    ]);
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ edgeStore: store } as never);
+    const result = await handleAnalyzeImpact(dir, 'entry', 2) as Record<string, unknown>;
+    const chain = result.downstreamCriticalPath as Array<{ name: string; callSites?: Array<{ file: string; line: number }> }>;
+    expect(chain.find(node => node.name === 'leaf')?.callSites).toEqual([
+      expect.objectContaining({ callerId: 'src/b.ts::middle', file: 'src/b.ts', line: 22 }),
+      expect.objectContaining({ callerId: 'src/b.ts::other', file: 'src/b.ts', line: 22 }),
+    ]);
+    expect(chain.find(node => node.name === 'leaf')).toMatchObject({
+      callSitesReceipt: { returned: 2, total: 2, omitted: 0, truncated: false },
+    });
+  });
+
+  it('bounds call-site evidence across the entire impact response deterministically', async () => {
+    const nodes = Array.from({ length: 140 }, (_, index) =>
+      makeNode({ id: `src/generated-${String(index).padStart(3, '0')}.ts::target${index}` }));
+    store.insertNodes(nodes);
+    store.insertEdges(nodes.map((node, index) => ({
+      ...makeEdge('src/a.ts::entry', node.id),
+      line: index + 100,
+    })));
+
+    vi.mocked(readCachedContext).mockResolvedValue({ edgeStore: store } as never);
+    const first = await handleAnalyzeImpact(dir, 'entry', 1) as Record<string, unknown>;
+    const second = await handleAnalyzeImpact(dir, 'entry', 1) as Record<string, unknown>;
+    const chain = first.downstreamCriticalPath as Array<{ callSites?: unknown[] }>;
+
+    expect(chain.filter(node => node.callSites?.length).length).toBe(128);
+    expect(first.callSiteEvidenceReceipt).toEqual({
+      eligibleEntries: 141,
+      returnedEntries: 128,
+      omittedEntries: 13,
+      limit: 128,
+      truncated: true,
+    });
+    expect(second).toEqual(first);
   });
 
   it('returns riskLevel field', async () => {
     vi.mocked(readCachedContext).mockResolvedValueOnce({ edgeStore: store } as never);
     const result = await handleAnalyzeImpact(dir, 'middle', 2) as Record<string, unknown>;
     expect(['low', 'medium', 'high', 'critical']).toContain(result.riskLevel);
+  });
+
+  // Ambiguity disclosure (change: harden-call-resolution-ambiguity): a site whose caller is
+  // in the impact set means downstream is under-counted; the blast radius is a lower bound.
+  it('surfaces unresolved-ambiguous call sites touching the impact set', async () => {
+    vi.mocked(readCachedContext).mockResolvedValueOnce({
+      edgeStore: store,
+      callGraph: {
+        ambiguousSites: [
+          { callerId: 'src/a.ts::entry', calleeName: 'run', line: 3, strategy: 'name_only', candidateIds: ['x.ts::run', 'y.ts::run'], candidateCount: 2 },
+        ],
+      },
+    } as never);
+    const result = await handleAnalyzeImpact(dir, 'entry', 2) as {
+      ambiguousCallSites?: { count: number; sample: Array<{ caller: string; callee: string; strategy: string; candidates: number }> };
+    };
+    expect(result.ambiguousCallSites?.count).toBe(1);
+    expect(result.ambiguousCallSites?.sample[0]).toMatchObject({ caller: 'entry', callee: 'run', strategy: 'name_only', candidates: 2 });
+  });
+
+  it('names a module-code caller in the ambiguity sample as module code (change: record-every-call-site)', async () => {
+    store.insertNodes([makeNode({ id: 'src/m.ts::<module>', name: '<module>', filePath: 'src/m.ts', isModule: true })]);
+    vi.mocked(readCachedContext).mockResolvedValueOnce({
+      edgeStore: store,
+      callGraph: {
+        ambiguousSites: [
+          { callerId: 'src/m.ts::<module>', calleeName: 'entry', line: 2, strategy: 'name_only', candidateIds: ['src/a.ts::entry', 'y.ts::entry'], candidateCount: 2 },
+        ],
+      },
+    } as never);
+    const result = await handleAnalyzeImpact(dir, 'entry', 2) as { ambiguousCallSites?: { sample: Array<{ caller: string }> } };
+    expect(result.ambiguousCallSites?.sample[0]?.caller).toBe('module code in src/m.ts');
+  });
+
+  // change: shrink-receiver-resolution-boundary. A chained intra-object site carries the bare
+  // `this` as its receiver plus the field separately. Rendering only the bare token names a call
+  // site the source does not contain — a fabricated structural claim on a governance surface.
+  it('renders a chained intra-object site with its field, not the bare receiver token', async () => {
+    vi.mocked(readCachedContext).mockResolvedValueOnce({
+      edgeStore: store,
+      callGraph: {
+        ambiguousSites: [
+          {
+            callerId: 'src/a.ts::entry', calleeName: 'save', calleeObject: 'this', receiverField: 'repo',
+            line: 4, strategy: 'receiver_inferred', candidateIds: ['x.ts::Repo.save', 'y.ts::Repo.save'], candidateCount: 2,
+          },
+        ],
+      },
+    } as never);
+    const result = await handleAnalyzeImpact(dir, 'entry', 2) as {
+      ambiguousCallSites?: { sample: Array<{ callee: string; strategy: string }> };
+    };
+    expect(result.ambiguousCallSites?.sample[0]).toMatchObject({
+      callee: 'this.repo.save',
+      strategy: 'receiver_inferred',
+    });
+  });
+
+  it('omits the ambiguous block when no ambiguous site touches the impact set', async () => {
+    vi.mocked(readCachedContext).mockResolvedValueOnce({
+      edgeStore: store,
+      callGraph: {
+        ambiguousSites: [
+          { callerId: 'unrelated.ts::other', calleeName: 'run', line: 3, strategy: 'name_only', candidateIds: ['x.ts::run', 'y.ts::run'], candidateCount: 2 },
+        ],
+      },
+    } as never);
+    const result = await handleAnalyzeImpact(dir, 'entry', 2) as { ambiguousCallSites?: unknown };
+    expect(result.ambiguousCallSites).toBeUndefined();
   });
 
   // Regression: `symbol` is required by the MCP inputSchema, but dispatchTool enforces
@@ -1012,6 +1228,18 @@ describe('handleTraceExecutionPath — value-level opt-in', () => {
     const r = await handleTraceExecutionPath(dir, 'unused', 'used', 5, 10, false, true, 'x') as { valueLevel: { applied: boolean } };
     expect(r.valueLevel.applied).toBe(false);
   });
+
+  it('does not let a synthesized data-dependent edge admit an unrelated strict edge', async () => {
+    const target = makeNode({ id: 'p.ts::parallel', fanIn: 2 });
+    const synthesized = { callerId: 'a.ts::entry', calleeId: target.id, calleeName: 'parallel', confidence: 'synthesized' as const, synthesizedBy: 'callback', line: 3 };
+    const direct = { callerId: 'a.ts::entry', calleeId: target.id, calleeName: 'parallel', confidence: 'import' as const, line: 4 };
+    store.insertNodes([target]);
+    store.insertEdges([synthesized, direct]);
+    cg = makeGraph([...cg.nodes, target], [...cg.edges, synthesized, direct]);
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ callGraph: cg, edgeStore: store } as never);
+    const result = await handleTraceExecutionPath(dir, 'entry', 'parallel', 5, 10, true, true, 'a') as { pathsFound: number };
+    expect(result.pathsFound).toBe(0);
+  });
 });
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1107,7 +1335,7 @@ describe('governing decisions — analyze_impact & get_subgraph', () => {
   it('analyze_impact returns the governing decision as a typed neighbor (not a code node)', async () => {
     vi.mocked(readCachedContext).mockResolvedValueOnce({ edgeStore: store } as never);
     const result = await handleAnalyzeImpact(dir, 'entry', 2) as {
-      governingDecisions?: Array<{ nodeType: string; id: string; governs: string[] }>;
+      governingDecisions?: Array<{ nodeType: string; id: string; governs: string[]; provenance: string }>;
       upstreamChain: unknown[];
     };
     expect(result.governingDecisions).toBeDefined();
@@ -1116,6 +1344,7 @@ describe('governing decisions — analyze_impact & get_subgraph', () => {
       nodeType: 'decision',
       id: 'c6d1ad07',
       governs: ['src/a.ts'],
+      provenance: 'local-unreviewed',
     });
   });
 
@@ -1194,6 +1423,31 @@ describe('cross-domain impact — analyze_impact', () => {
     expect(result.upstreamChain.map(n => n.name)).toContain('deployBucket');
     // The resource's neighbors here are all code → no infra crossDomain bucket.
     expect(result.crossDomain).toBeUndefined();
+  });
+
+  it('surfaces a declared operation as a typed contract neighbor, never as code', async () => {
+    store.clearAll();
+    store.insertNodes([
+      makeNode({ id: 'src/handlers.ts::getOrder', fanOut: 0 }),
+      makeNode({ id: 'openapi.yaml::GET /v1/orders/{id}', language: 'OpenAPI', startLine: 7 }),
+    ]);
+    store.insertEdges([{
+      callerId: 'src/handlers.ts::getOrder', calleeId: 'openapi.yaml::GET /v1/orders/{id}',
+      calleeName: 'GET /v1/orders/{id}', confidence: 'import', kind: 'implements_endpoint',
+    }]);
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ edgeStore: store } as never);
+    const result = await handleAnalyzeImpact(dir, 'getOrder', 2) as {
+      crossDomain?: { reachesContract?: boolean; operations?: Array<{ nodeType: string; name: string; format: string; direction: string; line?: number }> };
+      downstreamCriticalPath: Array<{ name: string }>;
+      blastRadius: { contract?: number };
+    };
+    expect(result.crossDomain?.reachesContract).toBe(true);
+    expect(result.crossDomain?.operations).toEqual([
+      { nodeType: 'contract', name: 'GET /v1/orders/{id}', file: 'openapi.yaml', format: 'OpenAPI', direction: 'downstream', depth: 1, line: 7 },
+    ]);
+    expect(result.blastRadius.contract).toBe(1);
+    // A specification line range is not a function the agent can edit or test.
+    expect(result.downstreamCriticalPath.map(n => n.name)).not.toContain('GET /v1/orders/{id}');
   });
 
   it('omits crossDomain entirely for a pure-code impact', async () => {
@@ -1354,6 +1608,8 @@ describe('confidenceBoundary wiring — handleAnalyzeImpact', () => {
 
   it('reports complete with an all-direct impact neighborhood', async () => {
     dir = mkdtempSync(join(tmpdir(), 'cb-impact-'));
+    // A repository, so the search for uses outside the graph completes (fix-unproven-absence-verdicts).
+    execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
     store = EdgeStore.open(join(dir, 'call-graph.db'));
     store.insertNodes([makeNode({ id: 'src/a.ts::entry', fanOut: 1 }), makeNode({ id: 'src/b.ts::leaf', fanIn: 1 })]);
     store.insertEdges([makeEdge('src/a.ts::entry', 'src/b.ts::leaf')]);
@@ -1406,5 +1662,124 @@ describe('confidenceBoundary wiring — handleTraceExecutionPath', () => {
     const r = await handleTraceExecutionPath('/tmp/proj', 'x', 'y') as { pathsFound: number; confidenceBoundary: Boundary };
     expect(r.pathsFound).toBe(0);
     expect(r.confidenceBoundary.complete).toBe(true); // empty basis, current index
+  });
+});
+
+describe('leaf and low-risk lists hold code only (change: add-contract-graph-projection)', () => {
+  it('a projected declaration is neither a leaf nor a refactor candidate, and its binding is not a call', async () => {
+    const nodes = [
+      makeNode({ id: 'srv/main.go::orderServer.GetOrder', fanIn: 0, fanOut: 0 }),
+      makeNode({ id: 'orders.proto::/orders.v1.OrderService/GetOrder', language: 'Protobuf', fanIn: 0, fanOut: 0 }),
+      makeNode({ id: 'orders.proto::orders.v1.Order', language: 'Protobuf', fanIn: 0, fanOut: 0 }),
+    ];
+    const edges = [{ ...makeEdge('srv/main.go::orderServer.GetOrder', 'orders.proto::/orders.v1.OrderService/GetOrder'), kind: 'implements_endpoint' as const }];
+    vi.mocked(readCachedContext).mockResolvedValue({ callGraph: makeGraph(nodes, edges) } as never);
+    const leaves = await handleGetLeafFunctions('/tmp/proj') as { leaves: Array<{ language: string; file: string }> };
+    expect(leaves.leaves.map(l => l.file)).toEqual(['srv/main.go']);
+    const low = await handleGetLowRiskRefactorCandidates('/tmp/proj') as { candidates: Array<{ language: string }> };
+    expect(low.candidates.map(c => c.language)).not.toContain('Protobuf');
+  });
+});
+
+describe('resolveQualifiedSymbol', () => {
+  // `Class.method` is how the generated digest prints a hub (`EdgeStore.open`); get_subgraph and
+  // analyze_impact answered it "No function matching", and a bare `open` matched every `open`.
+  const n = (filePath: string, name: string, className?: string, extra: Partial<FunctionNode> = {}): FunctionNode => ({
+    id: `${filePath}::${className ? `${className}.` : ''}${name}`, name, filePath, className,
+    isAsync: false, language: 'TypeScript', startIndex: 0, endIndex: 1, fanIn: 0, fanOut: 0, ...extra,
+  });
+  const nodes = [
+    n('src/store.ts', 'open', 'EdgeStore'),
+    n('src/spill.ts', 'open', 'Spill'),
+    n('src/util.ts', 'open'),
+    n('infra/main.tf', 'aws_s3_bucket.logs'),
+  ];
+  const byName = (name: string) => nodes.filter(x => x.name === name);
+  const byId = (id: string) => nodes.find(x => x.id === id);
+  const ids = (q: string) => resolveQualifiedSymbol(q, byName, byId)?.map(x => x.id) ?? null;
+
+  it('resolves Class.method, name::path, Class.method::path and a node id', () => {
+    expect(ids('EdgeStore.open')).toEqual(['src/store.ts::EdgeStore.open']);
+    expect(ids('open::src/util.ts')).toEqual(['src/util.ts::open']);
+    expect(ids('Spill.open::spill.ts')).toEqual(['src/spill.ts::Spill.open']);
+    expect(ids('src/store.ts::EdgeStore.open')).toEqual(['src/store.ts::EdgeStore.open']);
+  });
+
+  it('leaves a plain name, and a dotted name with no Class.method reading, to the caller', () => {
+    expect(ids('open')).toBeNull();
+    expect(ids('aws_s3_bucket.logs')).toBeNull();
+    expect(ids('open::src/missing.ts')).toEqual([]);
+  });
+});
+
+describe('handleAnalyzeImpact — a second source when no caller is found (change: fix-unproven-absence-verdicts)', () => {
+  let dir: string;
+  let store: EdgeStore;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'impact-absence-'));
+    execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+    store = EdgeStore.open(join(dir, 'call-graph.db'));
+  });
+  afterEach(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  type Impact = { riskLevel: string; recommendedStrategy: { approach: string; rationale: string }; confidenceBoundary: Boundary };
+
+  it('withdraws "refactor freely" and the low risk level when uses exist outside the graph', async () => {
+    const decl = 'const helper = (s: string) => s;';
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'src/rules.ts'), `${decl}\nexport const RULES = [helper('a'), helper('b')];\n`);
+    store.insertNodes([makeNode({ id: 'src/rules.ts::helper', startIndex: 0, endIndex: decl.length })]);
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ edgeStore: store } as never);
+    const r = await handleAnalyzeImpact(dir, 'helper', 2) as Impact;
+    expect(r.confidenceBoundary.complete).toBe(false);
+    expect(r.confidenceBoundary.knownUnknowable).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'unexplained-uses', count: 2 })]));
+    expect(r.riskLevel).toBe('unassessed');
+    expect(r.recommendedStrategy.approach).not.toMatch(/freely/);
+    expect(r.recommendedStrategy.rationale).toContain('src/rules.ts:2');
+  });
+
+  it('keeps the low risk level and a complete answer when the name is truly unused', async () => {
+    const decl = 'export function lonely() { return 1; }';
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'src/lonely.ts'), `${decl}\n`);
+    store.insertNodes([makeNode({ id: 'src/lonely.ts::lonely', startIndex: 0, endIndex: decl.length })]);
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ edgeStore: store } as never);
+    const r = await handleAnalyzeImpact(dir, 'lonely', 2) as Impact;
+    expect(r.confidenceBoundary.complete).toBe(true);
+    expect(r.riskLevel).toBe('low');
+  });
+
+  it('checks each seed of a shared name on its own callers', async () => {
+    // Two functions named parse: one has a caller, the other is called only from a module-level table.
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    const bText = 'export function parse(n: number) { return n; }\nexport const TABLE = [parse(1), parse(2)];\n';
+    writeFileSync(join(dir, 'src/b.ts'), bText);
+    writeFileSync(join(dir, 'src/a.ts'), 'export function parse() { return 0; }\nexport function main() { return parse(); }\n');
+    store.insertNodes([
+      makeNode({ id: 'src/a.ts::parse', fanIn: 1 }),
+      makeNode({ id: 'src/a.ts::main', fanOut: 1 }),
+      makeNode({ id: 'src/b.ts::parse', startIndex: 0, endIndex: bText.indexOf('\n') }),
+    ]);
+    store.insertEdges([{ ...makeEdge('src/a.ts::main', 'src/a.ts::parse'), line: 2 }]);
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ edgeStore: store } as never);
+    const r = await handleAnalyzeImpact(dir, 'parse', 2) as { matches?: Array<{ file: string; riskLevel: string }>; confidenceBoundary: Boundary };
+    const b = r.matches?.find(m => m.file === 'src/b.ts');
+    expect(b?.riskLevel).toBe('unassessed');
+    expect(r.confidenceBoundary.complete).toBe(false);
+  });
+
+  it('is incomplete when the repository cannot be searched', async () => {
+    const plain = mkdtempSync(join(tmpdir(), 'impact-nogit-'));
+    const s2 = EdgeStore.open(join(plain, 'call-graph.db'));
+    try {
+      s2.insertNodes([makeNode({ id: 'src/x.ts::solo' })]);
+      vi.mocked(readCachedContext).mockResolvedValueOnce({ edgeStore: s2 } as never);
+      const r = await handleAnalyzeImpact(plain, 'solo', 2) as Impact;
+      expect(r.confidenceBoundary.complete).toBe(false);
+      expect(r.riskLevel).toBe('unassessed');
+    } finally {
+      s2.close();
+      rmSync(plain, { recursive: true, force: true });
+    }
   });
 });

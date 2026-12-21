@@ -12,17 +12,33 @@
  *   npm run bench:agent -- --dry-run                 # validate the pipeline, $0, no agent calls
  *   npm run bench:agent -- --dry-run --verify-oracle # also grep each clone to confirm expected answers
  *   npm run bench:agent -- --runs 4 --model sonnet   # the real, paid run (needs agent auth)
+ *   npm run bench:agent -- --suite edits --dry-run   # paired edit tasks on the committed fixture, $0
+ *   npm run bench:agent -- --suite edits --live --out <name>   # the paid edit runs; a maintainer starts them by hand
+ *
+ * Isolation (change: gate-releases-on-agent-outcomes, task 2.1). Every session gets an environment
+ * built from an allowlist, an empty home, and a `PATH` with `node`, `git` and the client only. The
+ * arm WITH OpenLore gets no added system prompt. The baseline has its own clone with no `.openlore`
+ * index, and the run stops when an OpenLore hook, skill, plugin, guidance line or command could
+ * reach it, or when its session events show one. The edit suite lives in `src/bench/agent-outcomes`.
  *
  * Scope contract (Spec 14): pure addition. No runtime/library/API change; the
  * existing benches and their npm entry points are unmodified.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { REPOS, TASKS, type PinnedRepo, type BenchTask, type RepoTier } from './bench-agent.tasks.js';
+import { BENCH_AGENT_CORPUS, REPOS, TASKS, type PinnedRepo, type BenchTask, type RepoTier } from './bench-agent.tasks.js';
 import { parseAgentOutput, analyzeAgentTranscript } from '../src/bench/transcript-metrics.js';
+import {
+  assertPinnedAnalysis,
+  markPinnedAnalysis,
+  verifyPinnedRepository,
+} from '../src/bench/pinned-repository.js';
+import { checkDisk, checkSession, parseEvents } from '../src/bench/agent-outcomes/isolation.js';
+import { createLayout, ensurePrivateDirectory, removeLayout, resolveProgram, type Programs } from '../src/bench/agent-outcomes/run.js';
+import { correctStoredResult, runEditSuite, summarize as summarizeOutcomes } from '../src/bench/agent-outcomes/suite.js';
 
 // ── CLI args ────────────────────────────────────────────────────────────────
 interface Opts {
@@ -38,7 +54,9 @@ interface Opts {
   skipSetup: boolean;
   withFullTools: boolean;   // WITH exposes all ~60 tools instead of a lean preset
   withPreset: string;       // lean tool preset for the WITH arm (default: navigation)
-  leanOrient: boolean;      // instruct the WITH arm to call orient with lean:true (Spec 27)
+  resultsJson?: string;     // also emit machine-readable per-task cells to this path (for orchestrators)
+  artifactsDirectory?: string; // persist raw stream-json trajectories for deterministic replay
+  withOnly: boolean;        // skip the WITHOUT baseline arm (preset-vs-preset orchestration reruns the WITH arm)
 }
 
 function parseArgs(argv: string[]): Opts {
@@ -57,13 +75,15 @@ function parseArgs(argv: string[]): Opts {
     model: get('--model') ?? 'sonnet',
     repos: list('--repos'),
     tasks: list('--tasks'),
-    work: get('--work') ?? join(tmpdir(), 'openlore-bench-agent'),
+    work: get('--work') ?? '',
     out: get('--out') ?? join(process.cwd(), 'docs', 'AGENT-BENCHMARKS.md'),
     maxBudgetUsd: parseFloat(get('--max-budget-usd') ?? '2'),
     skipSetup: argv.includes('--skip-setup'),
     withFullTools: argv.includes('--with-full-tools'),
     withPreset: get('--with-preset') ?? 'navigation',
-    leanOrient: argv.includes('--lean-orient'),
+    resultsJson: get('--results-json'),
+    artifactsDirectory: get('--artifacts-dir'),
+    withOnly: argv.includes('--with-only'),
   };
 }
 
@@ -89,6 +109,9 @@ interface Metrics {
   fileReadOps?: number;     // source re-reads (Read/Grep/cat…) — what a certificate lets the agent skip
   fileReadTokens?: number;  // tokens those reads loaded into the model — the re-derivation cost
   certifiedFacts?: number;  // verified-current certificates openlore returned (WITH arm only)
+  rawArtifact?: string;
+  steps?: number;
+  tokenCost?: number;
 }
 
 type Condition = 'without' | 'with';
@@ -98,31 +121,44 @@ type Condition = 'without' | 'with';
 const AUTOGEN_MARKER = '<!-- BENCH-AGENT:AUTOGEN BELOW — regenerated each run; edit findings ABOVE this line -->';
 
 // ── Repo setup (clone @ pinned SHA, analyze for the WITH index) ──────────────
-function sh(cmd: string, args: string[], cwd?: string): string {
-  return execFileSync(cmd, args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
+function sh(cmd: string, args: string[], cwd?: string, env?: NodeJS.ProcessEnv, timeout?: number): string {
+  return execFileSync(cmd, args, { cwd, env, timeout, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
 }
 
-function ensureRepo(repo: PinnedRepo, work: string): string {
-  const dir = join(work, repo.id);
+/** One session may run this long before it is stopped. */
+const SESSION_TIMEOUT_MS = 15 * 60_000;
+/** The baseline's own clone: it never holds the `.openlore` index the arm WITH OpenLore reads. */
+const BASELINE_SUFFIX = '--baseline';
+
+function ensureRepo(repo: PinnedRepo, work: string, suffix = ''): string {
+  const dir = join(work, repo.id + suffix);
   if (!existsSync(join(dir, '.git'))) {
     mkdirSync(dir, { recursive: true });
     sh('git', ['init', '-q'], dir);
     sh('git', ['remote', 'add', 'origin', repo.url], dir);
   }
+  if (sh('git', ['status', '--porcelain', '--untracked-files=no'], dir).trim()) {
+    throw new Error(`Pinned benchmark repository has tracked modifications: ${repo.id}`);
+  }
   // Fetch only the pinned commit's history shallowly, then check it out.
   sh('git', ['fetch', '-q', '--depth', '1', 'origin', repo.sha], dir);
-  sh('git', ['checkout', '-q', repo.sha], dir);
+  sh('git', ['checkout', '-q', '--detach', repo.sha], dir);
+  verifyPinnedRepository(repo, dir);
   return dir;
 }
 
-function ensureAnalyzed(repoDir: string): void {
-  if (existsSync(join(repoDir, '.openlore', 'analysis', 'llm-context.json'))) return;
+function ensureAnalyzed(repo: PinnedRepo, repoDir: string, reuseOnly: boolean): void {
+  if (reuseOnly) {
+    assertPinnedAnalysis(repo, repoDir);
+    return;
+  }
   // `analyze` requires an .openlore/config.json — `init` creates it (idempotent).
   if (!existsSync(join(repoDir, '.openlore', 'config.json'))) {
-    sh('openlore', ['init'], repoDir);
+    sh(process.execPath, [localCli(), 'init'], repoDir);
   }
   // Deterministic, no LLM, no network: BM25/structural index only.
-  sh('openlore', ['analyze', '--no-embed'], repoDir);
+  sh(process.execPath, [localCli(), 'analyze', '--no-embed', '--force'], repoDir);
+  markPinnedAnalysis(repo, repoDir);
 }
 
 /**
@@ -190,7 +226,7 @@ function score(task: BenchTask, answer: string): boolean {
   return task.expect.mustInclude.every((s) => a.includes(s.toLowerCase()));
 }
 
-function runAgent(task: BenchTask, repoDir: string, condition: Condition, opts: Opts, configs: { openlore: string; empty: string }, runIdx: number): Metrics {
+function runAgent(task: BenchTask, repoDir: string, condition: Condition, opts: Opts, configs: { openlore: string; empty: string }, runIdx: number, programs?: Programs): Metrics {
   if (opts.dryRun) {
     // MOCK: exercise the scoring + aggregation pipeline at $0, no agent call.
     // WITH gets a fuller answer (includes the expected substrings) and fewer
@@ -220,6 +256,8 @@ function runAgent(task: BenchTask, repoDir: string, condition: Condition, opts: 
       answer,
       correct: score(task, answer),
       ...reread,
+      steps: withCond ? 1 : 0,
+      tokenCost: withCond ? 34300 + base * 610 : 20900 + base * 630,
     };
   }
 
@@ -243,39 +281,63 @@ function runAgent(task: BenchTask, repoDir: string, condition: Condition, opts: 
     // globally-registered openlore can't leak into the WITHOUT baseline.
     '--strict-mcp-config',
     '--mcp-config', condition === 'with' ? configs.openlore : configs.empty,
+    // The home is the run's own empty one, so `user` loads nothing; the clone's project and local
+    // settings are not loaded in either arm. The arms differ in the MCP config only.
+    '--setting-sources', 'user',
+    '--include-hook-events',
   ];
-  if (condition === 'with') {
-    // WITH = openlore AS INSTALLED: the shipped orient skill instructs the agent
-    // to call orient() before reading files. Without this the agent may ignore
-    // the tools and grep anyway (paying the MCP overhead for nothing), which
-    // tests "tools present" rather than the actual product claim. This is a
-    // faithful, minimal mirror of skills/openlore-orient/SKILL.md — not a nudge
-    // beyond what a real openlore install gives the agent.
-    args.push('--append-system-prompt',
-      'This project uses OpenLore for architectural memory. BEFORE reading source ' +
-      'files, call the openlore `orient` tool (mcp__openlore__orient) with your task' +
-      (opts.leanOrient ? ' and pass `lean: true` (this is a shallow lookup)' : '') + ' — ' +
-      'it returns the relevant functions, their callers, matching specs, and insertion ' +
-      'points in one call. If you are reading source files without having called orient ' +
-      'first, you are probably wasting tokens.');
-  }
-
+  if (!programs) throw new Error('A live run needs the real node, git and client programs.');
+  // No arm gets an added system prompt: the arm WITH OpenLore has its tools and nothing more.
+  const layout = createLayout(programs);
   const t0 = Date.now();
   let raw: string;
   try {
-    raw = sh('claude', args, repoDir);
-  } catch (err) {
-    const e = err as { stdout?: Buffer | string; message?: string };
-    const out = e.stdout ? e.stdout.toString() : '';
-    if (!out) {
-      return { freshInputTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: 0, numTurns: 0, durationMs: Date.now() - t0, answer: '', correct: false, error: e.message ?? 'agent failed' };
+    if (condition === 'without') checkDisk({ arm: 'without', cloneDir: repoDir, homeDir: layout.homeDir, env: layout.env, scope: 'openlore' });
+    try {
+      raw = sh(join(layout.binDir, 'claude'), args, repoDir, layout.env, SESSION_TIMEOUT_MS);
+    } catch (err) {
+      const e = err as { stdout?: Buffer | string };
+      raw = e.stdout ? e.stdout.toString() : ''; // some non-zero exits still emit the result json
     }
-    raw = out; // some non-zero exits still emit the result json
+  } finally {
+    removeLayout(layout);
   }
-
   const { transcript, result } = parseAgentOutput(raw);
+  if (condition === 'without') {
+    // Stops the suite when the baseline's own events show an OpenLore item, or (for a run that
+    // has a result) cannot show there is none.
+    const { events } = parseEvents(raw);
+    if (result || events.some((e) => e.type === 'system' && e.subtype === 'init')) checkSession('without', events, transcript.toolUses);
+  }
+  let rawArtifact: string | undefined;
+  if (opts.artifactsDirectory) {
+    const artifactPath = join(
+      opts.artifactsDirectory,
+      opts.model,
+      opts.withPreset,
+      task.repo,
+      task.id,
+      `${condition}-${runIdx + 1}.jsonl`,
+    );
+    mkdirSync(dirname(artifactPath), { recursive: true });
+    writeFileSync(artifactPath, raw, 'utf8');
+    rawArtifact = relative(process.cwd(), artifactPath);
+  }
   if (!result) {
-    return { freshInputTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: 0, numTurns: 0, durationMs: Date.now() - t0, answer: '', correct: false, error: 'no result event in agent output' };
+    return {
+      freshInputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      costUsd: 0,
+      numTurns: 0,
+      durationMs: Date.now() - t0,
+      answer: '',
+      correct: false,
+      error: 'no result event in agent output',
+      rawArtifact,
+      steps: transcript.toolUses.length,
+      tokenCost: 0,
+    };
   }
   const reread = analyzeAgentTranscript(transcript);
   return {
@@ -291,6 +353,9 @@ function runAgent(task: BenchTask, repoDir: string, condition: Condition, opts: 
     fileReadTokens: reread.fileReadTokens,
     // openlore certificates exist only in the WITH arm; the WITHOUT transcript has none.
     certifiedFacts: condition === 'with' ? reread.certifiedFacts : 0,
+    rawArtifact,
+    steps: transcript.toolUses.length,
+    tokenCost: result.freshInputTokens + result.cacheReadTokens + result.outputTokens,
   };
 }
 
@@ -305,7 +370,7 @@ const median = (xs: number[]): number => {
 interface Cell {
   costUsd: number; costMin: number; costMax: number;   // bottom line + variance
   freshInputTokens: number; cacheReadTokens: number; outputTokens: number;
-  numTurns: number; durationMs: number; correctRate: number; n: number;
+  numTurns: number; durationMs: number; correctRate: number; n: number; failures: number;
   // Re-read economy medians — undefined when no run produced transcript data.
   fileReadOps?: number; fileReadTokens?: number; certifiedFacts?: number;
 }
@@ -327,6 +392,7 @@ function summarize(runs: Metrics[]): Cell {
     durationMs: median(runs.map((r) => r.durationMs)),
     correctRate: runs.length ? runs.filter((r) => r.correct).length / runs.length : 0,
     n: runs.length,
+    failures: runs.filter((r) => r.error !== undefined).length,
     fileReadOps: medianDefined(runs.map((r) => r.fileReadOps)),
     fileReadTokens: medianDefined(runs.map((r) => r.fileReadTokens)),
     certifiedFacts: medianDefined(runs.map((r) => r.certifiedFacts)),
@@ -352,8 +418,8 @@ function renderReport(
   L.push('### Methodology');
   L.push('');
   L.push(`- **Agent:** \`claude -p --output-format stream-json\`, model \`${opts.model}\`, ${opts.runs} run(s)/task, median reported. The transcript stream is parsed for the re-read economy below; usage/cost come from the terminal \`result\` event.`);
-  L.push(`- **Isolation:** both arms run with \`--strict-mcp-config\` so the agent uses ONLY the config we pass (a globally-registered openlore can't leak into the baseline). Same as CodeGraph's published benchmark.`);
-  L.push(`- **Conditions:** WITHOUT = empty MCP config (grep/read tools only) — the baseline. WITH = openlore (the repo's **local build**): \`openlore mcp --no-watch-auto ${opts.withFullTools ? '' : '--preset ' + opts.withPreset}\` (${opts.withFullTools ? 'all ~60 tools' : `**--preset ${opts.withPreset}** — a lean graph-navigation surface, the MCP best-practice of not paying schema overhead for tools the agent never calls`}), repo pre-analyzed with \`openlore analyze --no-embed\`, **plus** a system-prompt instruction to call \`orient()\` before reading files (a faithful mirror of the shipped \`openlore-orient\` skill — measures the product, not tools the agent ignores).`);
+  L.push(`- **Isolation:** both arms run with \`--strict-mcp-config\`, \`--setting-sources user\`, an empty home, an environment built from an allowlist, and a \`PATH\` with \`node\`, \`git\` and the client only. The baseline has its own clone with no \`.openlore\` index. The run stops when an OpenLore hook, skill, plugin, guidance line or command could reach the baseline, or when its session events show one.`);
+  L.push(`- **Conditions:** WITHOUT = empty MCP config (grep/read tools only) — the baseline. WITH = openlore (the repo's **local build**): \`openlore mcp --no-watch-auto ${opts.withFullTools ? '' : '--preset ' + opts.withPreset}\` (${opts.withFullTools ? 'all ~60 tools' : `**--preset ${opts.withPreset}** — a lean graph-navigation surface, the MCP best-practice of not paying schema overhead for tools the agent never calls`}), repo pre-analyzed with \`openlore analyze --no-embed\`. No arm gets an added system prompt.`);
   L.push('- **Scoring:** correct = the agent\'s final answer contains every independently-verifiable expected substring (`expect.mustInclude` in `bench-agent.tasks.ts`), confirmed against the pinned source by grep — not derived from openlore\'s own graph.');
   L.push('- **Metrics:** **cost (USD)** is the bottom line (it prices fresh vs cached tokens correctly). Tokens are broken into *fresh* input (`input_tokens` + cache creation — what the model processed fresh) and *cached* reads (`cache_read_input_tokens` — ~10× cheaper); plus output, round-trips (`num_turns`), wall-clock.');
   L.push('');
@@ -449,7 +515,12 @@ function rereadSection(perTask: Array<{ task: BenchTask; without: Cell; with: Ce
 
 // ── Main ────────────────────────────────────────────────────────────────────
 async function main(): Promise<void> {
-  const opts = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv.includes('--suite')) {
+    await editSuite(argv);
+    return;
+  }
+  const opts = parseArgs(argv);
   const repos = REPOS.filter((r) => !opts.repos || opts.repos.has(r.id));
   const tasks = TASKS.filter((t) => (!opts.tasks || opts.tasks.has(t.id)) && repos.some((r) => r.id === t.repo));
 
@@ -458,15 +529,35 @@ async function main(): Promise<void> {
     console.error('[bench-agent] LIVE run — this makes real, paid agent calls. Ctrl-C now to abort.');
   }
 
-  mkdirSync(opts.work, { recursive: true });
+  // The work directory holds the clones and MCP configs a session reads: it must be this user's alone.
+  // With no --work it is a new directory with a random name: a fixed name in the shared temporary
+  // folder could be made first by another user.
+  if (!opts.work) {
+    if (opts.skipSetup) throw new Error('--skip-setup needs --work <dir>: the directory of the earlier setup.');
+    opts.work = mkdtempSync(join(tmpdir(), 'openlore-bench-agent-'));
+    console.error(`[bench-agent] work directory: ${opts.work} (pass it as --work to use it again with --skip-setup)`);
+  }
+  ensurePrivateDirectory(opts.work);
+  const programs: Programs | undefined = opts.dryRun ? undefined : {
+    node: realpathSync(process.execPath),
+    git: resolveProgram('git', process.env.PATH ?? ''),
+    client: resolveProgram('claude', process.env.PATH ?? ''),
+  };
   const configs = writeMcpConfigs(opts.work, { fullTools: opts.withFullTools, preset: opts.withPreset });
 
   // Setup: clone @ SHA + analyze (skip with --skip-setup to reuse a prior setup).
   const repoDirs = new Map<string, string>();
+  const baselineDirs = new Map<string, string>();
   for (const repo of repos) {
     const dir = opts.skipSetup ? join(opts.work, repo.id) : ensureRepo(repo, opts.work);
-    if (!opts.skipSetup) ensureAnalyzed(dir);
+    verifyPinnedRepository(repo, dir);
+    ensureAnalyzed(repo, dir, opts.skipSetup);
     repoDirs.set(repo.id, dir);
+    if (!opts.withOnly) {
+      const baseline = opts.skipSetup ? join(opts.work, repo.id + BASELINE_SUFFIX) : ensureRepo(repo, opts.work, BASELINE_SUFFIX);
+      verifyPinnedRepository(repo, baseline);
+      baselineDirs.set(repo.id, baseline);
+    }
     console.error(`[bench-agent] ready: ${repo.id} @ ${repo.sha.slice(0, 8)}`);
   }
 
@@ -484,17 +575,40 @@ async function main(): Promise<void> {
   }
 
   // Run.
-  const perTask: Array<{ task: BenchTask; without: Cell; with: Cell }> = [];
+  const perTask: Array<{ task: BenchTask; without: Cell; with: Cell; withRuns: Metrics[] }> = [];
   for (const task of tasks) {
     const dir = repoDirs.get(task.repo)!;
     const without: Metrics[] = [];
     const withRuns: Metrics[] = [];
     for (let i = 0; i < opts.runs; i++) {
-      without.push(runAgent(task, dir, 'without', opts, configs, i));
-      withRuns.push(runAgent(task, dir, 'with', opts, configs, i));
+      // --with-only skips the baseline: a preset-vs-preset orchestrator reruns the
+      // WITH arm under each preset and never needs the (identical) WITHOUT baseline.
+      if (!opts.withOnly) without.push(runAgent(task, baselineDirs.get(task.repo)!, 'without', opts, configs, i, programs));
+      withRuns.push(runAgent(task, dir, 'with', opts, configs, i, programs));
     }
-    perTask.push({ task, without: summarize(without), with: summarize(withRuns) });
+    perTask.push({ task, without: summarize(without), with: summarize(withRuns), withRuns });
     console.error(`[bench-agent] done: ${task.id}`);
+  }
+
+  // Optional machine-readable dump for orchestrators (e.g. bench-preset-completion):
+  // the per-task WITH/WITHOUT cells + the tier, so a caller can compare two presets
+  // without re-parsing the markdown report. Additive — the markdown report is unchanged.
+  if (opts.resultsJson) {
+    const payload = {
+      corpus: BENCH_AGENT_CORPUS,
+      repositories: repos.map(({ id, url, sha, tier }) => ({ id, url, sha, tier })),
+      opts: { model: opts.model, runs: opts.runs, withPreset: opts.withPreset, withFullTools: opts.withFullTools, dryRun: opts.dryRun },
+      perTask: perTask.map((p) => ({
+        taskId: p.task.id,
+        repo: p.task.repo,
+        tier: REPOS.find((r) => r.id === p.task.repo)?.tier ?? 'large-unfamiliar',
+        without: p.without,
+        with: p.with,
+        trajectories: p.withRuns.map(({ rawArtifact, steps, tokenCost }) => ({ rawArtifact, steps, tokenCost })),
+      })),
+    };
+    writeFileSync(opts.resultsJson, JSON.stringify(payload, null, 2), 'utf-8');
+    console.error(`[bench-agent] wrote machine-readable results: ${opts.resultsJson}`);
   }
 
   const report = renderReport(opts, perTask);
@@ -514,6 +628,39 @@ async function main(): Promise<void> {
     writeFileSync(opts.out, prefix + AUTOGEN_MARKER + '\n\n' + report, 'utf-8');
     console.error(`[bench-agent] wrote ${opts.out}${prefix ? ' (preserved hand-written findings above the marker)' : ''}`);
   }
+}
+
+/**
+ * The paired edit suite on the committed fixture (`src/bench/agent-outcomes`).
+ *   --suite edits --dry-run                      scripted client, nothing stored
+ *   --suite edits --live --out <name>            paid sessions; writes bench/results/agent-outcomes-<name>.json
+ *   --suite edits --correct <file.json> --corrections <path> --out <name>
+ *                                                adds a person's corrections beside the first scores
+ */
+async function editSuite(argv: string[]): Promise<void> {
+  const get = (flag: string): string | undefined => {
+    const i = argv.indexOf(flag);
+    return i >= 0 ? argv[i + 1] : undefined;
+  };
+  if (get('--suite') !== 'edits') throw new Error('Unknown suite: the only one is `--suite edits`.');
+  const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const source = get('--correct');
+  if (source) {
+    const corrections = JSON.parse(readFileSync(get('--corrections') ?? '', 'utf-8'));
+    for (const line of summarizeOutcomes(correctStoredResult(repositoryRoot, source, corrections, get('--out') ?? ''))) console.error(line);
+    return;
+  }
+  const dryRun = argv.includes('--dry-run');
+  if (dryRun === argv.includes('--live')) throw new Error('Pass exactly one of --dry-run (no cost) or --live (paid sessions).');
+  const budget = get('--max-budget-usd');
+  const result = await runEditSuite({
+    repositoryRoot,
+    dryRun,
+    model: get('--model'),
+    maxBudgetUsd: budget === undefined ? undefined : parseFloat(budget),
+    out: get('--out'),
+  });
+  for (const line of summarizeOutcomes(result)) console.error(line);
 }
 
 main().catch((err) => { console.error(err); process.exit(1); });

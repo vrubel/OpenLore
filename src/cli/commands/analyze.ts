@@ -5,69 +5,137 @@
  * Outputs repository map, dependency graph, and file significance scores.
  */
 
+import { readTarget } from '../../core/services/write-target.js';
 import { analysisInputs } from '../../core/drift/analysis-inputs.js';
-import { Command } from 'commander';
-import { writeFile, mkdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { logger } from '../../utils/logger.js';
-import { fileExists, formatDuration, formatAge, getAnalysisAge, resolvePathArg, displayPathArg } from '../../utils/command-helpers.js';
-import { encodeDependencyGraph } from '../../core/analyzer/dependency-graph-io.js';
+import { cleanBuildState } from '../../core/drift/index-worktree.js';
+import { attachCallGraphFromStore } from '../../core/services/call-graph-loader.js';
+import { invalidateBuildProof } from '../../core/services/mcp-handlers/utils.js';
+import { setPriority } from 'node:os';
+import { noSpecSourceText } from '../../core/spec-sources/state.js';
+import { anchorOnlyState } from '../../core/spec-sources/anchor-state.js';
+import { resolveOpenspecDir } from '../../utils/openspec-dir.js';
+import { Command, Option } from 'commander';
+import { sanitizeForTerminal as safe } from '../../utils/misc.js';
 import {
-  ARTIFACT_FINGERPRINT,
-  ARTIFACT_DEPENDENCY_GRAPH,
+  joinCapped,
+  omittedDisclosure,
+  CYCLE_MEMBERS_SHOWN,
+  CYCLE_LINES_SHOWN,
+  CLONE_MEMBERS_SHOWN,
+  INVENTORY_ITEMS_SHOWN,
+} from '../../utils/capped-list.js';
+import { lstatSync } from 'node:fs';
+import { readFile, realpath, stat, open as openFile } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
+import { logger } from '../../utils/logger.js';
+import { openBuildProgress, reportBuildPhase, reportFileDone } from '../../core/services/build-progress.js';
+import { setPass1ProgressListener } from '../../core/analyzer/extraction-pool.js';
+import { fileExists, formatDuration, formatAge, getAnalysisAge, displayPathArg } from '../../utils/command-helpers.js';
+import { confinedMkdir, outputWriteRoot, safeJoin } from '../../utils/path-confinement.js';
+import { EdgeStore } from '../../core/services/edge-store.js';
+import { ARTIFACT_CALL_GRAPH_DB, SNAPSHOT_GRAPH } from '../../constants.js';
+
+/** SQLite's file header (`SQLite format 3\0`) — every real database starts with these bytes. */
+const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'latin1');
+import {
   ARTIFACT_REFACTOR_PRIORITIES,
   ARTIFACT_REPO_STRUCTURE,
+  ARTIFACT_LLM_CONTEXT,
+  ARTIFACT_SLIM_DIGEST,
+  ARTIFACT_DEPENDENCY_GRAPH,
+  ARTIFACT_FINGERPRINT,
   DEFAULT_MAX_FILES,
-  DEEP_ANALYSIS_FILE_RATIO,
-  MAX_DEEP_ANALYSIS_FILES,
-  MAX_VALIDATION_FILES,
-  OPENSPEC_DIR,
-  OPENSPEC_SPECS_SUBDIR,
-  OPENSPEC_DECISIONS_SUBDIR,
   OPENLORE_ANALYSIS_REL_PATH,
   OPENLORE_CONFIG_REL_PATH,
+  OPENSPEC_DIR,
+  OPENSPEC_SPECS_SUBDIR,
 } from '../../constants.js';
-import { captureAnalysisFingerprint, isCacheFresh, invalidateBuildProof, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
-import { textInputProof } from '../../core/drift/text-inputs.js';
-import { cleanBuildCommit, cleanBuildState } from '../../core/drift/index-worktree.js';
-import { clearDelta, writeAtomically } from '../../core/drift/reindex-state.js';
-import { writeUnderApprovedDir } from '../../core/services/write-target.js';
+import { refreshPublishedSourceState } from '../../core/analyzer/source-state.js';
 import type { AnalyzeOptions, OpenLoreConfig } from '../../types/index.js';
-import { readOpenLoreConfig } from '../../core/services/config-manager.js';
-import { RepositoryMapper, type RepositoryMap } from '../../core/analyzer/repository-mapper.js';
+import { openLoreConfigUnavailableMessage, readOpenLoreConfig, retargetPrimaryConfigRoot } from '../../core/services/config-manager.js';
+import type { RepositoryMap } from '../../core/analyzer/repository-mapper.js';
 import type { CloneGroup, CloneInstance } from '../../core/analyzer/duplicate-detector.js';
-import {
-  DependencyGraphBuilder,
-  type DependencyGraphResult,
-} from '../../core/analyzer/dependency-graph.js';
-import {
-  AnalysisArtifactGenerator,
-  type AnalysisArtifacts,
-} from '../../core/analyzer/artifact-generator.js';
+import type { DependencyGraphResult } from '../../core/analyzer/dependency-graph.js';
+import type { AnalysisArtifacts } from '../../core/analyzer/artifact-generator.js';
+import { ARTIFACT_WORKSPACE_SHARDS } from '../../core/analyzer/workspace-shard-analysis.js';
 import {
   buildArchitectureOverview,
   writeArchitectureMd,
 } from '../../core/analyzer/architecture-writer.js';
-import { EmbeddingService } from '../../core/analyzer/embedding-service.js';
-import { generateCodebaseDigest } from '../../core/analyzer/codebase-digest.js';
-import { extractUIComponents } from '../../core/analyzer/ui-component-extractor.js';
-import { extractSchemas } from '../../core/analyzer/schema-extractor.js';
-import { buildRouteInventory } from '../../core/analyzer/http-route-parser.js';
-import { extractMiddleware } from '../../core/analyzer/middleware-extractor.js';
-import { extractEnvVars } from '../../core/analyzer/env-extractor.js';
+import { ensureSlimDigestCurrent, generateCodebaseDigest } from '../../core/analyzer/codebase-digest.js';
 import { generateAiConfigs, AI_TOOL_TARGETS, type AiTool, type AiConfigResult } from '../../core/analyzer/ai-config-generator.js';
-import { stringifyArtifact } from '../../core/analyzer/artifact-json.js';
-import { attachCallGraphFromStore } from '../../core/services/call-graph-loader.js';
+import {
+  acquireAnalysisOwnership,
+  isProcessAlive,
+  readAnalysisProgress,
+  type AnalysisOwnership,
+} from '../../core/runtime/analysis-ownership.js';
+import { OWNERSHIP_HEARTBEAT_STALE_MS } from '../../core/runtime/advisory-lock.js';
+import {
+  analysisConfigFingerprintInput,
+  analysisGeneratedExcludes,
+  isAnalysisCacheFresh,
+  runAnalysisCore,
+  type AnalysisReport,
+} from '../../core/analyzer/analysis-core.js';
+import {
+  buildAnalysisIndexes,
+  buildBackgroundLocalVectors,
+  buildSpecIndex,
+  updateFingerprintMetadata,
+  type IndexReport,
+} from '../../core/analyzer/analysis-indexes.js';
+import { VectorIndexLockContendedError } from '../../core/analyzer/vector-index.js';
+import { readGenerationSnapshot, REQUIRED_ANALYSIS_ARTIFACTS } from '../../core/runtime/analysis-generation.js';
+
+/** Niceness of the detached local-vector pass (POSIX 0–19; mapped to below-normal on Windows). */
+const BACKGROUND_PRIORITY = 10;
 
 // ============================================================================
 // TYPES
 // ============================================================================
 
 interface ExtendedAnalyzeOptions extends AnalyzeOptions {
+  /** Re-analyze AND re-extract every file — the human "trust nothing" lever. */
   force?: boolean;
+  /**
+   * Re-analyze without re-extracting: defeat the source-unchanged skip while still reusing
+   * cached extraction for files that did not change (change: optimize-hash-keyed-analyze).
+   * What the watcher's self-heal rebuild wants — the index is stale, the extractor is not.
+   */
+  reanalyze?: boolean;
   embed?: boolean;
   reindexSpecs?: boolean;
   aiConfigs?: boolean;
+  /** Internal: set when `openlore install` invokes analyze. Suppresses the
+   * agent-onboarding tips (the "add @CODEBASE.md to CLAUDE.md" block, the
+   * "Agent config files: not generated" tip, and the "run openlore generate"
+   * next-step) — install does the agent wiring itself, so those would be
+   * redundant and contradictory on the install path. */
+  embedded?: boolean;
+  /** Internal: the current install created the empty OpenSpec directory. */
+  freshSpecDirectory?: boolean;
+  /** Follow an analysis another process already owns instead of exiting. */
+  wait?: boolean;
+  /** Repository to analyze (default: current directory). */
+  directory?: string;
+  /** Repeatable workspace package names to recompute against the retained graph. */
+  shard?: string[];
+  /**
+   * Internal: flush a partial index during an index-absent first build so tool calls made
+   * while it runs are answered from what exists (change: refine-first-run-partial-serving).
+   *
+   * Set explicitly by the background auto-init build, which also passes `--embedded` and so
+   * cannot be recognised as interactive any other way. An interactive `openlore analyze`
+   * turns the lane on by default; CI and embedded hosts leave it off and keep the
+   * single-write build.
+   */
+  partialServing?: boolean;
+  /**
+   * Internal: add local vectors to the published keyword index, and nothing else. Run
+   * detached by background builds (change: enable-local-semantic-search-in-background).
+   */
+  backgroundVectors?: boolean;
 }
 
 interface AnalysisResult {
@@ -75,6 +143,9 @@ interface AnalysisResult {
   depGraph: DependencyGraphResult;
   artifacts: AnalysisArtifacts;
   duration: number;
+  generationId?: string;
+  workspaceShards?: import('../../core/analyzer/workspace-shards.js').WorkspaceShardReport;
+  shardReceipt?: import('../../core/analyzer/workspace-shard-analysis.js').ShardScopedAnalysisReceipt;
 }
 
 // ============================================================================
@@ -89,6 +160,140 @@ function collect(value: string, previous: string[]): string[] {
 }
 
 /**
+ * Why the published graph store cannot be served by THIS build, or null when it can.
+ *
+ * Read-only and non-destructive: `EdgeStore.open` records a lifecycle fault and touches nothing
+ * on a schema mismatch, so probing here cannot damage an index the caller has not yet decided to
+ * rebuild. An absent store is not a fault — a first run has nothing to read, and the normal
+ * freshness logic already governs that case.
+ */
+export async function readPublishedStoreFault(outputPath: string): Promise<string | null> {
+  const dbPath = readTarget(outputPath, ARTIFACT_CALL_GRAPH_DB);
+
+  // The distributed store has no SQLite file. Probe the published snapshot
+  // without creating a graph or binding a legacy workspace during a read.
+  if (SNAPSHOT_GRAPH) {
+    try {
+      if (!EdgeStore.exists(outputPath)) return null;
+      const store = EdgeStore.openReadOnly(dbPath);
+      try { return store.notReady?.message ?? null; }
+      finally { store.close(); }
+    } catch (error) {
+      return error instanceof Error ? error.message : 'graph snapshot could not be opened';
+    }
+  }
+
+  // Check the SQLite magic BEFORE handing the path to a database driver. A driver asked to open a
+  // non-database file can leave the handle open when it throws, and on Windows an open handle
+  // blocks deleting the file — which would jam the very rebuild this probe exists to trigger.
+  // Reading sixteen bytes cannot leak a handle and answers the same question.
+  //
+  // Absence is derived from the open itself rather than a prior `existsSync`: a separate check
+  // would be a time-of-check/time-of-use split, and the open already reports ENOENT precisely.
+  let handle;
+  try {
+    handle = await openFile(dbPath, 'r');
+  } catch (error) {
+    // An absent store is not a fault — a first run has nothing to read.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    return 'graph index could not be read — it will be rebuilt';
+  }
+
+  const header = Buffer.alloc(SQLITE_MAGIC.length);
+  try {
+    try {
+      const { bytesRead } = await handle.read(header, 0, header.length, 0);
+      if (bytesRead < header.length || !header.equals(SQLITE_MAGIC)) {
+        return 'graph index is not a readable database — it will be rebuilt';
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return 'graph index could not be read — it will be rebuilt';
+  }
+
+  let store: EdgeStore | undefined;
+  try {
+    store = EdgeStore.open(dbPath);
+    return store.notReady?.message ?? null;
+  } catch (error) {
+    // A store that opens but faults is still exactly the case a rebuild fixes; the probe reports,
+    // it never aborts analyze.
+    return error instanceof Error ? error.message : 'graph index could not be opened';
+  } finally {
+    try { store?.close(); } catch { /* best-effort */ }
+  }
+}
+
+/** One cycle as read back out of `refactor-priorities.json`. */
+export interface CycleReport {
+  size?: number;
+  participants?: Array<{ function: string; file: string }>;
+}
+
+/**
+ * The one agent-setup line `openlore analyze` prints after the digest
+ * (change: trim-standing-agent-instructions). It names `openlore install`, which wires the
+ * hooks and the MCP server, and the full digest's path. It no longer prints a tool table:
+ * each tool's description says when to use it.
+ */
+export function agentSetupTip(outputDir: string): string {
+  const dir = outputDir.endsWith('/') || outputDir.endsWith('\\') ? outputDir : `${outputDir}/`;
+  return `  Agent setup: run \`openlore install\`. A task that needs the full repository digest can read ${dir}CODEBASE.md.`;
+}
+
+/**
+ * Render one `⚠ Cycle:` report line.
+ *
+ * A cycle is a strongly-connected component, so its length is a property of the
+ * analyzed repository: on grpc-go one names 1,347 functions, which joined into
+ * a single 36,445-character console line. The printed chain is capped and the
+ * exact number of withheld names is disclosed; `refactor-priorities.json` keeps
+ * every participant.
+ */
+export function renderCycleLine(cycle: CycleReport): string {
+  const names = joinCapped(
+    (cycle.participants ?? []).map(p => p.function),
+    CYCLE_MEMBERS_SHOWN,
+    ' ↔ ',
+    'symbol',
+  );
+  return `⚠ Cycle: ${safe(names)}`;
+}
+
+/**
+ * Render one clone-group line for the "Top 5 Clone Groups" report.
+ *
+ * A generated-accessor group can hold hundreds of members (182 on grpc-go, an
+ * 8,333-character line). The printed member list is capped with an exact
+ * omitted count; `duplicates.json` keeps every instance.
+ */
+export function renderCloneGroupLine(group: CloneGroup): string {
+  const files = joinCapped(
+    group.instances.map((i: CloneInstance) => {
+      const fileParts = i.file.split('/');
+      return `${fileParts[fileParts.length - 2]}/${fileParts[fileParts.length - 1]}:${i.functionName}`;
+    }),
+    CLONE_MEMBERS_SHOWN,
+    '  ',
+    'member',
+  );
+  return `${safe(group.type).padEnd(10)} (${group.instances.length}x, ${group.lineCount} lines): ${safe(files)}`;
+}
+
+export function formatIndexedFunctionPopulation(result: {
+  total: number;
+  productionFunctions: number;
+  testFunctions: number;
+  signatureOnlySymbols: number;
+}): string {
+  return result.testFunctions + result.signatureOnlySymbols === 0
+    ? `${result.productionFunctions} functions`
+    : `${result.productionFunctions} call-graph functions + ${result.testFunctions} test functions + ${result.signatureOnlySymbols} signature-only symbols; ${result.total} indexed repo symbols`;
+}
+
+/**
  * Check if analysis exists and return its age
  */
 
@@ -97,38 +302,76 @@ function collect(value: string, previous: string[]): string[] {
 // ============================================================================
 
 /**
- * Create the output directory, failing LOUDLY and by name if it cannot be created.
+ * Report the live owner of an in-progress analysis, with its current stage.
  *
- * With `--output` finally honouring absolute paths, the target can now sit outside
- * the repository — on a read-only mount, under a directory the user cannot write, or
- * behind a file of the same name. That must stop the run with the path and the reason
- * on screen. The old glue-the-paths behaviour could not fail here at all: it always
- * created a writable directory inside the repository and reported success over the
- * empty one the operator was looking at.
+ * Exits without doing any work: the point of single flight is that the second
+ * invocation performs no analysis. `--wait` is the opt-in path for attaching.
  */
-async function ensureOutputDir(outputPath: string): Promise<void> {
+async function reportActiveAnalysis(
+  ownership: AnalysisOwnership & { state: 'in-progress' },
+  outputPath: string,
+): Promise<void> {
+  const owner = ownership.owner;
+  logger.warning('ANALYSIS_IN_PROGRESS — another process already owns a full analysis of this repository.');
+  if (owner) {
+    logger.info('Owner PID', String(owner.pid));
+    logger.info('Stage', owner.stage);
+    logger.info('Started', owner.startedAt);
+  }
+  if (ownership.elapsedMs !== null) logger.info('Elapsed', formatDuration(ownership.elapsedMs));
+  // A heartbeat age is not a health verdict. Liveness is the PID; the heartbeat
+  // says when the owner last wrote. Printing the age alone made a healthy owner in
+  // a long synchronous stage read as abandoned, so the two facts are stated
+  // separately and the reader is told which one settles it.
+  const alive = owner ? isProcessAlive(owner.pid) : null;
+  logger.info(
+    'Heartbeat',
+    `last beat ${formatDuration(ownership.heartbeatAgeMs)} ago`
+    + (alive === null ? '' : alive ? ' — owner process is alive' : ' — owner process is GONE'),
+  );
+  if (alive === false) {
+    // Reclaiming needs BOTH a dead owner and a heartbeat older than the window; saying "the next
+    // analyze reclaims it" inside the window sent users to delete the lock by hand.
+    const waitMs = OWNERSHIP_HEARTBEAT_STALE_MS - ownership.heartbeatAgeMs;
+    // Reclaim requires silence STRICTLY longer than the window, so the boundary itself still waits.
+    logger.info('Reclaim', waitMs >= 0
+      ? `The owner is dead; the lock becomes reclaimable in ${formatDuration(waitMs + 1000)}, and the next analyze after that reclaims it automatically.`
+      : 'The owner is dead; the next analyze reclaims this lock automatically.');
+  }
+
+  const progress = await readAnalysisProgress(outputPath);
+  if (progress) {
+    logger.info('Progress', progress.percent === null ? progress.stage : `${progress.stage} (${progress.percent}%)`);
+  }
+  logger.blank();
+  logger.info('Attach', 'Re-run with `openlore analyze --wait` to follow it instead of exiting.');
+}
+
+/**
+ * Print the summary of an analysis THIS process did not run — the result an
+ * attaching `--wait` invocation was waiting for. Best-effort: an unreadable
+ * artifact is reported as such rather than silently implying no analysis exists.
+ */
+async function reportCompletedAnalysis(outputPath: string): Promise<void> {
   try {
-    await mkdir(outputPath, { recursive: true });
+    const raw = await readFile(join(outputPath, ARTIFACT_REPO_STRUCTURE), 'utf-8');
+    const repoStructure = JSON.parse(raw) as {
+      statistics: { analyzedFiles: number };
+      domains: Array<{ name: string }>;
+      architecture: { pattern: string };
+    };
+    logger.blank();
+    logger.success('Analysis Summary');
+    logger.info('Files analyzed', String(repoStructure.statistics.analyzedFiles));
+    logger.info('Domains detected', joinCapped(repoStructure.domains.map(d => d.name), INVENTORY_ITEMS_SHOWN, ', ', 'domain') || 'None');
+    logger.info('Architecture', repoStructure.architecture.pattern);
   } catch (err) {
-    throw new Error(
-      `cannot write analysis to ${outputPath}: ${(err as Error).message}. ` +
-      `--output takes an absolute path or one relative to the repository root, and the directory must be writable.`
-    );
+    logger.warning(`Analysis completed but its summary could not be read: ${(err as Error).message}`);
   }
 }
 
 /**
- * Run the complete analysis pipeline.
- *
- * `outputPath` ARRIVES APPROVED and must not be trusted for the length of the run.
- * The MCP handler resolves it once through `ensureWriteDir`; this function then
- * writes for minutes, and the approval says nothing about the tree as it is a minute
- * later. That is not theory: deleting `<root>/.openlore` and putting a symlink in its
- * place three seconds after the call started sent every artifact — 8.9 MB of them —
- * outside the granted root, and the tool returned success. Each write below therefore
- * re-derives the directory (`writeUnderApprovedDir`, a pass-through when no
- * perimeter is declared, i.e. on the CLI path); the residual
- * window is a swap between one such check and the write that follows it.
+ * Run the complete analysis pipeline
  */
 export async function runAnalysis(
   rootPath: string,
@@ -137,121 +380,21 @@ export async function runAnalysis(
     maxFiles: number;
     include: string[];
     exclude: string[];
-  }
+    reExtract?: boolean;
+    ownership?: AnalysisOwnership & { state: 'owned' };
+    shards?: string[];
+    partialServing?: boolean;
+  },
 ): Promise<AnalysisResult> {
-  const startTime = Date.now();
-
-  // Merge config patterns with caller-supplied patterns so all entry points
-  // (CLI, MCP, …) automatically respect the project configuration.
-  const openloreConfig = await readOpenLoreConfig(rootPath);
-  const { settings, includePatterns: mergedInclude, excludePatterns: mergedExclude } = analysisInputs(openloreConfig, {
-    maxFiles: options.maxFiles, includePatterns: options.include, excludePatterns: options.exclude,
-  });
-
-  // Phase 1: Repository Mapping
-  logger.analysis('Scanning directory structure...');
-  // Read the basis before replacing any artifacts. A later edit invalidates it.
-  const fingerprintHash = await captureAnalysisFingerprint(rootPath, outputPath, settings);
-
-  const mapper = new RepositoryMapper(rootPath, {
-    maxFiles: options.maxFiles,
-    includePatterns: mergedInclude.length > 0 ? mergedInclude : undefined,
-    excludePatterns: mergedExclude.length > 0 ? mergedExclude : undefined,
-  });
-
-  const repoMap = await mapper.map();
-
-  logger.info('Files found', repoMap.summary.totalFiles);
-  logger.info('Files analyzed', repoMap.summary.analyzedFiles);
-  logger.info('Files skipped', repoMap.summary.skippedFiles);
-  // The walker simply stops once the cap is reached — in traversal order, with no
-  // signal of its own. Silence here reads as "the whole repository was analysed",
-  // when in fact everything past the cutoff is missing from every artifact.
-  if (repoMap.summary.analyzedFiles >= options.maxFiles) {
-    if (fingerprintHash) {
-      fingerprintHash.truncated = true;
-      delete fingerprintHash.inputsSha256;
-    }
-    logger.warning(
-      `Stopped at the ${options.maxFiles}-file cap: this analysis is a PARTIAL slice, cut off in ` +
-      `traversal order, not a view of the whole repository. Raise --max-files (or analysis.maxFiles ` +
-      `in the config), or narrow the tree with excludePatterns so the cap is not reached.`
-    );
-  }
-  logger.blank();
-
-  // Phase 2: Dependency Graph
-  logger.analysis('Building dependency graph...');
-
-  const graphBuilder = new DependencyGraphBuilder({
-    rootDir: rootPath,
-  });
-
-  const depGraph = await graphBuilder.build(repoMap.allFiles);
-
-  logger.info('Nodes', depGraph.statistics.nodeCount);
-  logger.info('Edges', depGraph.statistics.edgeCount);
-  logger.info('Clusters', depGraph.statistics.clusterCount);
-  if (depGraph.statistics.cycleCount > 0) {
-    logger.warning(`Circular dependencies: ${depGraph.statistics.cycleCount}`);
-  }
-  logger.blank();
-
-  // Phase 3: Run new enrichment extractors in parallel
-  logger.analysis('Extracting UI components, schemas, routes, and env vars...');
-
-  const allFilePaths = repoMap.allFiles.map(f => f.path);
-
-  const [uiComponents, schemas, routeInventory, middleware, envVars] = await Promise.all([
-    extractUIComponents(allFilePaths, rootPath),
-    extractSchemas(allFilePaths, rootPath),
-    buildRouteInventory(allFilePaths, rootPath),
-    extractMiddleware(allFilePaths, rootPath),
-    extractEnvVars(allFilePaths, rootPath),
-  ]);
-
-  // Phase 4: Generate Artifacts
-  logger.analysis('Generating analysis artifacts...');
-
-  const artifactGenerator = new AnalysisArtifactGenerator({
-    rootDir: rootPath,
-    outputDir: outputPath,
-    maxDeepAnalysisFiles: Math.min(MAX_DEEP_ANALYSIS_FILES, Math.ceil(repoMap.highValueFiles.length * DEEP_ANALYSIS_FILE_RATIO)),
-    maxValidationFiles: MAX_VALIDATION_FILES,
-  });
-
-  const artifacts = await artifactGenerator.generateAndSave(repoMap, depGraph, {
-    uiComponents,
-    schemas,
-    routeInventory,
-    middleware,
-    envVars,
-  });
-
-  // Also save the raw dependency graph. Compact, like llm-context.json: it is
-  // machine input that grows with the repository, so pretty-printing it only
-  // spends characters against the V8 string ceiling.
-  //
-  // Serialising the large artifacts is silent and, on the repositories that
-  // approach the ceiling, slow — and a host that watches for output (PDLC kills a
-  // tool after 15 minutes without a line) would otherwise reap the process right
-  // before it could report why. Say what is happening first.
-  logger.analysis(
-    `Writing analysis artifacts (dependency graph: ${depGraph.statistics.nodeCount} nodes, ${depGraph.statistics.edgeCount} edges)...`
-  );
-  await writeFile(
-    writeUnderApprovedDir(outputPath, ARTIFACT_DEPENDENCY_GRAPH),
-    stringifyArtifact(encodeDependencyGraph(depGraph, rootPath), ARTIFACT_DEPENDENCY_GRAPH, {
-      scale: `${depGraph.statistics.nodeCount} node(s) / ${depGraph.statistics.edgeCount} edge(s)`,
-      configPath: join(rootPath, OPENLORE_CONFIG_REL_PATH),
-    })
-  );
-
-  await writeAnalysisFingerprint(rootPath, outputPath, repoMap.allFiles.length, fingerprintHash);
-
-  const duration = Date.now() - startTime;
-
-  return { repoMap, depGraph, artifacts, duration };
+  const reporter = {
+    report(event: AnalysisReport): void {
+      if (!event.detail) return;
+      if (event.status === 'warning') logger.warning(event.detail);
+      else if (event.status === 'info') logger.info('Analysis', event.detail);
+      else if (event.status === 'start') logger.analysis(`${event.detail}...`);
+    },
+  };
+  return runAnalysisCore(rootPath, outputPath, { ...options, reporter });
 }
 
 // ============================================================================
@@ -260,6 +403,7 @@ export async function runAnalysis(
 
 export const analyzeCommand = new Command('analyze')
   .description('Run static analysis on the codebase (no LLM required)')
+  .option('--directory <path>', 'Repository to analyze (default: current directory)')
   .option(
     '--output <path>',
     'Directory to write analysis results',
@@ -268,8 +412,6 @@ export const analyzeCommand = new Command('analyze')
   .option(
     '--max-files <n>',
     `Maximum number of files to analyze (default: analysis.maxFiles from ${OPENLORE_CONFIG_REL_PATH}, else ${DEFAULT_MAX_FILES})`
-    // NO commander default: the default has to stay distinguishable from an
-    // explicit flag, otherwise analysis.maxFiles in the config can never win.
   )
   .option(
     '--include <glob>',
@@ -284,13 +426,24 @@ export const analyzeCommand = new Command('analyze')
     []
   )
   .option(
+    '--shard <name>',
+    'Recompute one workspace shard against the retained whole-repository graph (repeatable)',
+    collect,
+    []
+  )
+  .option(
     '--force',
-    'Force re-analysis even if recent analysis exists',
+    'Re-analyze from scratch: analyze even if the source is unchanged, and re-extract every file instead of reusing cached extraction',
+    false
+  )
+  .option(
+    '--reanalyze',
+    'Analyze even if the source is unchanged, but still reuse cached extraction for files that did not change (the cheap half of --force)',
     false
   )
   .option(
     '--embed',
-    'Build a semantic vector index after analysis (requires EMBED_BASE_URL + EMBED_MODEL)',
+    'Build a semantic vector index after analysis using the configured embedding provider (local on-device, or remote EMBED_*). Falls back to the first-class keyword (BM25) index when none is configured.',
     true
   )
   .option(
@@ -307,6 +460,17 @@ export const analyzeCommand = new Command('analyze')
     'Generate AI tool config files (.cursorrules, .clinerules/openlore.md, CLAUDE.md, QWEN.md, GIGACODE.md) if they do not already exist',
     false
   )
+  .option(
+    '--wait',
+    'If another process already owns a full analysis of this repository, follow its progress and return its result instead of exiting',
+    false
+  )
+  // Internal flag set by `openlore install` (hidden from help): install does the
+  // agent wiring itself, so analyze must not also print its agent-onboarding tips.
+  .addOption(new Option('--embedded').hideHelp())
+  .addOption(new Option('--partial-serving').hideHelp())
+  .addOption(new Option('--background-vectors').hideHelp())
+  .addOption(new Option('--fresh-spec-directory').hideHelp())
   .addHelpText(
     'after',
     `
@@ -318,9 +482,11 @@ Examples:
                                      Include additional file types
   $ openlore analyze --exclude "legacy/**"
                                      Exclude specific directories
+  $ openlore analyze --shard payments
+                                     Recompute one workspace package while retaining the whole graph
   $ openlore analyze --output ./my-analysis
                                      Custom output location
-  $ openlore analyze --force         Force re-analysis
+  $ openlore analyze --force         Re-extract every file (ignore the extraction cache)
   $ openlore analyze --no-embed      Build keyword-only (BM25) index, no embeddings
   $ openlore analyze --reindex-specs Re-index specs only (no full re-analysis)
 
@@ -332,30 +498,41 @@ Output files:
   ├── dependencies.mermaid   Visual dependency diagram
   └── SUMMARY.md             Human-readable analysis summary
 
-After analysis, run 'openlore generate' to create OpenSpec files.
+After analysis, agents query the index (openlore orient, or the MCP server). Spec generation is optional: openlore generate.
 `
   )
   .action(async (options: Partial<ExtendedAnalyzeOptions>) => {
     const startTime = Date.now();
-    const rootPath = process.cwd();
-
-    // analysis.maxFiles lived in the config but was never read: runAnalysis merges
-    // only include/excludePatterns, and commander's own default always won. An
-    // operator who set it got a silent no-op. Precedence is now explicit —
-    // CLI flag > config > built-in default.
-    const configuredMaxFiles = (await readOpenLoreConfig(rootPath))?.analysis?.maxFiles;
-
+    // Canonical like `process.cwd()` (which the OS reports resolved, e.g. /private/tmp on macOS),
+    // so `--directory` and a run from inside the repo name it the same way in the ownership lock.
+    const requested = options.directory === undefined ? undefined : resolve(options.directory);
+    const rootPath = requested === undefined
+      ? process.cwd()
+      : await realpath(requested).then(async (p) => ((await stat(p)).isDirectory() ? p : null), () => null);
+    if (rootPath === null) {
+      logger.error(`--directory is not a directory: ${safe(requested ?? '')}`);
+      process.exitCode = 1;
+      return;
+    }
     const opts: ExtendedAnalyzeOptions = {
       output: options.output ?? `${OPENLORE_ANALYSIS_REL_PATH}/`,
       maxFiles: typeof options.maxFiles === 'string'
         ? parseInt(options.maxFiles, 10)
-        : options.maxFiles ?? configuredMaxFiles ?? DEFAULT_MAX_FILES,
+        : options.maxFiles ?? DEFAULT_MAX_FILES,
       include: options.include ?? [],
       exclude: options.exclude ?? [],
+      shard: options.shard ?? [],
       force: options.force ?? false,
+      reanalyze: options.reanalyze ?? false,
       embed: options.embed ?? false,
       reindexSpecs: options.reindexSpecs ?? false,
       aiConfigs: options.aiConfigs ?? false,
+      // A human waiting at a terminal for a first build is exactly who partial serving is
+      // for, so an interactive run opts in by default. An embedded/CI build keeps the
+      // single-write behaviour unless it asks for the lane by name — which the background
+      // auto-init build does, because it passes `--embedded` too.
+      partialServing: options.partialServing === true
+        || (options.embedded !== true && !process.env.CI),
       quiet: false,
       verbose: false,
       noColor: false,
@@ -368,25 +545,8 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       return;
     }
 
-    // ONE resolved output directory for the whole command: an absolute --output lands
-    // where the operator named it, a relative one counts from the repository root.
-    // This used to be `join(rootPath, opts.output)` at two separate call sites, and
-    // join GLUES an absolute path onto the root — `--output /tmp/x` wrote into
-    // <repo>/tmp/x while every message on screen said /tmp/x and the run reported
-    // success. Two truths, one of them printed; now there is one.
-    const outputPath = resolvePathArg(rootPath, opts.output);
-    // What the operator sees. Relative while the target is inside the repository, so
-    // the familiar `.openlore/analysis/…` lines are unchanged; absolute once it is not.
-    const outputDisplay = displayPathArg(rootPath, outputPath);
-    // Where the GENERATED agent configs point at the digest. Derived from the display
-    // path but deliberately NOT the display path: `displayPathArg` speaks the host OS
-    // (`path.sep`), and this value is written into CLAUDE.md / QWEN.md / AGENTS.md,
-    // where the generator appends a literal `/CODEBASE.md`. On Windows that produced
-    // the mixed `@.openlore\analysis/CODEBASE.md` — a reference in two dialects at
-    // once. Separators are normalised to `/`, which every consumer of these files
-    // understands and which Windows accepts as a path separator too.
-    const analysisDirRef = outputDisplay.replace(/[\\/]$/, '').replace(/\\/g, '/');
-
+    // Global --config is keyed to cwd when it is parsed; point it at the repository analyzed.
+    const restoreConfigRoot = retargetPrimaryConfigRoot(rootPath);
     try {
       // ========================================================================
       // PHASE 1: VALIDATION
@@ -396,8 +556,19 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // Check for openlore config
       const openloreConfig = await readOpenLoreConfig(rootPath);
       if (!openloreConfig) {
-        logger.error('No openlore configuration found. Run "openlore init" first.');
+        logger.error(await openLoreConfigUnavailableMessage(rootPath));
         process.exitCode = 1;
+        return;
+      }
+
+      if (options.backgroundVectors) {
+        // Nobody waits on this pass, so it yields the CPU to whatever the user is doing. Set
+        // before the embedding pool starts: worker threads inherit it.
+        try { setPriority(BACKGROUND_PRIORITY); } catch { /* not permitted here; run as is */ }
+        // Fail-soft and silent: the keyword index keeps serving whatever happens here.
+        try {
+          await buildBackgroundLocalVectors(rootPath, safeJoin(rootPath, OPENLORE_ANALYSIS_REL_PATH), openloreConfig);
+        } catch { /* keyword index unchanged */ }
         return;
       }
 
@@ -405,6 +576,16 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // whether we attempt semantic embeddings. --no-embed → keyword-only BM25.
       const keywordOnly = options.embed === false;
 
+      const { settings, maxFiles } = analysisInputs(openloreConfig, {
+        maxFiles: options.maxFiles == null ? undefined : opts.maxFiles,
+        includePatterns: opts.include, excludePatterns: opts.exclude,
+      });
+      opts.maxFiles = maxFiles;
+      const outputPath = opts.output === `${OPENLORE_ANALYSIS_REL_PATH}/`
+        ? safeJoin(rootPath, opts.output)
+        : resolve(rootPath, opts.output);
+      const outputDisplay = displayPathArg(rootPath, outputPath);
+      const analysisDirRef = outputDisplay.slice(0, -1).split(sep).join('/');
       logger.info('Project', openloreConfig.projectType);
       logger.info('Output', outputDisplay);
       logger.info('Max files', opts.maxFiles);
@@ -414,18 +595,23 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       if (opts.exclude.length > 0) {
         logger.info('Exclude patterns', opts.exclude.join(', '));
       }
+      if ((opts.shard?.length ?? 0) > 0) logger.info('Workspace shards', opts.shard!.join(', '));
       logger.blank();
 
       // ========================================================================
       // PHASE 1b: --reindex-specs fast path (no full analysis)
       // ========================================================================
       if (opts.reindexSpecs) {
-        await ensureOutputDir(outputPath);
-        // Same anchor as runEmbedStep: a spec generation published without the
-        // analysis fingerprint is refused by the pinned reader (PDLC-2785, D14).
-        const { publishedAnalysisFingerprint } = await import('../../core/analyzer/vector-store.js');
-        await invalidateBuildProof(outputPath);
-        await runSpecIndexing(rootPath, outputPath, openloreConfig, false, publishedAnalysisFingerprint(outputPath));
+        await confinedMkdir(outputWriteRoot(outputPath, rootPath), outputPath, { recursive: true });
+        await buildSpecIndex({
+          rootPath,
+          outputPath,
+          config: openloreConfig,
+          keywordOnly,
+          reporter: {
+            report(event): void { console.log(event.status === 'warning' ? formatSpecIndexFailure(event.detail ?? 'unknown error', options.freshSpecDirectory === true, defaultSpecsDir(rootPath)) : `    ${event.detail ?? 'Spec index updated'}`); },
+          },
+        });
         return;
       }
 
@@ -433,41 +619,114 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // PHASE 2: CHECK EXISTING ANALYSIS
       // ========================================================================
       const analysisAge = await getAnalysisAge(outputPath);
+      const fingerprintConfig = analysisConfigFingerprintInput(
+        openloreConfig.analysis,
+        opts.include,
+        opts.exclude,
+        opts.maxFiles,
+        analysisGeneratedExcludes(rootPath, outputPath, openloreConfig.openspecPath),
+        openloreConfig.filePolicies,
+      );
 
-      // Compare against this output's own source fingerprint, including --output.
-      const { settings } = analysisInputs(openloreConfig, {
-        maxFiles: opts.maxFiles, includePatterns: opts.include, excludePatterns: opts.exclude,
-      });
-      const cacheFresh = !opts.force && analysisAge !== null && await isCacheFresh(rootPath, outputPath, settings);
-      if (analysisAge !== null && !opts.force) {
+      // Skip re-analysis only when the SOURCE is unchanged since the last run — a
+      // content fingerprint (path+mtime+size of every source file), not a wall-clock
+      // TTL. A committed/edited source change therefore re-analyzes even within the
+      // freshness window; an unchanged tree skips regardless of age. (isCacheFresh
+      // falls back to the TTL only for a legacy analysis written without a fingerprint.)
+      const cacheFresh = !opts.force && !opts.reanalyze && analysisAge !== null && (await isAnalysisCacheFresh(rootPath, outputPath, fingerprintConfig, settings));
+      // Source freshness is not the only precondition for skipping. The published graph store
+      // must also be READABLE by this build: after a SCHEMA_VERSION bump every graph tool
+      // refuses with "run `openlore analyze` to rebuild it", and if that command then answered
+      // "up to date — source unchanged" the user would be stuck in a loop, told to run a command
+      // that declines to act, with no working call graph until they guessed at `--force`.
+      // Rebuild-on-bump lives on this write path, so reaching it IS the remedy
+      // (change: shrink-receiver-resolution-boundary).
+      const storeFault = await readPublishedStoreFault(outputPath);
+      // `--reanalyze` and `--force` both defeat the skip; they differ only in whether the
+      // per-file extraction cache is also thrown away (change: optimize-hash-keyed-analyze).
+      const skipSuppressed = (opts.force ?? false) || (opts.reanalyze ?? false) || (opts.shard?.length ?? 0) > 0;
+      if (analysisAge !== null && !skipSuppressed && storeFault !== null) {
+        logger.discovery(
+          `Rebuilding the graph index — ${storeFault} (source is unchanged, but the published ` +
+          'index cannot be read by this version)',
+        );
+        logger.blank();
+      }
+      if (analysisAge !== null && !skipSuppressed && storeFault === null) {
         if (cacheFresh) {
           logger.discovery(`Analysis is up to date — source unchanged (${formatAge(analysisAge)})`);
-          logger.info('Tip', 'Use --force to re-analyze anyway');
+          logger.info('Tip', 'Use --reanalyze to run anyway, or --force to also re-extract every file');
           logger.blank();
+
+          // The index's git identity is re-bound to the CURRENT commit before anything else runs.
+          // Only the full path used to write `commit` / `sourceTreeState`, so indexing a dirty tree
+          // and then committing those edits left the OLD commit and `dirty` on a clean, current
+          // index — and three commands (`certify-public-surface`, `coverage-gaps`, `review`) read
+          // that as staleness and told the agent to run this command, which short-circuits here and
+          // says there is nothing to do. The agent had an answer it was told not to trust and no
+          // way to get a trusted one. The skip has already proven the source identical, which is
+          // exactly what makes the re-bind sound (`refreshPublishedSourceState`).
+          const { value: rebound } = await updateFingerprintMetadata(outputPath, async () => {
+            const value = await refreshPublishedSourceState(rootPath, join(outputPath, ARTIFACT_FINGERPRINT));
+            // A cache hit proves equivalent analysis inputs, not a clean export
+            // of this commit's Git blobs. Only a full build can renew that proof.
+            if (value?.refreshed) await invalidateBuildProof(outputPath);
+            return { value, changed: value?.refreshed === true };
+          });
+          if (rebound?.refreshed === true) {
+            logger.discovery(
+              `Index re-bound to the current commit ${rebound.commit!.slice(0, 8)} (${rebound.treeState}) — ` +
+              'the source is unchanged, so the existing index describes it',
+            );
+            logger.blank();
+          }
 
           // Show existing analysis stats
           try {
-            const repoStructurePath = join(outputPath, ARTIFACT_REPO_STRUCTURE);
-            const content = await import('node:fs/promises').then(fs =>
-              fs.readFile(repoStructurePath, 'utf-8')
+            const cached = await readGenerationSnapshot(
+              outputPath,
+              [...REQUIRED_ANALYSIS_ARTIFACTS],
+              async () => {
+                const repoStructure = JSON.parse(await readFile(join(outputPath, ARTIFACT_REPO_STRUCTURE), 'utf-8'));
+                const llmContext = attachCallGraphFromStore(JSON.parse(await readFile(join(outputPath, ARTIFACT_LLM_CONTEXT), 'utf-8')), outputPath);
+                let dependencyGraphDegraded = false;
+                try { JSON.parse(await readFile(join(outputPath, ARTIFACT_DEPENDENCY_GRAPH), 'utf-8')); }
+                catch { dependencyGraphDegraded = true; }
+                return { repoStructure, llmContext, dependencyGraphDegraded };
+              },
+              value => value.dependencyGraphDegraded ? [ARTIFACT_DEPENDENCY_GRAPH] : [],
             );
-            const repoStructure = JSON.parse(content);
+            if (cached.state !== 'ok') throw new Error('Cached analysis generation is incomplete or changed');
+            const { repoStructure, llmContext, dependencyGraphDegraded } = cached.value;
+            if (dependencyGraphDegraded) logger.warning('Dependency graph is unavailable; cached analysis is degraded.');
 
             logger.success('Analysis Summary');
             logger.info('Files analyzed', repoStructure.statistics.analyzedFiles);
-            logger.info('Domains detected', repoStructure.domains.map((d: { name: string }) => d.name).join(', ') || 'None');
+            logger.info('Domains detected', joinCapped(repoStructure.domains.map((d: { name: string }) => d.name), INVENTORY_ITEMS_SHOWN, ', ', 'domain') || 'None');
             logger.info('Architecture', repoStructure.architecture.pattern);
             logger.blank();
 
             // Always (re)build the search index — incremental, so it only
             // re-embeds changed functions. keywordOnly forces a BM25 index.
-            const previousProof = await invalidateBuildProof(outputPath);
-            const clean = await cleanBuildState(rootPath);
-            const cleanState = !clean.commit || clean.commit === previousProof ? clean : {
-              reason: (previousProof ? 'the reused analysis was certified for another commit' : 'the reused analysis was not certified') +
-                '; rerun "openlore analyze --force --no-embed"',
-            };
-            await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, null, keywordOnly, cleanState);
+            await runEmbedStep(
+              rootPath,
+              outputPath,
+              openloreConfig,
+              opts.force ?? false,
+              llmContext,
+              keywordOnly,
+              options.freshSpecDirectory === true,
+              opts.include,
+              opts.exclude,
+              cached.generationId,
+              opts.wait ?? false,
+            );
+
+            // The digests are written only by a full run, so an index built before the slim digest
+            // existed (or by an older format of it) would never get one while the source stays
+            // unchanged. Rebuild both from the cached analysis when the slim one is not current
+            // (change: adopt-agent-context-interop). Same inputs, so CODEBASE.md is unchanged.
+            await ensureSlimDigestCurrent(llmContext, { rootPath, outputDir: outputPath, repoStructure, openspecPath: openloreConfig.openspecPath });
 
             // If --ai-configs is requested, generate them even from cached analysis
             if (opts.aiConfigs) {
@@ -490,24 +749,25 @@ After analysis, run 'openlore generate' to create OpenSpec files.
                   analysisDir: analysisDirRef,
                   projectName: repoStructure.projectName ?? 'project',
                   tools: selectedTools,
+                  slimDigestDelivered: await (await import('./slim-digest-delivery.js')).slimDigestReachesAgent(rootPath),
                 });
                 logger.blank();
                 console.log('  Agent config files:');
-                for (const { rel, created } of aiResults) {
-                  const tag = created ? '(created)' : '(already exists)';
-                  console.log(`    ├─ ${rel}  ${tag}`);
+                for (const { rel, created, refused } of aiResults) {
+                  const tag = created ? '(created)' : refused ? '(not written: its path goes through a symbolic link)' : '(already exists)';
+                  console.log(`    ├─ ${safe(rel)}  ${tag}`);
                 }
                 logger.blank();
               }
             }
 
-            logger.info('Next step', "Run 'openlore generate' to create OpenSpec files");
+            if (!options.embedded) logger.info('Next step', 'Ask about the code: openlore orient "<task>" (spec generation is optional: openlore generate)');
             return;
           } catch (readErr) {
             logger.debug(`Could not read existing analysis summary: ${(readErr as Error).message}`);
           }
         } else {
-          logger.discovery('Analysis is missing, incomplete or out of date — re-analyzing...');
+          logger.discovery('Source files changed since the last analysis — re-analyzing...');
           logger.blank();
         }
       }
@@ -516,20 +776,87 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       // PHASE 3: RUN ANALYSIS
       // ========================================================================
       // Ensure output directory exists
-      await ensureOutputDir(outputPath);
+      await confinedMkdir(outputWriteRoot(outputPath, rootPath), outputPath, { recursive: true });
 
-      const cleanState = await cleanBuildState(rootPath);
-      const result = await runAnalysis(rootPath, outputPath, {
-        maxFiles: opts.maxFiles,
-        include: opts.include,
-        exclude: opts.exclude,
+      // Repository-scoped single flight. A second analysis — from any frontend —
+      // must not duplicate the work already under way; it either reports the live
+      // owner and exits, or (with --wait) follows it to completion.
+      let ownership = await acquireAnalysisOwnership(rootPath, outputPath, {
+        wait: options.wait === true,
+        stage: 'starting',
       });
+      // The previous analysis died before finishing (killed, out of memory). Its lock is
+      // reclaimed once its heartbeat goes stale, so wait for that and start over, instead of
+      // exiting and leaving the restart to whoever runs this command (#809).
+      const deadOwner = ownership.state === 'in-progress' ? ownership.owner : null;
+      if (deadOwner && deadOwner.repository === rootPath && !isProcessAlive(deadOwner.pid)) {
+        logger.info('Analysis', `A previous analysis (pid ${deadOwner.pid}) stopped before finishing; starting over once its lock is released.`);
+        ownership = await acquireAnalysisOwnership(rootPath, outputPath, { wait: true, stage: 'starting' });
+      }
+      if (ownership.state === 'in-progress') {
+        await reportActiveAnalysis(ownership, outputPath);
+        process.exitCode = 1;
+        return;
+      }
+
+      // Attached: a previous owner held the repository and has now released it, so
+      // the analysis this invocation was waiting for already exists. Running the
+      // pipeline again would be exactly the duplicate full analysis `--wait` exists
+      // to avoid. An explicit re-analysis request still runs, and a dead owner that
+      // never finished leaves the tree unchanged-but-not-fresh, which also runs.
+      if (ownership.waitedMs > 0 && !skipSuppressed && (await isAnalysisCacheFresh(rootPath, outputPath, fingerprintConfig, settings))) {
+        try {
+          logger.success('Attached to the analysis owned by another process — it completed');
+          logger.info('Waited', formatDuration(ownership.waitedMs));
+          await reportCompletedAnalysis(outputPath);
+        } finally {
+          await ownership.release();
+        }
+        return;
+      }
+
+      const clean = await cleanBuildState(rootPath);
+      let result;
+      // Build progress for the user's status line (change: hook-reliability, group 9). Removed
+      // on exit, whatever the path; a killed build is read as not building by its dead pid.
+      const closeProgress = openBuildProgress(rootPath);
+      setPass1ProgressListener({ start: total => reportBuildPhase('parsing', total), fileDone: reportFileDone, end: () => reportBuildPhase('linking') });
+      process.once('exit', () => { setPass1ProgressListener(undefined); closeProgress(); });
+      try {
+        result = await runAnalysis(rootPath, outputPath, {
+          maxFiles: opts.maxFiles,
+          include: opts.include,
+          exclude: opts.exclude,
+          reExtract: opts.force ?? false,
+          ownership,
+          shards: opts.shard,
+          partialServing: opts.partialServing,
+        });
+      } finally {
+        await ownership.release();
+      }
+      reportBuildPhase('writing the index');
 
       // ========================================================================
       // PHASE 4: DISPLAY RESULTS
       // ========================================================================
       logger.blank();
       logger.section('Analysis Complete');
+
+      if (result.shardReceipt?.mode === 'scoped') {
+        logger.info('Mode', 'Scoped graph update; repo-wide artifacts retained');
+        logger.info('Recomputed shards', result.shardReceipt.recomputed.join(', '));
+        const retainedStates = result.shardReceipt.shards
+          .filter(shard => result.shardReceipt!.retained.includes(shard.name))
+          .map(shard => `${shard.name} (${shard.freshness}${shard.lastRecomputedAt ? `; last ${shard.lastRecomputedAt}` : ''})`);
+        logger.info('Retained shards', retainedStates.join(', ') || 'None');
+        logger.info('Resolution frontier', `${result.shardReceipt.frontierFiles.length} files`);
+        logger.info('Explicitly stale', result.shardReceipt.staleFiles.length > 0 ? result.shardReceipt.staleFiles.join(', ') : 'None');
+        logger.info('Recomputed artifacts', result.shardReceipt.artifacts.recomputed.join(', '));
+        logger.info('Retained artifacts', result.shardReceipt.artifacts.retained.join(', '));
+        logger.info('Receipt', join(outputPath, ARTIFACT_WORKSPACE_SHARDS));
+        return;
+      }
 
       const { repoMap, depGraph, artifacts } = result;
 
@@ -538,8 +865,16 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       console.log('  Repository Structure:');
       console.log(`    ├─ Files analyzed: ${repoMap.summary.analyzedFiles}`);
       console.log(`    ├─ High-value files: ${repoMap.highValueFiles.length}`);
-      console.log(`    ├─ Languages: ${repoMap.summary.languages.slice(0, 3).map(l => l.language).join(', ')}`);
-      console.log(`    └─ Architecture: ${artifacts.repoStructure.architecture.pattern}`);
+      console.log(`    ├─ Languages: ${safe(repoMap.summary.languages.slice(0, 3).map(l => l.language).join(', '))}`);
+      if (artifacts.repoStructure.undomained?.length) {
+        const roleCounts = new Map<string, number>();
+        for (const item of artifacts.repoStructure.undomainedEvidence ?? []) {
+          roleCounts.set(item.role, (roleCounts.get(item.role) ?? 0) + 1);
+        }
+        const detail = [...roleCounts.entries()].map(([role, count]) => `${count} ${role}`).join(', ');
+        console.log(`    ├─ Undomained analyzed evidence: ${artifacts.repoStructure.undomained.length} (${safe(detail)})`);
+      }
+      console.log(`    └─ Architecture: ${safe(artifacts.repoStructure.architecture.pattern)}`);
       console.log('');
 
       console.log('  Dependency Graph:');
@@ -560,7 +895,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
         console.log(`    ├─ Internal calls: ${cg.stats.totalEdges}`);
         if (cg.hubFunctions?.length > 0) {
           const hubs = cg.hubFunctions.slice(0, 3).map(f => `${f.name}(fanIn=${f.fanIn})`).join(', ');
-          console.log(`    ├─ Hub functions: ${hubs}`);
+          console.log(`    ├─ Hub functions: ${safe(hubs)}`);
         }
         if (cg.layerViolations?.length > 0) {
           console.log(`    ├─ ⚠ Layer violations: ${cg.layerViolations.length}`);
@@ -594,7 +929,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
           };
 
           console.log(`  Refactoring Candidates  (${s.withIssues}/${s.totalFunctions} functions):`);
-          console.log(`    ${badges}`);
+          console.log(`    ${safe(badges)}`);
           console.log('');
 
           const top = (rp.priorities as Array<{ function: string; file: string; fanIn: number; fanOut: number; issues: string[]; requirements: string[] }>).slice(0, 7);
@@ -615,20 +950,24 @@ After analysis, run 'openlore generate' to create OpenSpec files.
                           : `${p.requirements?.length ?? 0} req`;
               const extra = (p.issues ?? []).slice(1).map(i => issueLabel[i] ?? i).join(', ');
               const reqs  = (p.requirements?.length ?? 0) > 0 ? `  [${p.requirements.slice(0,2).join(', ')}${p.requirements.length > 2 ? '…' : ''}]` : '';
-              console.log(`    ${name}  ${file}  ${val.padEnd(12)}${extra ? '  +' + extra : ''}${reqs}`);
+              // name/file/extra/reqs are all read back out of refactor-priorities.json —
+              // symbol names, file names, issue keys and requirement names.
+              console.log(`    ${safe(name)}  ${safe(file)}  ${safe(val).padEnd(12)}${extra ? '  +' + safe(extra) : ''}${safe(reqs)}`);
             }
           }
 
           if (rp.cycles?.length > 0) {
             console.log('');
-            for (const c of rp.cycles as Array<{ size: number; participants: Array<{ function: string; file: string }> }>) {
-              const names = c.participants.map(p => p.function).join(' ↔ ');
-              console.log(`    ⚠ Cycle: ${names}`);
+            const cycles = rp.cycles as CycleReport[];
+            for (const c of cycles.slice(0, CYCLE_LINES_SHOWN)) {
+              console.log(`    ${safe(renderCycleLine(c))}`);
             }
+            const moreCycles = omittedDisclosure(cycles.length, CYCLE_LINES_SHOWN, 'cycle');
+            if (moreCycles) console.log(`      ${safe(moreCycles)}`);
           }
 
           console.log('');
-          console.log(`    → ${outputDisplay}refactor-priorities.json`);
+          console.log(`    → ${safe(outputDisplay)}refactor-priorities.json`);
           console.log('');
         }
       } catch (rpErr) {
@@ -658,7 +997,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
             .map(([type, count]) => `${count} ${type}`)
             .join('  ·  ');
 
-          console.log(`    └─ Types: ${typeLabels}`);
+          console.log(`    └─ Types: ${safe(typeLabels)}`);
 
           // Show top 5 clone groups
           if (dup.cloneGroups.length > 0) {
@@ -669,17 +1008,12 @@ After analysis, run 'openlore generate' to create OpenSpec files.
               .slice(0, 5);
 
             for (const group of topGroups) {
-              const files = group.instances.map((i: CloneInstance) => {
-                const fileParts = i.file.split('/');
-                return `${fileParts[fileParts.length - 2]}/${fileParts[fileParts.length - 1]}:${i.functionName}`;
-              }).join('  ');
-
-              console.log(`    ${group.type.padEnd(10)} (${group.instances.length}x, ${group.lineCount} lines): ${files}`);
+              console.log(`    ${safe(renderCloneGroupLine(group))}`);
             }
           }
 
           console.log('');
-          console.log(`    → ${outputDisplay}duplicates.json`);
+          console.log(`    → ${safe(outputDisplay)}duplicates.json`);
           console.log('');
         }
       } catch (dupErr) {
@@ -688,12 +1022,14 @@ After analysis, run 'openlore generate' to create OpenSpec files.
 
       // Detected domains
       if (artifacts.repoStructure.domains.length > 0) {
-        console.log('  Detected Domains:');
+        const rawCandidates = artifacts.repoStructure.statistics.rawDomainCandidateCount
+          ?? artifacts.repoStructure.domains.length;
+        console.log(`  Detected Domains (${rawCandidates} raw candidates → ${artifacts.repoStructure.domains.length} final):`);
         for (let i = 0; i < Math.min(artifacts.repoStructure.domains.length, 6); i++) {
           const domain = artifacts.repoStructure.domains[i];
           const isLast = i === Math.min(artifacts.repoStructure.domains.length, 6) - 1;
           const prefix = isLast ? '└─' : '├─';
-          console.log(`    ${prefix} ${domain.name} (${domain.files.length} files)`);
+          console.log(`    ${prefix} ${safe(domain.name)} (${domain.files.length} files)`);
         }
         if (artifacts.repoStructure.domains.length > 6) {
           console.log(`       ... and ${artifacts.repoStructure.domains.length - 6} more`);
@@ -716,7 +1052,7 @@ After analysis, run 'openlore generate' to create OpenSpec files.
       const digestWritten = await generateCodebaseDigest(
         artifacts.llmContext,
         depGraph,
-        { rootPath, outputDir: outputPath },
+        { rootPath, outputDir: outputPath, repoStructure: artifacts.repoStructure, openspecPath: openloreConfig.openspecPath },
       );
 
       // Generate AI tool config files — prompt user to select which assistants
@@ -744,85 +1080,110 @@ After analysis, run 'openlore generate' to create OpenSpec files.
             analysisDir: analysisDirRef,
             projectName: result.repoMap.metadata.projectName,
             tools: selectedTools,
+            slimDigestDelivered: await (await import('./slim-digest-delivery.js')).slimDigestReachesAgent(rootPath),
           });
         }
       }
 
       // Files generated
       console.log('  Output Files:');
-      console.log(`    ├─ ${outputDisplay}repo-structure.json`);
-      console.log(`    ├─ ${outputDisplay}dependency-graph.json`);
-      console.log(`    ├─ ${outputDisplay}llm-context.json`);
-      console.log(`    ├─ ${outputDisplay}dependencies.mermaid`);
+      console.log(`    ├─ ${safe(outputDisplay)}repo-structure.json`);
+      console.log(`    ├─ ${safe(outputDisplay)}dependency-graph.json`);
+      console.log(`    ├─ ${safe(outputDisplay)}llm-context.json`);
+      console.log(`    ├─ ${safe(outputDisplay)}dependencies.mermaid`);
       if (artifacts.repoStructure.schemas.length > 0) {
-        console.log(`    ├─ ${outputDisplay}schema-inventory.json  (${artifacts.repoStructure.schemas.length} table(s))`);
+        console.log(`    ├─ ${safe(outputDisplay)}schema-inventory.json  (${artifacts.repoStructure.schemas.length} table(s))`);
       }
       if (artifacts.repoStructure.routeInventory.total > 0) {
-        console.log(`    ├─ ${outputDisplay}route-inventory.json  (${artifacts.repoStructure.routeInventory.total} route(s))`);
+        console.log(`    ├─ ${safe(outputDisplay)}route-inventory.json  (${artifacts.repoStructure.routeInventory.total} route(s))`);
       }
       if (artifacts.repoStructure.middleware.length > 0) {
-        console.log(`    ├─ ${outputDisplay}middleware-inventory.json  (${artifacts.repoStructure.middleware.length} middleware entry(ies))`);
+        console.log(`    ├─ ${safe(outputDisplay)}middleware-inventory.json  (${artifacts.repoStructure.middleware.length} middleware entry(ies))`);
       }
       if (artifacts.repoStructure.uiComponents.length > 0) {
-        console.log(`    ├─ ${outputDisplay}ui-inventory.json  (${artifacts.repoStructure.uiComponents.length} UI component(s))`);
+        console.log(`    ├─ ${safe(outputDisplay)}ui-inventory.json  (${artifacts.repoStructure.uiComponents.length} UI component(s))`);
       }
       if (artifacts.repoStructure.envVars.length > 0) {
-        console.log(`    ├─ ${outputDisplay}env-inventory.json  (${artifacts.repoStructure.envVars.length} env var(s))`);
+        console.log(`    ├─ ${safe(outputDisplay)}env-inventory.json  (${artifacts.repoStructure.envVars.length} env var(s))`);
+      }
+      // Listed like the peer inventories, and only when something was recorded — the artifact is
+      // absent on a repository with no site (change: disclose-dynamic-boundary-regions).
+      if (artifacts.dynamicBoundary) {
+        console.log(
+          `    ├─ ${safe(outputDisplay)}dynamic-boundary.json  (${artifacts.dynamicBoundary.totalSites} `
+          + `dispatch site(s) the call graph cannot follow, in ${artifacts.dynamicBoundary.totalFiles} file(s))`,
+        );
       }
       // CODEBASE.md (digestWritten) is the last branch when present, so it owns the
       // └─ corner; otherwise the corner falls to ARCHITECTURE.md / SUMMARY.md.
       if (architectureMdWritten) {
-        console.log(`    ├─ ${outputDisplay}SUMMARY.md`);
-        console.log(`    ${digestWritten ? '├─' : '└─'} ${outputDisplay}ARCHITECTURE.md`);
+        console.log(`    ├─ ${safe(outputDisplay)}SUMMARY.md`);
+        console.log(`    ${digestWritten ? '├─' : '└─'} ${safe(outputDisplay)}ARCHITECTURE.md`);
       } else {
-        console.log(`    ${digestWritten ? '├─' : '└─'} ${outputDisplay}SUMMARY.md`);
+        console.log(`    ${digestWritten ? '├─' : '└─'} ${safe(outputDisplay)}SUMMARY.md`);
       }
       if (digestWritten) {
-        console.log(`    └─ ${outputDisplay}CODEBASE.md`);
-        console.log('');
-        console.log('  Agent setup (one-time):');
-        console.log(`    Add to your agent context file (CLAUDE.md / QWEN.md / GIGACODE.md / AGENTS.md / .clinerules):`);
-        console.log('');
-        console.log(`    @.openlore/analysis/CODEBASE.md`);
-        console.log('');
-        console.log('    ## openlore MCP tools — when to use them');
-        console.log('    | Situation                                       | Tool                              |');
-        console.log('    |-------------------------------------------------|-----------------------------------|');
-        console.log("    | Don't know which file/function handles a concept | search_code                      |");
-        console.log('    | Need call topology across many files            | get_subgraph / analyze_impact     |');
-        console.log('    | Starting a new task on an unfamiliar codebase   | orient                            |');
-        console.log('    | Planning where to add a feature                 | suggest_insertion_points          |');
-        console.log('    | Checking if code still matches spec             | check_spec_drift                  |');
-        console.log('    | Finding spec requirements by meaning            | search_specs                      |');
-      }
-      console.log('');
-      if (aiConfigsCreated.length > 0) {
-        console.log('  Agent config files:');
-        for (const { rel, created } of aiConfigsCreated) {
-          const tag = created ? '(created)' : '(already exists)';
-          console.log(`    ├─ ${rel}  ${tag}`);
+        // The slim digest can fail on its own (CODEBASE.md is still written): list only what exists.
+        let slimWritten = false;
+        try { slimWritten = lstatSync(join(outputPath, ARTIFACT_SLIM_DIGEST)).isFile(); } catch { /* absent */ }
+        if (slimWritten) {
+          console.log(`    ├─ ${safe(outputDisplay)}CODEBASE.md`);
+          console.log(`    └─ ${safe(outputDisplay)}CODEBASE.slim.md`);
+        } else {
+          console.log(`    └─ ${safe(outputDisplay)}CODEBASE.md`);
         }
-      } else {
-        console.log('  Agent config files: not generated');
-        console.log('    Tip: Re-run with --ai-configs to generate context files (CLAUDE.md / QWEN.md / GIGACODE.md / .cursorrules / AGENTS.md), etc.');
+        // Agent-onboarding tip — skipped when `openlore install` runs analyze
+        // (install wires CLAUDE.md/.mcp.json/hooks itself, so this would contradict it).
+        if (!options.embedded) {
+          console.log('');
+          console.log(agentSetupTip(safe(outputDisplay)));
+        }
       }
-      console.log('');
+      // "Agent config files" is install's concern; skip it on the embedded path so a
+      // user running `openlore install` never sees the contradictory "not generated" tip.
+      if (!options.embedded) {
+        console.log('');
+        if (aiConfigsCreated.length > 0) {
+          console.log('  Agent config files:');
+          for (const { rel, created, refused } of aiConfigsCreated) {
+            const tag = created ? '(created)' : refused ? '(not written: its path goes through a symbolic link)' : '(already exists)';
+            console.log(`    ├─ ${safe(rel)}  ${tag}`);
+          }
+        } else {
+          console.log('  Agent config files: not generated');
+          console.log('    Tip: Re-run with --ai-configs to generate CLAUDE.md, .cursorrules, AGENTS.md, etc.');
+        }
+        console.log('');
+      }
 
       // ========================================================================
       // PHASE 5: BUILD SEARCH INDEX
       // ========================================================================
       // Always build an index so orient() works. With embeddings when available,
       // otherwise (or with --no-embed) a keyword-only BM25 index.
-      await runEmbedStep(rootPath, outputPath, openloreConfig, opts.force ?? false, result.artifacts.llmContext, keywordOnly, cleanState);
+      await runEmbedStep(
+        rootPath,
+        outputPath,
+        openloreConfig,
+        opts.force ?? false,
+        result.artifacts.llmContext,
+        keywordOnly,
+        options.freshSpecDirectory === true,
+        opts.include,
+        opts.exclude,
+        result.generationId,
+        opts.wait ?? false,
+        clean,
+      );
 
       // Duration
       const totalDuration = Date.now() - startTime;
       console.log(`  Total time: ${formatDuration(totalDuration)}`);
       console.log('');
 
-      logger.success('Ready for generation!');
+      logger.success('Index ready.');
       logger.blank();
-      logger.info('Next step', "Run 'openlore generate' to create OpenSpec files");
+      if (!options.embedded) logger.info('Next step', 'Ask about the code: openlore orient "<task>" (spec generation is optional: openlore generate)');
 
     } catch (error) {
       logger.error(`Analysis failed: ${(error as Error).message}`);
@@ -830,6 +1191,8 @@ After analysis, run 'openlore generate' to create OpenSpec files.
         console.error(error);
       }
       process.exitCode = 1;
+    } finally {
+      restoreConfigRoot();
     }
   });
 
@@ -849,231 +1212,105 @@ async function runEmbedStep(
   force: boolean,
   llmContext: import('../../core/analyzer/artifact-generator.js').LLMContext | null,
   keywordOnly = false,
-  /** The commit a clean checkout was built from, or why there is none. */
-  clean: { commit?: string; reason?: string } = {},
+  freshSpecDirectory = false,
+  include: string[] = [],
+  exclude: string[] = [],
+  generationId?: string,
+  waitForLock = false,
+  clean?: { commit?: string; reason?: string },
 ): Promise<void> {
-  const cleanCommit = clean.commit;
-  console.log(keywordOnly ? '  Building keyword (BM25) search index...' : '  Building semantic vector index...');
-  try {
-    const { EmbeddingService } = await import('../../core/analyzer/embedding-service.js');
-    const { VectorIndex } = await import('../../core/analyzer/vector-index.js');
-    const { publishedAnalysisFingerprint } = await import('../../core/analyzer/vector-store.js');
-    const analysisFingerprint = publishedAnalysisFingerprint(outputPath);
-
-    // Resolve embedding service — best-effort. When --no-embed was passed
-    // (keywordOnly) or none is configured we build a keyword-only (BM25) index
-    // rather than aborting the whole index build.
-    let embedSvc: InstanceType<typeof EmbeddingService> | null = null;
-    if (!keywordOnly) {
-      try {
-        embedSvc = EmbeddingService.fromEnv();
-      } catch {
-        const cfg = openloreConfig ?? await readOpenLoreConfig(rootPath);
-        embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
-      }
-    }
-
-    // Load context from disk if not provided (cache hit path). The call graph is
-    // not in the artifact any more (PDLC-156) — attach it from call-graph.db, or
-    // the cached path would index signatures only.
-    if (!llmContext) {
-      try {
-        const raw = await readFile(join(outputPath, 'llm-context.json'), 'utf-8');
-        llmContext = attachCallGraphFromStore(JSON.parse(raw), outputPath);
-      } catch {
-        console.log('    ⚠ Could not read llm-context.json — run openlore analyze --force');
+  // With no OpenSpec corpus the skip note names the sources found and looked for (task 12.1).
+  // A spec root outside the writable repository cannot be indexed, but does
+  // not prevent local code search. The spec builder reports that condition.
+  let specsDir: string | undefined;
+  try { specsDir = join(resolveOpenspecDir(rootPath, openloreConfig?.openspecPath ?? OPENSPEC_DIR), OPENSPEC_SPECS_SUBDIR); }
+  catch { /* reported during spec indexing */ }
+  const noCorpus = !specsDir || (await fileExists(specsDir)) ? undefined : (await anchorOnlyState(rootPath, openloreConfig)).text;
+  const reporter = {
+    report(event: IndexReport): void {
+      if (event.detail?.startsWith('Index transfer proof not issued:')) {
+        console.log(`    ℹ ${safe(event.detail)}`);
         return;
       }
-    }
-
-    const cg = llmContext!.callGraph;
-    const sigs = llmContext!.signatures ?? [];
-
-    if (!cg || cg.nodes.length === 0) {
-      if (VectorIndex.exists(outputPath)) {
-        // A project can lose its last function. Retire the previous generation.
-        await VectorIndex.build(outputPath, [], sigs, new Set(), new Set(), null, undefined, false, analysisFingerprint);
-      } else {
-        console.log('    ⚠ No call graph data — function index skipped');
-      }
-    } else {
-      const hubIds = new Set(cg.hubFunctions.map(f => f.id));
-      const entryIds = new Set(cg.entryPoints.map(f => f.id));
-
-      const fileContents = new Map<string, string>();
-      const uniquePaths = new Set(cg.nodes.map(n => n.filePath));
-      await Promise.all([...uniquePaths].map(async fp => {
-        try {
-          fileContents.set(fp, await readFile(join(rootPath, fp), 'utf-8'));
-        } catch { /* skip unreadable files */ }
-      }));
-
-      // Build with the embedder when available; if a configured embedder fails
-      // at runtime (endpoint unreachable), warn and fall back to a BM25 index
-      // rather than producing nothing.
-      let result;
-      try {
-        result = await VectorIndex.build(
-          outputPath, cg.nodes, sigs, hubIds, entryIds, embedSvc, fileContents,
-          /* incremental */ !force, analysisFingerprint,
-        );
-      } catch (buildErr) {
-        if (embedSvc) {
-          // A store that refused the new generation is not an embedding failure.
-          const { IndexPublicationError } = await import('../../core/analyzer/vector-store.js');
-          const failure = buildErr instanceof IndexPublicationError
-            ? `Publishing the semantic search index failed (${(buildErr.cause as Error)?.message ?? buildErr.message})`
-            : `Embedding failed (${(buildErr as Error).message})`;
-          console.log(`    ⚠ ${failure} — building keyword (BM25) index instead.`);
-          result = await VectorIndex.build(
-            outputPath, cg.nodes, sigs, hubIds, entryIds, null, fileContents,
-            /* incremental */ false, analysisFingerprint,
-          );
-        } else {
-          throw buildErr;
-        }
-      }
-
-      if (result.hasEmbeddings) {
-        const cacheNote = result.reused > 0 ? ` (${result.embedded} embedded, ${result.reused} cached)` : '';
-        console.log(`    ✓ Function index built (${result.total} functions${cacheNote}, ${fileContents.size} files with skeleton bodies)`);
-      } else {
-        console.log(`    ✓ Built keyword (BM25) search index (${result.total} functions) — set EMBED_BASE_URL/EMBED_MODEL or add "embedding" to .openlore/config.json for semantic search.`);
-      }
-      console.log(`    → ${displayPathArg(rootPath, outputPath)}vector-index/`);
-    }
-
-    // Build the literal-text line index (BM25-only, separate from the symbol
-    // index) so literal strings in markup/text — UI copy, error messages — are
-    // findable even when they extract no symbols. Non-fatal.
-    const textPublished = await runTextLineIndexing(rootPath, outputPath, analysisFingerprint, cleanCommit);
-    if (textPublished) await clearDelta(outputPath);
-
-    const specGeneration = await runSpecIndexing(rootPath, outputPath, openloreConfig, keywordOnly, analysisFingerprint);
-    // The proof is optional: without it the index stays local. Say why it
-    // is missing so a publisher can fix the checkout instead of guessing.
-    let withheld = clean.reason;
-    if (cleanCommit) {
-      const fp = JSON.parse(await readFile(join(outputPath, ARTIFACT_FINGERPRINT), 'utf8'));
-      if (!textPublished) withheld = 'the text index was not published';
-      else if (!textPublished.proof) withheld = textPublished.withheld ?? 'the text index could not be checked against Git';
-      else if (specGeneration === undefined) withheld = 'the specification index was not published';
-      else if (fp.truncated || !fp.inputsSha256) withheld = 'the analysis stopped at its file limit or has unsupported settings';
-      else if (!fp.hash || fp.hash !== analysisFingerprint) withheld = 'some source files could not be read or changed during the build';
-      else if (fp.commit !== cleanCommit || cleanCommit !== await cleanBuildCommit(rootPath)) withheld = 'the checkout changed during the build';
-      else {
-        const { names, textInputsSha256 } = textPublished.proof;
-        const { generation: textGeneration } = JSON.parse(await readFile(join(outputPath, 'text-line-index/text_lines.index.json'), 'utf8'));
-        await writeFile(writeUnderApprovedDir(outputPath, 'text-sources.json'), JSON.stringify(names));
-        await writeAtomically(outputPath, ARTIFACT_FINGERPRINT,
-          JSON.stringify({ ...fp, cleanBuildCommit: cleanCommit, specGeneration, textGeneration, textInputsSha256 }));
-      }
-    }
-    if (withheld) console.log(`    ℹ Index transfer proof not issued: ${withheld}. Local search is unaffected.`);
-  } catch (embedErr) {
-    console.log(`    ✗ Vector index failed: ${(embedErr as Error).message}`);
-  }
-  console.log('');
-}
-
-// ============================================================================
-// TEXT-LINE INDEXING HELPER
-// ============================================================================
-
-/**
- * Build the literal-text line index over all walked files. Reuses the same
- * FileWalker as analysis (so it honours ignore rules and skips binaries), reads
- * each file, and indexes its non-blank lines. Non-fatal: a failure here never
- * breaks `analyze`.
- */
-async function runTextLineIndexing(rootPath: string, outputPath: string, analysisFingerprint: string | null, commit?: string) {
+      const label = event.index === 'function' ? 'Function index' : event.index === 'text' ? 'Text line index' : 'Spec index';
+      if (event.index === 'spec' && (event.status === 'warning' || event.status === 'skip')) {
+        console.log(formatSpecIndexFailure(event.detail ?? 'unknown error', freshSpecDirectory, defaultSpecsDir(rootPath), noCorpus));
+      } else if (event.status === 'warning') console.log(`    ⚠ ${label} skipped: ${safe(event.detail ?? 'unknown error')}`);
+      else if (event.status === 'skip') console.log(`    ℹ ${label} skipped${event.detail ? `: ${safe(event.detail)}` : ''}`);
+      else if (event.status === 'complete') console.log(`    ✓ ${label} built${event.detail ? ` ${safe(event.detail)}` : ''}`);
+    },
+  };
   try {
-    const { FileWalker } = await import('../../core/analyzer/file-walker.js');
-    const { TextLineIndex, TEXT_INDEX_MAX_FILE_BYTES } = await import('../../core/analyzer/text-line-index.js');
-    const { readFile: read } = await import('node:fs/promises');
-
-    const walk = await new FileWalker(rootPath).walk();
-    const proof = commit ? await textInputProof(rootPath, commit) : undefined;
-    const files: { filePath: string; content: string }[] = [];
-    await Promise.all(
-      walk.files.map(async (f) => {
-        if (f.size > TEXT_INDEX_MAX_FILE_BYTES) {
-          proof?.oversized(f.path);
-          return;
-        }
-        try {
-          const bytes = await read(f.absolutePath);
-          files.push({ filePath: f.path, content: bytes.toString('utf8') });
-          proof?.add(f.path, bytes);
-        } catch {
-          proof?.unreadable(f.path); // Keep local search, never certify a partial read.
-        }
-      }),
-    );
-
-    const { lines, files: indexedFiles } = await TextLineIndex.build(outputPath, files, analysisFingerprint);
-    console.log(`    ✓ Text line index built (${lines} lines across ${indexedFiles} files)`);
-    console.log(`    → ${displayPathArg(rootPath, outputPath)}text-line-index/`);
-    return { proof: proof?.finish(), withheld: proof?.reason };
-  } catch (err) {
-    console.log(`    ⚠ Text line index skipped: ${(err as Error).message}`);
-    return undefined;
+    await buildAnalysisIndexes({
+      rootPath,
+      outputPath,
+      config: openloreConfig,
+      force,
+      llmContext,
+      keywordOnly,
+      freshSpecDirectory,
+      include,
+      exclude,
+      generationId,
+      waitForLock,
+      clean,
+      reporter,
+    });
+  } catch (error) {
+    // Contention is fatal by design: the alternative — the historical one — was to write a
+    // keyword-only index over a build already in flight and exit 0, leaving a repository
+    // silently without vectors (spec `analyzer` IndexLockContentionIsNeverASilentDowngrade).
+    if (error instanceof VectorIndexLockContendedError) {
+      throw new Error(
+        `${error.message}\n    Re-run with \`openlore analyze --wait\` to wait for it, or stop the other process.`,
+        { cause: error },
+      );
+    }
+    throw error;
   }
 }
 
-// ============================================================================
-// SPEC INDEXING HELPER
-// ============================================================================
-
 /**
- * Index OpenSpec specs into the vector index.
- * Looks for specs in <rootPath>/openspec/specs/ (configured or default).
- * Non-fatal: prints a warning if no specs found or embedding fails.
+ * The specs directory `openlore init` creates, resolved against a repository root.
+ *
+ * An empty directory THERE is OpenLore's own artifact; an empty one at a configured
+ * `openspecPath` is the user's, and worth a warning.
  */
-async function runSpecIndexing(
-  rootPath: string,
-  outputPath: string,
-  openloreConfig: OpenLoreConfig | null,
-  keywordOnly = false,
-  analysisFingerprint: string | null = null,
-): Promise<string | null | undefined> {
-  const { join: pathJoin } = await import('node:path');
-  const { SpecVectorIndex } = await import('../../core/analyzer/spec-vector-index.js');
-  const { readOpenLoreConfig } = await import('../../core/services/config-manager.js');
+export function defaultSpecsDir(rootPath: string): string {
+  return join(rootPath, 'openspec', 'specs');
+}
 
-  // Resolve embedding service — best-effort. When --no-embed was passed
-  // (keywordOnly) or none is configured we build a keyword-only (BM25) spec
-  // index rather than skipping spec search entirely.
-  let embedSvc: InstanceType<typeof EmbeddingService> | null = null;
-  if (!keywordOnly) {
-    try {
-      embedSvc = EmbeddingService.fromEnv();
-    } catch {
-      const cfg = openloreConfig ?? await readOpenLoreConfig(rootPath);
-      embedSvc = cfg ? EmbeddingService.fromConfig(cfg) : null;
+export function formatSpecIndexFailure(
+  message: string,
+  freshSpecDirectory: boolean,
+  /**
+   * The resolved default specs directory for this repository. Compared as a PATH, not as a
+   * slash pattern over the prose: a regex built from `openspec/specs` never matched a Windows
+   * `C:\repo\openspec\specs`, so the whole distinction was inert there, and it matched any
+   * configured path ending in those two segments — `vendor/openspec/specs`, `docs/openspec/specs`
+   * — which are the user's, not ours (change: fix-spec-skip-path-comparison).
+   */
+  defaultSpecs?: string,
+  /** The sentence of `anchorOnlyState`, when the caller has read the other spec sources. */
+  noCorpus: string = noSpecSourceText(),
+): string {
+  if (message.includes('No OpenSpec specs directory')) {
+    return `    ℹ Spec index skipped: ${noCorpus}`;
+  }
+  if (message.includes('exists but contains no spec.md files')) {
+    // change: align-first-run-ctas-with-repo-shape — an empty specs directory OpenLore's own
+    // `init` created is expected state, not a warning.
+    //
+    // This used to require `freshSpecDirectory`, which is true only on the run that created the
+    // directory, so every LATER run of a merely-initialized repository warned about a directory
+    // OpenLore had made itself. The honest discriminator is not WHEN the directory appeared but
+    // WHOSE it is: the default `openspec/specs` location is ours, and a configured
+    // `openspecPath` is the user's — an empty one there means their specs are somewhere else,
+    // which is worth a warning (change: fix-self-inflicted-spec-warning).
+    const ours = freshSpecDirectory || (defaultSpecs !== undefined && message.includes(defaultSpecs));
+    if (ours) {
+      return '    ℹ No specs yet — optional: run "openlore generate" (requires an LLM provider; see "openlore features")';
     }
   }
-
-  // Locate specs directory
-  const specsDir = pathJoin(rootPath, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR);
-  if (!(await fileExists(specsDir))) {
-    console.log(`    ℹ No ${OPENSPEC_DIR}/${OPENSPEC_SPECS_SUBDIR}/ directory found — spec index skipped`);
-    return null;
-  }
-
-  const mappingJsonPath = pathJoin(outputPath, 'mapping.json');
-
-  try {
-    const decisionsDir = pathJoin(rootPath, OPENSPEC_DIR, OPENSPEC_DECISIONS_SUBDIR);
-    const { recordCount, hasEmbeddings } = await SpecVectorIndex.build(outputPath, specsDir, embedSvc, mappingJsonPath, decisionsDir, analysisFingerprint);
-    const specNote = hasEmbeddings ? '' : ' (keyword/BM25 — set EMBED_* for semantic spec search)';
-    console.log(`    ✓ Spec index built (${recordCount} sections)${specNote}`);
-    console.log(`    → ${displayPathArg(rootPath, outputPath)}vector-index/`);
-    const descriptor = JSON.parse(await readFile(pathJoin(outputPath, 'vector-index/specs.index.json'), 'utf8'));
-    return descriptor.generation;
-  } catch (err) {
-    console.log(`    ⚠ Spec index skipped: ${(err as Error).message}`);
-    if (/contains no spec\.md files|No spec sections could be parsed/.test((err as Error).message)) return null;
-    return undefined;
-  }
+  return `    ⚠ Spec index skipped: ${message}`;
 }

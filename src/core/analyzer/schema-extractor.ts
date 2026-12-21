@@ -10,9 +10,13 @@
  * Uses regex-based analysis without requiring tree-sitter.
  */
 
-import { readFile } from 'node:fs/promises';
 import { extname, relative } from 'node:path';
 import { getSkeletonContent } from './code-shaper.js';
+import {
+  mapFilesBounded,
+  readSourceCapped,
+  type OversizedFileObserver,
+} from './bounded-file-scan.js';
 
 // ============================================================================
 // TYPES
@@ -57,8 +61,14 @@ function isAuditField(name: string): boolean {
 // HELPERS
 // ============================================================================
 
-function lineOfIndex(source: string, index: number): number {
-  return source.slice(0, index).split('\n').length;
+/** 1-based line of an index. The indexes of one counter must not go down: each newline is counted once. */
+function lineCounter(source: string): (index: number) => number {
+  let line = 1;
+  let from = 0;
+  return (index) => {
+    for (let at = source.indexOf('\n', from); at !== -1 && at < index; at = source.indexOf('\n', from)) { line++; from = at + 1; }
+    return line;
+  };
 }
 
 // ============================================================================
@@ -66,19 +76,24 @@ function lineOfIndex(source: string, index: number): number {
 // ============================================================================
 
 // model User { ... }
-const PRISMA_MODEL_RE = /^model\s+(\w+)\s*\{([^}]+)\}/gm;
+// Body EXCLUDES `{` rather than being length-bounded: a Prisma model body contains no
+// nested braces, so excluding the opener makes the scan stop at the next `model X {`
+// instead of running to EOF (measured 2ms vs 4.8s for the bounded form on a hostile
+// file) — and, unlike a bound, it cannot silently drop a genuinely large model.
+const PRISMA_MODEL_RE = /^model\s+(\w+)\s*\{([^{}]+)\}/gm;
 // field line: fieldName  FieldType? @...
 const PRISMA_FIELD_RE = /^\s{1,4}(\w+)\s+(\w+)(\?)?/m;
 
-function parsePrisma(source: string, rel: string): SchemaTable[] {
+function parsePrisma(source: string, rel: string, keepAudit = false): SchemaTable[] {
   const tables: SchemaTable[] = [];
   const modelRe = new RegExp(PRISMA_MODEL_RE.source, PRISMA_MODEL_RE.flags);
   let m: RegExpExecArray | null;
+  const lineOf = lineCounter(source);
 
   while ((m = modelRe.exec(source)) !== null) {
     const name = m[1];
     const body = m[2];
-    const line = lineOfIndex(source, m.index);
+    const line = lineOf(m.index);
     const fields: SchemaField[] = [];
 
     for (const rawLine of body.split('\n')) {
@@ -86,7 +101,7 @@ function parsePrisma(source: string, rel: string): SchemaTable[] {
       if (!fm) continue;
       const fieldName = fm[1];
       if (fieldName.startsWith('@') || fieldName === '@@') continue;
-      if (isAuditField(fieldName)) continue;
+      if (!keepAudit && isAuditField(fieldName)) continue;
       fields.push({
         name: fieldName,
         type: fm[2],
@@ -106,19 +121,20 @@ function parsePrisma(source: string, rel: string): SchemaTable[] {
 
 // @Entity() ... class ClassName { ... }
 // We capture class name after @Entity decorator region.
-const TYPEORM_ENTITY_RE = /@Entity\s*\([^)]*\)[^]*?class\s+(\w+)/g;
+const TYPEORM_ENTITY_RE = /@Entity\s*\([^)]{0,400}\)[^]{0,20000}?class\s+(\w+)/g;
 // @Column() / @PrimaryGeneratedColumn() etc before fieldName: FieldType
 const TYPEORM_COLUMN_RE = /@(?:Column|PrimaryGeneratedColumn|PrimaryColumn|CreateDateColumn|UpdateDateColumn|DeleteDateColumn|ManyToOne|OneToMany|ManyToMany|OneToOne|JoinColumn|JoinTable)\s*\([^)]*\)\s*\n\s*(\w+)\s*[?!]?\s*:\s*([^;\n]+)/g;
 const TYPEORM_CLASS_BODY_RE = /class\s+\w+[^{]*\{([^]*?)^}/m;
 
-function parseTypeOrm(source: string, rel: string): SchemaTable[] {
+function parseTypeOrm(source: string, rel: string, keepAudit = false): SchemaTable[] {
   const tables: SchemaTable[] = [];
   const entityRe = new RegExp(TYPEORM_ENTITY_RE.source, TYPEORM_ENTITY_RE.flags);
   let em: RegExpExecArray | null;
+  const lineOf = lineCounter(source);
 
   while ((em = entityRe.exec(source)) !== null) {
     const name = em[1];
-    const line = lineOfIndex(source, em.index);
+    const line = lineOf(em.index);
     const fields: SchemaField[] = [];
 
     // Extract class body starting from the match
@@ -130,7 +146,7 @@ function parseTypeOrm(source: string, rel: string): SchemaTable[] {
       let cm: RegExpExecArray | null;
       while ((cm = colRe.exec(body)) !== null) {
         const fieldName = cm[1];
-        if (isAuditField(fieldName)) continue;
+        if (!keepAudit && isAuditField(fieldName)) continue;
         fields.push({
           name: fieldName,
           type: cm[2].trim().replace(/;.*$/, ''),
@@ -150,27 +166,28 @@ function parseTypeOrm(source: string, rel: string): SchemaTable[] {
 // ============================================================================
 
 // export const users = pgTable('users', { ... })
-const DRIZZLE_TABLE_RE = /(?:export\s+(?:const|let)\s+(\w+)\s*=\s*)?(?:pgTable|mysqlTable|sqliteTable)\s*\(\s*['"`](\w+)['"`]\s*,\s*\{([^}]+)\}/g;
+const DRIZZLE_TABLE_RE = /(?:export\s+(?:const|let)\s+(\w+)\s*=\s*)?(?:pgTable|mysqlTable|sqliteTable)\s*\(\s*['"`](\w+)['"`]\s*,\s*\{([^}]{0,20000})\}/g;
 // fieldName: columnType(...)
 const DRIZZLE_FIELD_RE = /^\s{1,6}(\w+)\s*:\s*([\w.]+)\s*\(/m;
 
-function parseDrizzle(source: string, rel: string): SchemaTable[] {
+function parseDrizzle(source: string, rel: string, keepAudit = false): SchemaTable[] {
   const tables: SchemaTable[] = [];
   const tableRe = new RegExp(DRIZZLE_TABLE_RE.source, DRIZZLE_TABLE_RE.flags);
   let m: RegExpExecArray | null;
+  const lineOf = lineCounter(source);
 
   while ((m = tableRe.exec(source)) !== null) {
     // Prefer the table name literal (m[2]) over the variable name (m[1])
     const name = m[2] || m[1] || 'unknown';
     const body = m[3];
-    const line = lineOfIndex(source, m.index);
+    const line = lineOf(m.index);
     const fields: SchemaField[] = [];
 
     for (const rawLine of body.split('\n')) {
       const fm = DRIZZLE_FIELD_RE.exec(rawLine);
       if (!fm) continue;
       const fieldName = fm[1];
-      if (isAuditField(fieldName)) continue;
+      if (!keepAudit && isAuditField(fieldName)) continue;
       fields.push({
         name: fieldName,
         type: fm[2],
@@ -195,14 +212,15 @@ const SQLALCHEMY_COLUMN_RE = /^\s{4}(\w+)\s*=\s*(?:mapped_column|Column)\s*\(\s*
 // nullable: nullable=True (default) or nullable=False
 const SQLALCHEMY_NULLABLE_RE = /nullable\s*=\s*(True|False)/;
 
-function parseSqlAlchemy(source: string, rel: string): SchemaTable[] {
+function parseSqlAlchemy(source: string, rel: string, keepAudit = false): SchemaTable[] {
   const tables: SchemaTable[] = [];
   const classRe = new RegExp(SQLALCHEMY_MODEL_RE.source, SQLALCHEMY_MODEL_RE.flags);
   let cm: RegExpExecArray | null;
+  const lineOf = lineCounter(source);
 
   while ((cm = classRe.exec(source)) !== null) {
     const name = cm[1];
-    const line = lineOfIndex(source, cm.index);
+    const line = lineOf(cm.index);
     const fields: SchemaField[] = [];
 
     // Capture up to next class or end of file
@@ -214,7 +232,7 @@ function parseSqlAlchemy(source: string, rel: string): SchemaTable[] {
       const fm = SQLALCHEMY_COLUMN_RE.exec(rawLine);
       if (!fm) continue;
       const fieldName = fm[1];
-      if (fieldName.startsWith('_') || isAuditField(fieldName)) continue;
+      if (fieldName.startsWith('_') || (!keepAudit && isAuditField(fieldName))) continue;
       const nullableMatch = SQLALCHEMY_NULLABLE_RE.exec(rawLine);
       // SQLAlchemy columns are nullable by default
       const nullable = nullableMatch ? nullableMatch[1] === 'True' : true;
@@ -242,8 +260,12 @@ const JPA_ENTITY_CLASS_RE = /@(?:Entity|MappedSuperclass)\b[\s\S]*?\bclass\s+(\w
 const JPA_TABLE_RE = /@Table\s*\([^)]*\bname\s*=\s*"([^"]+)"/;
 // A persistent field: `[modifiers] Type name [= …];` at class-body level.
 // Methods never match because a `;`/`=` must follow the name (methods have `(`).
+// The type capture excludes SPACE. With ' ' inside the class and `\s+` immediately
+// after it, every space was claimable by either side — an ambiguity that, combined
+// with the `(?:final\s+|…)*` prefix, made a long `private final final …` line
+// quadratic. Multi-word generic types still match via the explicit space group.
 const JPA_FIELD_RE =
-  /^(?:private|protected|public)\s+(?:final\s+|transient\s+|volatile\s+)*([\w.<>[\], ]+?)\s+(\w+)\s*[;=]/;
+  /^(?:private|protected|public)\s+(?:final\s+|transient\s+|volatile\s+)*([\w.<>[\],]+(?:\s+[\w.<>[\],]+)*?)\s+(\w+)\s*[;=]/;
 
 /**
  * Parse JPA / Hibernate entities from a Java source file. Captures the table
@@ -252,13 +274,13 @@ const JPA_FIELD_RE =
  * @Id / @NotNull / @NotBlank / nullable = false). @Transient and static fields
  * are skipped — they are not persisted.
  */
-function parseJpaEntity(source: string, rel: string): SchemaTable[] {
+function parseJpaEntity(source: string, rel: string, keepAudit = false): SchemaTable[] {
   const classMatch = source.match(JPA_ENTITY_CLASS_RE);
   if (!classMatch) return [];
 
   const name = classMatch[1];
   const tableMatch = source.match(JPA_TABLE_RE);
-  const line = lineOfIndex(source, classMatch.index ?? 0);
+  const line = lineCounter(source)(classMatch.index ?? 0);
 
   const lines = source.split('\n');
   const startLine = source.slice(0, classMatch.index ?? 0).split('\n').length - 1;
@@ -293,7 +315,7 @@ function parseJpaEntity(source: string, rel: string): SchemaTable[] {
         const isTransient = /@Transient\b/.test(pendingAnn.join(' '));
         if (fieldMatch && !isStatic && !isTransient) {
           const fieldName = fieldMatch[2];
-          if (!isAuditField(fieldName) && !seen.has(fieldName)) {
+          if ((keepAudit || !isAuditField(fieldName)) && !seen.has(fieldName)) {
             seen.add(fieldName);
             const ann = pendingAnn.join(' ');
             const nullable = !(
@@ -322,6 +344,41 @@ function parseJpaEntity(source: string, rel: string): SchemaTable[] {
 // ============================================================================
 
 /**
+ * Parse one file's text into its schema tables: the per-file step of {@link extractSchemas}.
+ * Exported so the datastore access graph reads a base blob or an edited file with the SAME parser
+ * the inventory uses (change: add-datastore-access-graph). `keepAuditFields` keeps the audit
+ * columns the inventory omits for brevity: a dropped `created_at` is still a dropped column.
+ */
+export function parseSchemaSource(
+  raw: string,
+  ext: string,
+  rel: string,
+  options: { keepAuditFields?: boolean } = {},
+): SchemaTable[] {
+  const keepAudit = options.keepAuditFields === true;
+  // Java entities are parsed from raw source — annotations and field
+  // declarations must survive intact (the TS/Py skeletonizer would mangle them).
+  if (ext === '.java') {
+    return /@(?:Entity|MappedSuperclass)\b/.test(raw) ? parseJpaEntity(raw, rel, keepAudit) : [];
+  }
+
+  const source = getSkeletonContent(raw, ext === '.py' ? 'python' : 'typescript');
+
+  if (ext === '.prisma') {
+    return parsePrisma(source, rel, keepAudit);
+  } else if (ext === '.py' && (source.includes('Column(') || source.includes('mapped_column('))) {
+    return parseSqlAlchemy(source, rel, keepAudit);
+  } else if (ext === '.ts' || ext === '.tsx') {
+    if (source.includes('@Entity(') || source.includes('@Entity()')) {
+      return parseTypeOrm(source, rel, keepAudit);
+    } else if (/pgTable|mysqlTable|sqliteTable/.test(source)) {
+      return parseDrizzle(source, rel, keepAudit);
+    }
+  }
+  return [];
+}
+
+/**
  * Extract database schema tables from a list of absolute file paths.
  *
  * @param filePaths - Absolute paths to source files
@@ -329,48 +386,25 @@ function parseJpaEntity(source: string, rel: string): SchemaTable[] {
  */
 export async function extractSchemas(
   filePaths: string[],
-  rootDir: string
+  rootDir: string,
+  onOversized?: OversizedFileObserver,
 ): Promise<SchemaTable[]> {
-  const results: SchemaTable[] = [];
+  // Per-file-then-flatten, over a BOUNDED scan. Returning each file's tables and flattening in
+  // `filePaths` order keeps the inventory a pure function of the file list; pushing into a shared
+  // array from inside the callbacks appended in I/O-completion order, which made the artifact's
+  // bytes depend on disk timing (change: fix-artifact-output-determinism) and would additionally
+  // have made the order depend on the scan's concurrency.
+  const perFile = await mapFilesBounded(filePaths, async (filePath): Promise<SchemaTable[]> => {
+    const ext = extname(filePath).toLowerCase();
+    const rel = relative(rootDir, filePath);
 
-  await Promise.all(
-    filePaths.map(async filePath => {
-      const ext = extname(filePath).toLowerCase();
-      const rel = relative(rootDir, filePath);
-      let raw: string;
+    const raw = await readSourceCapped(filePath, undefined, onOversized);
+    if (raw === null) return [];
 
-      try {
-        raw = await readFile(filePath, 'utf-8');
-      } catch {
-        return;
-      }
+    return parseSchemaSource(raw, ext, rel);
+  });
 
-      // Java entities are parsed from raw source — annotations and field
-      // declarations must survive intact (the TS/Py skeletonizer would mangle them).
-      if (ext === '.java') {
-        if (/@(?:Entity|MappedSuperclass)\b/.test(raw)) {
-          results.push(...parseJpaEntity(raw, rel));
-        }
-        return;
-      }
-
-      const source = getSkeletonContent(raw, ext === '.py' ? 'python' : 'typescript');
-
-      if (ext === '.prisma') {
-        results.push(...parsePrisma(source, rel));
-      } else if (ext === '.py' && (source.includes('Column(') || source.includes('mapped_column('))) {
-        results.push(...parseSqlAlchemy(source, rel));
-      } else if (ext === '.ts' || ext === '.tsx') {
-        if (source.includes('@Entity(') || source.includes('@Entity()')) {
-          results.push(...parseTypeOrm(source, rel));
-        } else if (/pgTable|mysqlTable|sqliteTable/.test(source)) {
-          results.push(...parseDrizzle(source, rel));
-        }
-      }
-    })
-  );
-
-  return results;
+  return perFile.flat();
 }
 
 /**

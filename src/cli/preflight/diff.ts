@@ -15,13 +15,14 @@
  * by the caller via the node table.
  */
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { stat, readdir, readFile, access } from 'node:fs/promises';
+import { stat, readdir, access } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
 import { OPENLORE_DIR } from '../../constants.js';
+import { gitPathArgs } from '../../utils/git-args.js';
+import { execFileGit as execFileAsync } from '../../utils/git-exec.js';
+import { PREFLIGHT_SKIP_DIRECTORIES } from '../../utils/skip-directories.js';
+import { readRegularFile } from '../../utils/regular-file.js';
 
-const execFileAsync = promisify(execFile);
 
 export interface DiffResult {
   /** Repo-relative paths of files that may have changed since graph build. */
@@ -77,12 +78,12 @@ async function shortHead(repoRoot: string): Promise<string | null> {
 async function diffViaGit(repoRoot: string, since: string): Promise<string[]> {
   // Use ...HEAD (merge-base) so we capture every file the PR touched relative
   // to the branch point, not just the latest commit's diff.
-  const tracked = (await runGit(repoRoot, ['diff', '--name-only', `${since}...HEAD`]))
+  const tracked = (await runGit(repoRoot, gitPathArgs('diff', '--name-only', `${since}...HEAD`)))
     .split('\n')
     .filter(Boolean);
   // Include uncommitted modifications so a developer running locally before
   // committing also gets honest feedback.
-  const uncommitted = (await runGit(repoRoot, ['diff', '--name-only', 'HEAD']))
+  const uncommitted = (await runGit(repoRoot, gitPathArgs('diff', '--name-only', 'HEAD')))
     .split('\n')
     .filter(Boolean);
   const set = new Set([...tracked, ...uncommitted]);
@@ -96,15 +97,8 @@ async function diffViaMtime(repoRoot: string, graphBuiltAtMs: number): Promise<s
   return out.sort();
 }
 
-const SKIP_DIRECTORIES = new Set([
-  'node_modules',
-  'dist',
-  'build',
-  'out',
-  'coverage',
-  OPENLORE_DIR,
-  '.git',
-]);
+/** Directory names the mtime scan does not descend, from the one shared rule. */
+const SKIP_DIRECTORIES = PREFLIGHT_SKIP_DIRECTORIES;
 
 async function walk(repoRoot: string, dir: string, cutoffMs: number, out: string[]): Promise<void> {
   let entries;
@@ -182,7 +176,7 @@ export async function readGraphFingerprint(repoRoot: string): Promise<{
 } | null> {
   const path = join(repoRoot, OPENLORE_DIR, 'analysis', 'fingerprint.json');
   try {
-    const raw = await readFile(path, 'utf8');
+    const raw = await readRegularFile(path);
     const parsed = JSON.parse(raw) as { computedAt?: string; fileCount?: number };
     return {
       computedAt: parsed.computedAt ?? null,

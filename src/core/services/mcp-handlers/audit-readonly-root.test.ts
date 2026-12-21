@@ -30,7 +30,7 @@ beforeEach(() => {
   const analysis = join(root, '.openlore', 'analysis');
   mkdirSync(analysis, { recursive: true });
   writeFileSync(join(analysis, 'llm-context.json'), JSON.stringify({
-    callGraph: { nodes: [{ id: 'f1', name: 'local', filePath: 'src/app.ts', fanIn: 0, fanOut: 0 }], hubFunctions: [] },
+    callGraph: { nodes: [{ id: 'f1', name: 'local', filePath: 'src/app.ts', fanIn: 0, fanOut: 0 }], edges: [], hubFunctions: [] },
   }));
   writeFileSync(join(analysis, 'mapping.json'), JSON.stringify({ mappings: [] }));
 });

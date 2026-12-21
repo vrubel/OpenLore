@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import Parser from 'tree-sitter';
-import { buildFunctionCfg, cfgSupportsLanguage, isStructurallyValid, valueReachableLines, type CfgNode, type FunctionCfg } from './cfg.js';
+import { buildFunctionCfg, cfgSupportsLanguage, isStructurallyValid, valueReachableLines, variableSliceLines, type CfgNode, type FunctionCfg } from './cfg.js';
 
 // ─── parsing helpers ─────────────────────────────────────────────────────────
 
@@ -450,6 +450,29 @@ describe('value-level forward slice chains through multi-line definitions', () =
   });
 });
 
+describe('variableSliceLines', () => {
+  it('returns sorted direct def/use evidence and conservatively aggregates precision and roles', () => {
+    const cfg: FunctionCfg = {
+      blocks: [{ id: 0, kind: 'entry' }, { id: 1, kind: 'exit' }],
+      edges: [{ from: 0, to: 1, kind: 'normal' }],
+      params: ['value'],
+      paramLine: 1,
+      defUse: [
+        { variable: 'value', defLine: 1, useLine: 4, precision: 'exact' },
+        { variable: 'value', defLine: 4, useLine: 7, precision: 'may' },
+        { variable: 'other', defLine: 2, useLine: 8, precision: 'exact' },
+      ],
+    };
+
+    expect(variableSliceLines(cfg, 'value')).toEqual([
+      { line: 1, precision: 'exact', roles: ['definition'] },
+      { line: 4, precision: 'may', roles: ['definition', 'use'] },
+      { line: 7, precision: 'may', roles: ['use'] },
+    ]);
+    expect(variableSliceLines(cfg, 'missing')).toEqual([]);
+  });
+});
+
 describe('do/while is a post-test loop (no leaked pre-loop def)', () => {
   it('a pre-loop def does not reach past a do/while whose body always overwrites it', async () => {
     const lang = await tsLang();
@@ -684,6 +707,132 @@ describe('Ruby overlay', () => {
     // case/when (10) + case/else (12) reach the return; the if's defs were overwritten.
     expect(defLinesTo(cfg, 'x', 14)).toEqual([10, 12]);
   });
+
+  it('visits method-call receivers and arguments without treating the method name as a variable', async () => {
+    const lang = await rubyLang();
+    const cfg = cfgFor('def f(a, x)\n  y = a.transform(x)\n  return y\nend', lang, 'Ruby', FN);
+
+    expect(cfg.defUse.some(e => e.variable === 'a' && e.useLine === 2)).toBe(true);
+    expect(cfg.defUse.some(e => e.variable === 'x' && e.useLine === 2)).toBe(true);
+    expect(cfg.defUse.some(e => e.variable === 'transform')).toBe(false);
+    expect(valueReachableLines(cfg, 'x')).toContain(2);
+  });
+
+  it('models rescue and ensure bodies without a false exact edge across a rescue kill', async () => {
+    const lang = await rubyLang();
+    const cfg = cfgFor(
+      'def f(a)\n  x = initial(a)\n  begin\n    risky()\n  rescue StandardError\n    x = recovered(a)\n  ensure\n    audit(x)\n  end\n  return x\nend',
+      lang, 'Ruby', FN,
+    );
+
+    expect(cfg.defUse.some(e => e.variable === 'x' && e.defLine === 6 && e.useLine === 8)).toBe(true);
+    expect(cfg.defUse.some(e => e.variable === 'x' && e.defLine === 6 && e.useLine === 10)).toBe(true);
+    expect(cfg.defUse).toContainEqual(expect.objectContaining({ variable: 'x', defLine: 2, useLine: 10, precision: 'may' }));
+    expect(cfg.defUse.some(e => e.variable === 'x' && e.defLine === 2 && e.useLine === 10 && e.precision === 'exact')).toBe(false);
+  });
+
+  it('preserves Ruby getter member paths without treating the method as a scalar', async () => {
+    const cfg = cfgFor('def f(a, x)\n  a.status = x\n  return a.status\nend', await rubyLang(), 'Ruby', FN);
+    expect(cfg.defUse).toContainEqual(expect.objectContaining({ variable: 'a.status', defLine: 2, useLine: 3, precision: 'may' }));
+    expect(cfg.defUse.some(e => e.variable === 'status')).toBe(false);
+  });
+
+  it('lets definitions in a protected region reach a Ruby rescue handler', async () => {
+    const cfg = cfgFor(
+      'def f(a)\n  begin\n    x = prepare(a)\n    risky()\n  rescue StandardError => error\n    report(x, error)\n  end\nend',
+      await rubyLang(), 'Ruby', FN,
+    );
+    expect(cfg.defUse).toContainEqual(expect.objectContaining({ variable: 'x', defLine: 3, useLine: 6 }));
+    expect(cfg.defUse).toContainEqual(expect.objectContaining({ variable: 'error', defLine: 5, useLine: 6, precision: 'exact' }));
+  });
+
+  it('preserves each straight-line state that can reach a Ruby rescue', async () => {
+    const cfg = cfgFor(
+      'def f(a)\n  begin\n    x = old(a)\n    x = risky(a)\n  rescue\n    report(x)\n  end\nend',
+      await rubyLang(), 'Ruby', FN,
+    );
+    expect(cfg.defUse.some(e => e.variable === 'x' && e.defLine === 3 && e.useLine === 6)).toBe(true);
+    expect(cfg.defUse.some(e => e.variable === 'x' && e.defLine === 4 && e.useLine === 6)).toBe(true);
+  });
+
+  it('models method-level Ruby rescue and ensure clauses', async () => {
+    const cfg = cfgFor(
+      'def f(a)\n  x = prepare(a)\n  risky()\nrescue StandardError\n  x = recover(a)\nensure\n  audit(x)\nend',
+      await rubyLang(), 'Ruby', FN,
+    );
+    expect(cfg.defUse).toContainEqual(expect.objectContaining({ variable: 'x', defLine: 5, useLine: 7 }));
+  });
+
+  it('routes a Ruby return through ensure before exiting', async () => {
+    const cfg = cfgFor(
+      'def f(a)\n  begin\n    x = prepare(a)\n    return x\n  ensure\n    audit(x)\n  end\nend',
+      await rubyLang(), 'Ruby', FN,
+    );
+    expect(cfg.defUse).toContainEqual(expect.objectContaining({ variable: 'x', defLine: 3, useLine: 6 }));
+  });
+
+  it('routes break and continue through ensure before their loop targets', async () => {
+    const breakCfg = cfgFor(
+      'def f(flag)\n  while flag\n    begin\n      x = value(flag)\n      break\n    ensure\n      audit(x)\n    end\n  end\nend',
+      await rubyLang(), 'Ruby', FN,
+    );
+    expect(breakCfg.defUse).toContainEqual(expect.objectContaining({ variable: 'x', defLine: 4, useLine: 7 }));
+    const continueCfg = cfgFor(
+      'def f(flag)\n  while flag\n    begin\n      x = value(flag)\n      next\n    ensure\n      audit(x)\n    end\n  end\nend',
+      await rubyLang(), 'Ruby', FN,
+    );
+    expect(continueCfg.defUse).toContainEqual(expect.objectContaining({ variable: 'x', defLine: 4, useLine: 7 }));
+  });
+});
+
+describe('destructured parameter bindings', () => {
+  it('seeds value reachability from TypeScript object-pattern parameters', async () => {
+    const cfg = cfgFor(
+      'function handler({ req, res }: any, plain: string) {\n  const value = normalize(req);\n  res.send(value);\n  return plain;\n}',
+      await tsLang(), 'TypeScript', TS_FN,
+    );
+
+    expect(cfg.params).toEqual(expect.arrayContaining(['req', 'res', 'plain']));
+    expect(valueReachableLines(cfg, 'req')).toContain(2);
+    expect(valueReachableLines(cfg, 'res')).toContain(3);
+  });
+
+  it('extracts JavaScript object-pattern parameters', async () => {
+    const cfg = cfgFor(
+      'function handler({ req, res }, plain) {\n  res.send(req);\n  return plain;\n}',
+      await tsLang(), 'JavaScript', TS_FN,
+    );
+
+    expect(cfg.params).toEqual(expect.arrayContaining(['req', 'res', 'plain']));
+    expect(valueReachableLines(cfg, 'req')).toContain(2);
+  });
+
+  it('keeps destructured parameters out of the nested closure capture set', async () => {
+    const cfg = cfgFor(
+      'function handler({ req }: any) {\n  const callback = () => consume(req);\n  return callback;\n}',
+      await tsLang(), 'TypeScript', TS_FN,
+    );
+
+    expect(cfg.params).toContain('req');
+    expect(cfg.defUse).toContainEqual(expect.objectContaining({ variable: 'req', defLine: 1, useLine: 2, precision: 'may' }));
+  });
+
+  it('does not treat destructuring default expressions as parameter bindings', async () => {
+    const cfg = cfgFor(
+      'function handler({ req = fallback }, [res = other]: any) {\n  return req + res;\n}',
+      await tsLang(), 'TypeScript', TS_FN,
+    );
+
+    expect(cfg.params).toEqual(['req', 'res']);
+  });
+
+  it('does not treat an outer parameter default as a binding', async () => {
+    const cfg = cfgFor(
+      'function handler({ req }: any = fallback) {\n  return req;\n}',
+      await tsLang(), 'TypeScript', TS_FN,
+    );
+    expect(cfg.params).toEqual(['req']);
+  });
 });
 
 // ─── extended-language adversarial fixes (real-repo agent findings) ───────────
@@ -822,9 +971,11 @@ describe('PHP/C# indirection escapes (no unsound exact)', () => {
 
 describe('language contract: supported set + fail-soft for everything else', () => {
   // Every code language OpenLore detects (signature-extractor.ts detectLanguage).
-  const OVERLAY_LANGS = ['TypeScript', 'JavaScript', 'Python', 'Go', 'Java', 'C++', 'Rust', 'Ruby', 'C', 'C#', 'PHP'];
-  const FAIL_SOFT_LANGS = ['Kotlin', 'Swift', 'Scala', 'Dart', 'Lua', 'Elixir', 'Bash',
-    'Terraform', 'Kubernetes', 'Helm', 'CloudFormation', 'Ansible', 'unknown', 'COBOL'];
+  const OVERLAY_LANGS = ['TypeScript', 'JavaScript', 'Python', 'Go', 'Java', 'C++', 'Rust', 'Ruby', 'C', 'C#', 'PHP',
+    'Kotlin', 'Swift', 'Scala', 'Dart'];
+  const FAIL_SOFT_LANGS = ['Lua', 'Elixir', 'Bash',
+    'Terraform', 'Kubernetes', 'Helm', 'CloudFormation', 'Ansible', 'Dockerfile', 'Docker Compose',
+    'GitHub Actions', 'unknown', 'COBOL'];
 
   it('cfgSupportsLanguage matches the documented overlay set exactly', () => {
     for (const l of OVERLAY_LANGS) expect(cfgSupportsLanguage(l), `${l} should be supported`).toBe(true);
@@ -839,5 +990,55 @@ describe('language contract: supported set + fail-soft for everything else', () 
       expect(() => buildFunctionCfg(fn as unknown as CfgNode, l), `${l} must not throw`).not.toThrow();
       expect(buildFunctionCfg(fn as unknown as CfgNode, l), `${l} must yield no overlay`).toBeUndefined();
     }
+  });
+});
+
+describe('reaching-definitions work budget', () => {
+  /** A function of N nested try/catch blocks, each assigning the same variable. */
+  function nestedTry(depth: number): string {
+    let src = 'function f() {\n  let x = 0;\n';
+    for (let i = 0; i < depth; i++) src += `  try { x = ${i};\n`;
+    for (let i = depth - 1; i >= 0; i--) src += `  } catch (e${i}) { x = -${i}; }\n`;
+    return `${src}  return x;\n}\n`;
+  }
+
+  it('bounds the fixpoint on nested try blocks instead of going cubic', async () => {
+    // The sweep CAP alone did not bound this: one sweep costs O(edges x |OUT|), and
+    // nested try/catch grows blocks, edges and definitions together. Measured on the
+    // real builder before the work budget: 61ms at 3.5KB, 428ms at 7.2KB, 5,053ms at
+    // 18.5KB, and 27,598ms at 37.2KB — cubic-ish, on a file three orders of magnitude
+    // below the 4MB cap. MAX_CFG_BLOCKS does not help; it bounds the region ABOVE this
+    // window, so the worst case sits just under it. Same input now costs ~1.3s.
+    const source = nestedTry(800);
+    const tree = parse(source, await tsLang());
+    const fn = firstOfType(tree.rootNode, TS_FN)!;
+
+    const started = Date.now();
+    const cfg = buildFunctionCfg(fn as unknown as CfgNode, 'TypeScript');
+    const elapsed = Date.now() - started;
+
+    // The STRUCTURAL assertion is the real one, and it is load-independent: past the
+    // budget the overlay is refused for this function, which is exactly what a
+    // non-converging fixpoint already did. The overlay is advisory, so omitting it is a
+    // disclosed lower bound rather than wrong data.
+    //
+    // It is THIS budget firing and not MAX_CFG_BLOCKS: this shape yields ~3 blocks per
+    // nesting level (603 blocks at depth 200), so depth 800 is ~2,400 — well under the
+    // 4,000-block cap, which would otherwise refuse the overlay for its own reason.
+    expect(cfg, 'the overlay must be refused, not computed cubically').toBeUndefined();
+    // Backstop, generous so it cannot flake under CI contention: the unfixed builder
+    // took 27.6s on this input, so anything near that is the regression, not load.
+    expect(elapsed, 'must not return to cubic').toBeLessThan(15_000);
+  }, 60_000);
+
+  it('leaves an ordinary function its def-use overlay', async () => {
+    // Non-vacuity: the budget must not be so tight that normal code loses the overlay.
+    // The most expensive function in this repository's own src/ costs 764,040 element
+    // visits against a 20,000,000 ceiling.
+    const cfg = cfgFor(
+      'function g(a) {\n  let x = a;\n  if (a) { x = 1; }\n  return x;\n}\n',
+      await tsLang(), 'TypeScript', TS_FN,
+    );
+    expect(cfg.defUse?.length ?? 0).toBeGreaterThan(0);
   });
 });

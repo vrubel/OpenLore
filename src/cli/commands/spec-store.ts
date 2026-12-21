@@ -9,8 +9,11 @@
  */
 
 import { Command } from 'commander';
-import { handleSpecStoreStatus, type SpecStoreStatusReport, type SpecStoreFinding } from '../../core/services/mcp-handlers/spec-store.js';
-import { configureLogger, logger } from '../../utils/logger.js';
+import { writeStdout, jsonOutput } from '../output.js';
+import type { SpecStoreStatusReport, SpecStoreFinding } from '../../core/services/mcp-handlers/spec-store.js';
+import { dispatchTool } from '../../core/services/tool-dispatch.js';
+import { withQuietLogger, logger } from '../../utils/logger.js';
+import { toCliVocabulary } from '../surface-vocabulary.js';
 
 const SEVERITY_MARK: Record<SpecStoreFinding['severity'], string> = {
   error: '✗',
@@ -56,23 +59,20 @@ export async function runSpecStoreStatusCli(opts: SpecStoreStatusCliOptions): Pr
   const cwd = opts.cwd ?? process.cwd();
   // Suppress the per-call "Successfully validated directory" chatter so --json
   // is the only thing on stdout.
-  configureLogger({ quiet: true });
   let report: SpecStoreStatusReport;
   try {
-    report = await handleSpecStoreStatus(cwd);
+    report = await withQuietLogger(() => dispatchTool('spec_store_status', { directory: cwd }, cwd)) as SpecStoreStatusReport;
   } catch (err) {
     // Defensive: the handler is designed never to throw, but a surprise (e.g. a
     // corrupt federation manifest) must still surface cleanly and exit 0.
-    configureLogger({ quiet: false });
     const message = err instanceof Error ? err.message : String(err);
-    if (opts.json) process.stdout.write(JSON.stringify({ status: 'unavailable', error: message }, null, 2) + '\n');
-    else logger.warning(`spec-store: ${message}`);
+    if (opts.json) await writeStdout(jsonOutput({ status: 'unavailable', error: toCliVocabulary(message) }) + '\n');
+    else logger.warning(`spec-store: ${toCliVocabulary(message)}`);
     return 0;
   }
-  configureLogger({ quiet: false });
 
-  if (opts.json) process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-  else process.stdout.write(renderHuman(report) + '\n');
+  if (opts.json) await writeStdout(jsonOutput(report) + '\n');
+  else await writeStdout(renderHuman(report) + '\n');
   return 0;
 }
 

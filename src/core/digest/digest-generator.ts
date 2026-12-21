@@ -3,10 +3,12 @@
  * summary for human review.  Source spec files are never modified.
  */
 
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { readSpecFolderNames } from '../spec-sources/openspec.js';
 import { join, resolve } from 'node:path';
 import { OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR } from '../../constants.js';
 import { t } from '../../utils/i18n.js';
+import { isConfinedPath } from '../../utils/path-confinement.js';
 
 // ============================================================================
 // TYPES
@@ -168,9 +170,9 @@ export async function generateDigest(opts: {
 
   let entries: string[];
   try {
-    entries = await readdir(specsDir);
+    entries = await readSpecFolderNames(specsDir);
   } catch {
-    throw new Error(`No specs directory found at ${specsDir}. Run "openlore generate" first.`);
+    throw new Error(`No OpenSpec specs directory found at ${specsDir}. The digest reads OpenSpec-format specs only.`);
   }
 
   const domainFilter = opts.domains && opts.domains.length > 0
@@ -182,6 +184,12 @@ export async function generateDigest(opts: {
   for (const entry of entries.sort()) {
     if (domainFilter && !domainFilter.has(entry.toLowerCase())) continue;
     const specFile = join(specsDir, entry, 'spec.md');
+    // A repo can COMMIT `openspec/specs/<domain>/spec.md -> ~/.ssh/id_rsa`, and this
+    // command PRINTS what it reads — so an unconfined read here is a direct
+    // exfiltration primitive, not just a boundary violation. The analyzer's spec
+    // indexer and the MCP `get_spec` handler already drop escaping entries; digest
+    // was the one reader that still followed them.
+    if (!isConfinedPath(absRoot, specFile)) continue;
     let content: string;
     try {
       content = await readFile(specFile, 'utf-8');

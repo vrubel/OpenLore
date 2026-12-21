@@ -139,6 +139,17 @@ interface CfgLangSpec {
   throwTypes: Set<string>;
   /** Statement-container (compound) node types whose children are statements. */
   blockTypes: Set<string>;
+  /**
+   * Grammar-only wrapper nodes that sit between a statement container and its
+   * statements, carrying no semantics of their own.
+   *
+   * tree-sitter-go 0.25 introduced `statement_list` under `block` and under each
+   * switch/select case. It is neither a statement nor a lexical scope, so it is
+   * FLATTENED here rather than listed in {@link blockTypes}: a block type opens a
+   * scope when `blockScoped` is set, and a spurious scope level would change which
+   * scope owns a `:=` declaration and break shadow resolution.
+   */
+  transparentTypes?: Set<string>;
   /** Plain assignment node types (target = value). */
   assignTypes: Set<string>;
   /** Augmented assignment node types (target op= value) — target is both use+def. */
@@ -178,6 +189,17 @@ interface CfgLangSpec {
   rightField: string;
   /** Field name for a function's parameter list. */
   paramsField: string;
+  /** Optional grammar-shape adapters for languages whose control/declaration nodes
+   * are positional or use non-C-family field names. */
+  conditionNode?: (node: CfgNode) => CfgNode | null;
+  consequenceNode?: (node: CfgNode) => CfgNode | null;
+  alternativeNode?: (node: CfgNode) => CfgNode | null;
+  bodyNode?: (node: CfgNode) => CfgNode | null;
+  leftNode?: (node: CfgNode) => CfgNode | null;
+  rightNode?: (node: CfgNode) => CfgNode | null;
+  loopTargetNode?: (node: CfgNode) => CfgNode | null;
+  loopIterableNode?: (node: CfgNode) => CfgNode | null;
+  transferKind?: (node: CfgNode) => 'return' | 'break' | 'continue' | 'throw' | undefined;
 }
 
 const TS_SPEC: CfgLangSpec = {
@@ -260,6 +282,8 @@ const GO_SPEC: CfgLangSpec = {
   continueTypes: new Set(['continue_statement']),
   throwTypes: new Set([]),
   blockTypes: new Set(['block']),
+  // tree-sitter-go 0.25 wraps a block's (and each case's) statements in this node.
+  transparentTypes: new Set(['statement_list']),
   assignTypes: new Set(['assignment_statement']),
   augAssignTypes: new Set([]),
   declTypes: new Set(['short_var_declaration', 'var_spec', 'const_spec']),
@@ -478,6 +502,131 @@ const PHP_SPEC: CfgLangSpec = {
   paramsField: 'parameters',
 };
 
+const firstNamedOutside = (node: CfgNode, excluded: Set<string>): CfgNode | null =>
+  node.namedChildren.find(c => !excluded.has(c.type)) ?? null;
+
+const KOTLIN_BLOCKS = new Set(['function_body', 'statements', 'control_structure_body']);
+const KOTLIN_SPEC: CfgLangSpec = {
+  ifTypes: new Set(['if_expression']),
+  loopTypes: new Set(['while_statement', 'for_statement']),
+  // Kotlin catch/finally nodes are positional `catch_block`/`finally_block`, which
+  // the generic try adapter does not model. Keep the claim honest until that
+  // complete shape (including abrupt-finally routing) is supported.
+  tryTypes: new Set([]), switchTypes: new Set([]),
+  nestedFnTypes: new Set(['anonymous_function', 'lambda_literal', 'function_declaration']),
+  switchFallsThrough: false, blockScoped: true, comprehensionTypes: new Set([]),
+  returnTypes: new Set([]), breakTypes: new Set([]), continueTypes: new Set([]), throwTypes: new Set([]),
+  blockTypes: KOTLIN_BLOCKS,
+  assignTypes: new Set(['assignment']), augAssignTypes: new Set([]),
+  declTypes: new Set(['property_declaration']), declContainerTypes: new Set([]),
+  memberTypes: new Set(['navigation_expression']), subscriptTypes: new Set(['indexing_expression']),
+  identTypes: new Set(['simple_identifier']), callTypes: new Set(['call_expression']), callNameField: 'function',
+  updateTypes: new Set([]),
+  conditionField: 'condition', consequenceField: 'consequence', alternativeField: 'alternative', bodyField: 'body',
+  leftField: 'left', rightField: 'right', paramsField: 'parameters',
+  conditionNode: n => n.type === 'for_statement' ? null : firstNamedOutside(n, KOTLIN_BLOCKS),
+  consequenceNode: n => n.namedChildren.find(c => KOTLIN_BLOCKS.has(c.type)) ?? null,
+  alternativeNode: n => n.namedChildren.filter(c => KOTLIN_BLOCKS.has(c.type))[1] ?? null,
+  bodyNode: n => n.childForFieldName('body') ?? n.namedChildren.find(c => KOTLIN_BLOCKS.has(c.type)) ?? null,
+  leftNode: n => n.namedChildren.find(c => c.type === 'variable_declaration') ?? n.namedChildren[0] ?? null,
+  rightNode: n => n.namedChildren[n.namedChildren.length - 1] ?? null,
+  loopTargetNode: n => n.type === 'for_statement'
+    ? findDescendantOfType(
+      n.namedChildren.find(c => c.type === 'variable_declaration') ?? n,
+      'simple_identifier',
+      2,
+    ) ?? null
+    : null,
+  loopIterableNode: n => n.type === 'for_statement'
+    ? n.namedChildren.find(c => c.type !== 'variable_declaration' && !KOTLIN_BLOCKS.has(c.type)) ?? null
+    : null,
+  transferKind: n => {
+    if (n.type !== 'jump_expression') return undefined;
+    const keyword = n.text.trim().match(/^(return|break|continue|throw)\b/)?.[1];
+    return keyword as 'return' | 'break' | 'continue' | 'throw' | undefined;
+  },
+};
+
+const SWIFT_BLOCKS = new Set(['function_body', 'statements']);
+const SWIFT_SPEC: CfgLangSpec = {
+  ifTypes: new Set(['if_statement']),
+  loopTypes: new Set(['while_statement', 'for_statement']),
+  tryTypes: new Set([]), switchTypes: new Set([]),
+  nestedFnTypes: new Set(['lambda_literal', 'function_declaration']),
+  switchFallsThrough: false, blockScoped: true, comprehensionTypes: new Set([]),
+  returnTypes: new Set([]), breakTypes: new Set([]), continueTypes: new Set([]), throwTypes: new Set([]),
+  blockTypes: SWIFT_BLOCKS,
+  assignTypes: new Set(['assignment']), augAssignTypes: new Set([]),
+  declTypes: new Set(['property_declaration']), declContainerTypes: new Set([]),
+  memberTypes: new Set(['navigation_expression']), subscriptTypes: new Set(['subscript_expression']),
+  identTypes: new Set(['simple_identifier', 'bound_identifier']), callTypes: new Set(['call_expression']), callNameField: 'function',
+  updateTypes: new Set([]),
+  conditionField: 'condition', consequenceField: 'consequence', alternativeField: 'alternative', bodyField: 'body',
+  leftField: 'target', rightField: 'result', paramsField: 'parameters',
+  consequenceNode: n => n.namedChildren.find(c => c.type === 'statements') ?? null,
+  alternativeNode: n => n.namedChildren.filter(c => c.type === 'statements')[1] ?? null,
+  bodyNode: n => n.childForFieldName('body') ?? n.namedChildren.find(c => SWIFT_BLOCKS.has(c.type)) ?? null,
+  loopTargetNode: n => n.type === 'for_statement' ? n.childForFieldName('item') : null,
+  loopIterableNode: n => n.type === 'for_statement' ? n.childForFieldName('collection') : null,
+  transferKind: n => {
+    if (n.type !== 'control_transfer_statement') return undefined;
+    const keyword = n.text.trim().match(/^(return|break|continue|throw)\b/)?.[1];
+    return keyword as 'return' | 'break' | 'continue' | 'throw' | undefined;
+  },
+};
+
+const DART_SPEC: CfgLangSpec = {
+  ifTypes: new Set(['if_statement']), loopTypes: new Set(['while_statement', 'for_statement']),
+  tryTypes: new Set(['try_statement']), switchTypes: new Set([]),
+  nestedFnTypes: new Set(['function_expression', 'local_function_declaration']),
+  switchFallsThrough: false, blockScoped: true, comprehensionTypes: new Set([]),
+  returnTypes: new Set(['return_statement']), breakTypes: new Set(['break_statement']),
+  continueTypes: new Set(['continue_statement']), throwTypes: new Set(['throw_expression']),
+  blockTypes: new Set(['function_body', 'block']),
+  assignTypes: new Set(['assignment_expression']), augAssignTypes: new Set([]),
+  declTypes: new Set(['initialized_variable_definition']), declContainerTypes: new Set(['local_variable_declaration']),
+  memberTypes: new Set(['selector', 'unconditional_assignable_selector']), subscriptTypes: new Set(['index_expression']),
+  identTypes: new Set(['identifier']), callTypes: new Set([]), callNameField: 'function', updateTypes: new Set(['postfix_expression']),
+  conditionField: 'condition', consequenceField: 'consequence', alternativeField: 'alternative', bodyField: 'body',
+  leftField: 'left', rightField: 'right', paramsField: 'parameters',
+  conditionNode: n => n.type === 'for_statement'
+    ? null
+    : n.childForFieldName('condition') ?? firstNamedOutside(n, new Set(['block'])),
+  loopTargetNode: n => n.type === 'for_statement'
+    ? n.namedChildren.find(c => c.type === 'for_loop_parts')?.childForFieldName('name') ?? null
+    : null,
+  loopIterableNode: n => n.type === 'for_statement'
+    ? n.namedChildren.find(c => c.type === 'for_loop_parts')?.childForFieldName('value') ?? null
+    : null,
+};
+
+const SCALA_SPEC: CfgLangSpec = {
+  ifTypes: new Set(['if_expression']), loopTypes: new Set(['while_expression', 'for_expression']),
+  tryTypes: new Set(['try_expression']), switchTypes: new Set([]),
+  nestedFnTypes: new Set(['lambda_expression', 'function_definition']),
+  switchFallsThrough: false, blockScoped: true, comprehensionTypes: new Set([]),
+  returnTypes: new Set(['return_expression']), breakTypes: new Set([]), continueTypes: new Set([]), throwTypes: new Set(['throw_expression']),
+  blockTypes: new Set(['block', 'indented_block']),
+  assignTypes: new Set(['assignment_expression']), augAssignTypes: new Set([]),
+  declTypes: new Set(['var_definition', 'val_definition']), declContainerTypes: new Set([]),
+  memberTypes: new Set(['field_expression']), subscriptTypes: new Set([]),
+  identTypes: new Set(['identifier']), callTypes: new Set(['call_expression']), callNameField: 'function', updateTypes: new Set([]),
+  conditionField: 'condition', consequenceField: 'consequence', alternativeField: 'alternative', bodyField: 'body',
+  leftField: 'left', rightField: 'right', paramsField: 'parameters',
+  loopTargetNode: n => {
+    if (n.type !== 'for_expression') return null;
+    const enumerator = n.namedChildren.find(c => c.type === 'enumerators')?.namedChildren
+      .find(c => c.type === 'enumerator');
+    return enumerator?.namedChildren[0] ?? null;
+  },
+  loopIterableNode: n => {
+    if (n.type !== 'for_expression') return null;
+    const enumerator = n.namedChildren.find(c => c.type === 'enumerators')?.namedChildren
+      .find(c => c.type === 'enumerator');
+    return enumerator?.namedChildren[enumerator.namedChildren.length - 1] ?? null;
+  },
+};
+
 const SPEC_BY_LANGUAGE: Record<string, CfgLangSpec> = {
   TypeScript: TS_SPEC,
   JavaScript: TS_SPEC,
@@ -490,7 +639,19 @@ const SPEC_BY_LANGUAGE: Record<string, CfgLangSpec> = {
   PHP: PHP_SPEC,
   Rust: RUST_SPEC,
   Ruby: RUBY_SPEC,
+  Kotlin: KOTLIN_SPEC,
+  Swift: SWIFT_SPEC,
+  Dart: DART_SPEC,
+  Scala: SCALA_SPEC,
 };
+
+/**
+ * Languages for which a CFG overlay is built — the keys of {@link SPEC_BY_LANGUAGE}.
+ * Authoritative source for the `cfgOverlay` capability flag in the declarative
+ * language-support registry; exported so a completeness test can assert every one is a
+ * registry key (no stealth under-claim when a CFG spec is added).
+ */
+export const CFG_LANGUAGES: ReadonlySet<string> = new Set(Object.keys(SPEC_BY_LANGUAGE));
 
 /** Languages for which CFG construction is implemented (spec v1 scope). */
 export function cfgSupportsLanguage(language: string): boolean {
@@ -524,11 +685,19 @@ interface LoopCtx {
   breakTarget: number;
 }
 
+interface FinallyRoute {
+  entry: number;
+  destination: number;
+  kind: CfgEdgeKind;
+}
+
 class CfgBuilder {
   blocks: InternalBlock[] = [];
   edges: CfgEdge[] = [];
   readonly ENTRY: number;
   readonly EXIT: number;
+  private finallyRoutes: Map<string, FinallyRoute> | null = null;
+  private rescuePrecisionBoundaries: Array<{ variable: string; rescueLine: number }> = [];
 
   /** identifier startIndex → scope-resolved key (`name#scopeId`). */
   constructor(private readonly spec: CfgLangSpec, private readonly scopeKeys: Map<number, string> = new Map(), private readonly language: string = '') {
@@ -551,7 +720,11 @@ class CfgBuilder {
     // 'branch'/'loop' when the first statement is a control-flow construct).
     const start = this.newBlock('normal');
     this.addEdge(this.ENTRY, start, 'normal');
-    const exit = this.processSeq(this.stmtChildren(body), start, null);
+    const rubyBodyTry = this.language === 'Ruby' && body.type === 'body_statement' &&
+      body.namedChildren.some(c => c.type === 'rescue' || c.type === 'ensure');
+    const exit = rubyBodyTry
+      ? this.processTry(body, start, null)
+      : this.processSeq(this.stmtChildren(body), start, null);
     if (exit !== null) this.addEdge(exit, this.EXIT, 'normal');
   }
 
@@ -563,6 +736,38 @@ class CfgBuilder {
 
   private addEdge(from: number, to: number, kind: CfgEdgeKind): void {
     this.edges.push({ from, to, kind });
+  }
+
+  private addAbruptEdge(from: number, destination: number, kind: CfgEdgeKind): void {
+    if (!this.finallyRoutes) { this.addEdge(from, destination, kind); return; }
+    const key = `${destination}:${kind}`;
+    let route = this.finallyRoutes.get(key);
+    if (!route) {
+      route = { entry: this.newBlock('merge'), destination, kind };
+      this.finallyRoutes.set(key, route);
+    }
+    this.addEdge(from, route.entry, kind);
+  }
+
+  rescueCrosses(variable: string, defLine: number, useLine: number): boolean {
+    return this.rescuePrecisionBoundaries.some(b => b.variable === variable && defLine < b.rescueLine && useLine > b.rescueLine);
+  }
+
+  private recordRescuePrecisionBoundary(clause: CfgNode): void {
+    const assigned = new Set<string>();
+    const walk = (n: CfgNode): void => {
+      if (this.spec.nestedFnTypes.has(n.type)) return;
+      if (this.spec.assignTypes.has(n.type) || this.spec.augAssignTypes.has(n.type)) {
+        const left = n.childForFieldName(this.spec.leftField) ?? n.namedChildren[0];
+        if (left && !this.spec.memberTypes.has(left.type) && !this.spec.subscriptTypes.has(left.type)) {
+          collectIdentLeaves(left, this.spec, assigned);
+        }
+      }
+      for (const c of n.namedChildren) walk(c);
+    };
+    walk(clause);
+    const rescueLine = clause.startPosition.row + 1;
+    for (const variable of assigned) this.rescuePrecisionBoundaries.push({ variable, rescueLine });
   }
 
   private setKind(block: number, kind: CfgBlockKind): void {
@@ -582,6 +787,18 @@ class CfgBuilder {
     for (const stmt of stmts) {
       if (current === null) break; // unreachable after a divert
       current = this.processStmt(stmt, current, loop);
+    }
+    return current;
+  }
+
+  /** Split protected statements so a handler sees the state before each possible throw. */
+  private processProtectedSeq(stmts: CfgNode[], entry: number, loop: LoopCtx | null): number | null {
+    let current: number | null = entry;
+    for (const stmt of stmts) {
+      if (current === null) break;
+      const statementBlock = this.newBlock('normal');
+      this.addEdge(current, statementBlock, 'normal');
+      current = this.processStmt(stmt, statementBlock, loop);
     }
     return current;
   }
@@ -625,19 +842,36 @@ class CfgBuilder {
       return current;
     }
 
+    const adaptedTransfer = spec.transferKind?.(stmt);
+    if (adaptedTransfer === 'return' || adaptedTransfer === 'throw') {
+      this.recordExpr(stmt, current);
+      this.addAbruptEdge(current, this.EXIT, 'exit');
+      return null;
+    }
+    if (adaptedTransfer === 'break') {
+      if (loop) this.addAbruptEdge(current, loop.breakTarget, 'normal');
+      else this.addAbruptEdge(current, this.EXIT, 'exit');
+      return null;
+    }
+    if (adaptedTransfer === 'continue') {
+      if (loop) this.addAbruptEdge(current, loop.continueTarget, 'back');
+      else this.addAbruptEdge(current, this.EXIT, 'exit');
+      return null;
+    }
+
     if (spec.returnTypes.has(t) || spec.throwTypes.has(t)) {
       this.recordExpr(stmt, current); // return/throw value is a use
-      this.addEdge(current, this.EXIT, 'exit');
+      this.addAbruptEdge(current, this.EXIT, 'exit');
       return null;
     }
     if (spec.breakTypes.has(t)) {
-      if (loop) this.addEdge(current, loop.breakTarget, 'normal');
-      else this.addEdge(current, this.EXIT, 'exit');
+      if (loop) this.addAbruptEdge(current, loop.breakTarget, 'normal');
+      else this.addAbruptEdge(current, this.EXIT, 'exit');
       return null;
     }
     if (spec.continueTypes.has(t)) {
-      if (loop) this.addEdge(current, loop.continueTarget, 'back');
-      else this.addEdge(current, this.EXIT, 'exit');
+      if (loop) this.addAbruptEdge(current, loop.continueTarget, 'back');
+      else this.addAbruptEdge(current, this.EXIT, 'exit');
       return null;
     }
 
@@ -650,7 +884,7 @@ class CfgBuilder {
 
     // Compound block (bare `{ ... }`) — recurse into its statements.
     if (spec.blockTypes.has(t)) {
-      return this.processSeq(stmt.namedChildren, current, loop);
+      return this.processSeq(flattenTransparent(stmt.namedChildren, spec), current, loop);
     }
 
     // Straight-line statement: record defs/uses into the current block.
@@ -678,10 +912,10 @@ class CfgBuilder {
   private processIf(stmt: CfgNode, current: number, loop: LoopCtx | null): number | null {
     const { spec } = this;
     this.setKind(current, 'branch');
-    const cond = stmt.childForFieldName(spec.conditionField);
+    const cond = stmt.childForFieldName(spec.conditionField) ?? spec.conditionNode?.(stmt) ?? null;
     if (cond) this.recordUses(cond, current);
 
-    const consequence = stmt.childForFieldName(spec.consequenceField);
+    const consequence = stmt.childForFieldName(spec.consequenceField) ?? spec.consequenceNode?.(stmt) ?? null;
     const thenBlock = this.newBlock('normal');
     this.addEdge(current, thenBlock, 'true');
     const thenExit = consequence
@@ -722,7 +956,7 @@ class CfgBuilder {
       return merge;
     }
 
-    const alternative = stmt.childForFieldName(spec.alternativeField);
+    const alternative = stmt.childForFieldName(spec.alternativeField) ?? spec.alternativeNode?.(stmt) ?? null;
     if (alternative) {
       const elseBlock = this.newBlock('normal');
       this.addEdge(current, elseBlock, 'false');
@@ -774,7 +1008,8 @@ class CfgBuilder {
 
     const condBlock = this.newBlock('loop');
     this.addEdge(current, condBlock, 'normal');
-    let cond = stmt.childForFieldName(spec.conditionField) ?? loopHeaderField(stmt, spec.conditionField);
+    let cond = stmt.childForFieldName(spec.conditionField) ?? loopHeaderField(stmt, spec.conditionField)
+      ?? spec.conditionNode?.(stmt) ?? null;
     // Go exposes `for cond {}` as a bare expression child with no condition field —
     // recover it (the named child that is neither the body nor a for/range clause)
     // so its loop-variable reads are recorded and it is not mistaken for `for {}`.
@@ -797,12 +1032,16 @@ class CfgBuilder {
     // the body and reach post-loop code as an unsound `exact`.
     if (!this.isInfiniteLoop(stmt, cond)) this.addEdge(condBlock, afterBlock, 'false');
 
-    const body = stmt.childForFieldName(spec.bodyField);
-    const innerLoop: LoopCtx = { continueTarget: condBlock, breakTarget: afterBlock };
+    const body = stmt.childForFieldName(spec.bodyField) ?? spec.bodyNode?.(stmt) ?? null;
+    const update = loopHeaderField(stmt, 'update') ?? loopHeaderField(stmt, 'increment');
+    const updateBlock = update ? this.newBlock('normal') : null;
+    if (update && updateBlock !== null) this.recordUses(update, updateBlock);
+    const innerLoop: LoopCtx = { continueTarget: updateBlock ?? condBlock, breakTarget: afterBlock };
     const bodyExit = body
       ? this.processSeq(this.stmtChildren(body), bodyBlock, innerLoop)
       : bodyBlock;
-    if (bodyExit !== null) this.addEdge(bodyExit, condBlock, 'back');
+    if (bodyExit !== null) this.addEdge(bodyExit, updateBlock ?? condBlock, updateBlock === null ? 'back' : 'normal');
+    if (updateBlock !== null) this.addEdge(updateBlock, condBlock, 'back');
 
     return afterBlock;
   }
@@ -821,6 +1060,7 @@ class CfgBuilder {
     if (stmt.type === 'loop_expression') return true;  // Rust `loop {}`
     if (stmt.type === 'for_statement') {
       if (this.language === 'Python') return false;                              // Python `for x in xs` = foreach
+      if (this.language === 'Kotlin' || this.language === 'Swift' || this.language === 'Dart') return false;
       if (stmt.namedChildren.some(c => c.type === 'range_clause')) return false;  // Go `for range`
       // A conditionless c-style `for` (`for(;;)`, `for(init;;update)`) and Go's
       // bare `for {}` always run their body — only `break` exits.
@@ -839,12 +1079,12 @@ class CfgBuilder {
     const condBlock = this.newBlock('loop');
     const afterBlock = this.newBlock('merge');
 
-    const body = stmt.childForFieldName(spec.bodyField);
+    const body = stmt.childForFieldName(spec.bodyField) ?? spec.bodyNode?.(stmt) ?? null;
     const innerLoop: LoopCtx = { continueTarget: condBlock, breakTarget: afterBlock };
     const bodyExit = body ? this.processSeq(this.stmtChildren(body), bodyBlock, innerLoop) : bodyBlock;
     if (bodyExit !== null) this.addEdge(bodyExit, condBlock, 'normal');
 
-    const cond = stmt.childForFieldName(spec.conditionField);
+    const cond = stmt.childForFieldName(spec.conditionField) ?? spec.conditionNode?.(stmt) ?? null;
     if (cond) this.recordUses(cond, condBlock);
     this.addEdge(condBlock, bodyBlock, 'back');   // true → run the body again
     this.addEdge(condBlock, afterBlock, 'false'); // false → exit
@@ -861,18 +1101,31 @@ class CfgBuilder {
     const { spec } = this;
     this.setKind(current, 'branch');
 
+    const rubyClauses = new Set(['rescue', 'else', 'ensure']);
+    const rubyTryStatements = stmt.type === 'begin' || stmt.type === 'body_statement'
+      ? stmt.namedChildren.filter(c => !rubyClauses.has(c.type))
+      : undefined;
+    const finallyClause = stmt.namedChildren.find(c => c.type === 'finally_clause' || c.type === 'ensure');
+    const priorFinallyRoutes = this.finallyRoutes;
+    const localFinallyRoutes = finallyClause ? new Map<string, FinallyRoute>() : null;
+    if (localFinallyRoutes) this.finallyRoutes = localFinallyRoutes;
     const tryBody = stmt.childForFieldName(spec.bodyField) ?? stmt.namedChildren.find(c => spec.blockTypes.has(c.type));
+    const tryRegionStart = this.blocks.length;
     const tryBlock = this.newBlock('normal');
     this.addEdge(current, tryBlock, 'true');
-    const tryExit = tryBody ? this.processSeq(this.stmtChildren(tryBody), tryBlock, loop) : tryBlock;
+    const tryExit = rubyTryStatements
+      ? this.processProtectedSeq(rubyTryStatements, tryBlock, loop)
+      : tryBody ? this.processSeq(this.stmtChildren(tryBody), tryBlock, loop) : tryBlock;
+    const tryRegionEnd = this.blocks.length;
 
     // Python `try ... else:` runs on the NO-exception path, after the try body
     // completes — so the normal path continues through it before the join.
     let normalExit = tryExit;
-    const elseClause = stmt.namedChildren.find(c => c.type === 'else_clause');
+    const elseClause = stmt.namedChildren.find(c => c.type === 'else_clause' || c.type === 'else');
     if (elseClause && normalExit !== null) {
       const elseBody = elseClause.childForFieldName(spec.bodyField) ?? elseClause.namedChildren.find(c => spec.blockTypes.has(c.type));
-      normalExit = elseBody ? this.processSeq(this.stmtChildren(elseBody), normalExit, loop) : normalExit;
+      const elseStatements = elseBody ? this.stmtChildren(elseBody) : elseClause.namedChildren;
+      normalExit = elseStatements.length > 0 ? this.processSeq(elseStatements, normalExit, loop) : normalExit;
     }
 
     const merge = this.newBlock('merge');
@@ -881,31 +1134,48 @@ class CfgBuilder {
     // Each catch/except clause is an alternative path from `current`.
     let sawCatch = false;
     for (const clause of stmt.namedChildren) {
-      if (clause.type !== 'catch_clause' && clause.type !== 'except_clause') continue;
+      if (clause.type !== 'catch_clause' && clause.type !== 'except_clause' && clause.type !== 'rescue') continue;
       sawCatch = true;
+      if (clause.type === 'rescue') this.recordRescuePrecisionBoundary(clause);
       const catchBlock = this.newBlock('normal');
       this.addEdge(current, catchBlock, 'false');
+      // An exception may be raised after any definition in the protected
+      // region. Conservatively let every protected block reach the handler;
+      // using only `current` silently loses values defined before the throw.
+      for (let id = tryRegionStart; id < tryRegionEnd; id++) this.addEdge(id, catchBlock, 'false');
       // The bound exception variable is a definition (TS `catch (e)`, Py `except X as e`).
-      const param = clause.childForFieldName('parameter');
-      if (param && spec.identTypes.has(param.type)) {
-        this.block(catchBlock).ops.push({ op: 'def', variable: param.text, key: this.keyFor(param, param.text), line: param.startPosition.row + 1, precision: 'exact' });
+      const param = clause.childForFieldName('parameter') ?? clause.childForFieldName('variable');
+      const paramIdent = param && (spec.identTypes.has(param.type) ? param : findDescendantOfType(param, 'identifier', 2));
+      if (paramIdent) {
+        this.block(catchBlock).ops.push({ op: 'def', variable: paramIdent.text, key: this.keyFor(paramIdent, paramIdent.text), line: paramIdent.startPosition.row + 1, precision: 'exact' });
       } else {
         const asName = clause.namedChildren.find(c => spec.identTypes.has(c.type));
         if (asName) this.block(catchBlock).ops.push({ op: 'def', variable: asName.text, key: this.keyFor(asName, asName.text), line: asName.startPosition.row + 1, precision: 'may' });
       }
       const catchBody = clause.childForFieldName(spec.bodyField) ?? clause.namedChildren.find(c => spec.blockTypes.has(c.type));
-      const catchExit = catchBody ? this.processSeq(this.stmtChildren(catchBody), catchBlock, loop) : catchBlock;
+      const catchStatements = catchBody
+        ? this.stmtChildren(catchBody)
+        : clause.namedChildren.filter(c => c.type !== 'exceptions' && c.type !== 'exception_variable');
+      const catchExit = catchStatements.length > 0 ? this.processSeq(catchStatements, catchBlock, loop) : catchBlock;
       if (catchExit !== null) this.addEdge(catchExit, merge, 'normal');
     }
     // No catch (try/finally only): the try body may still throw past the merge,
     // but the non-exceptional path reaches it — keep `current`→merge as that edge.
     if (!sawCatch) this.addEdge(current, merge, 'false');
 
-    // finally runs on every path → process it sequentially from the join.
-    const finallyClause = stmt.namedChildren.find(c => c.type === 'finally_clause');
+    this.finallyRoutes = priorFinallyRoutes;
+
+    // finally runs on both fall-through and abrupt-exit paths. Duplicate its
+    // small CFG so the former can continue after the try while the latter still
+    // exits after executing the same source statements.
     if (finallyClause) {
       const finBody = finallyClause.childForFieldName(spec.bodyField) ?? finallyClause.namedChildren.find(c => spec.blockTypes.has(c.type));
-      const finExit = finBody ? this.processSeq(this.stmtChildren(finBody), merge, loop) : merge;
+      const finStatements = finBody ? this.stmtChildren(finBody) : finallyClause.namedChildren;
+      const finExit = finStatements.length > 0 ? this.processSeq(finStatements, merge, loop) : merge;
+      for (const route of localFinallyRoutes?.values() ?? []) {
+        const abruptFinExit = finStatements.length > 0 ? this.processSeq(finStatements, route.entry, loop) : route.entry;
+        if (abruptFinExit !== null) this.addAbruptEdge(abruptFinExit, route.destination, route.kind);
+      }
       return finExit;
     }
     return merge;
@@ -1013,7 +1283,7 @@ class CfgBuilder {
     }
     // TS switch_case/switch_default, C/C++ case_statement, Go expression_case/etc.
     const value = cs.childForFieldName('value');
-    const stmts = cs.namedChildren.filter(c => !sameNode(c, value));
+    const stmts = flattenTransparent(cs.namedChildren.filter(c => !sameNode(c, value)), this.spec);
     return { labels: value ? [value] : [], stmts, isDefault: t.includes('default') || (!value && (t === 'case_statement' || t === 'switch_case')) };
   }
 
@@ -1097,8 +1367,8 @@ class CfgBuilder {
 
   private recordAssignment(node: CfgNode, block: number, augmented: boolean): void {
     const { spec } = this;
-    const left = node.childForFieldName(spec.leftField) ?? node.namedChildren[0];
-    const right = node.childForFieldName(spec.rightField) ?? node.namedChildren[node.namedChildren.length - 1];
+    const left = node.childForFieldName(spec.leftField) ?? spec.leftNode?.(node) ?? node.namedChildren[0];
+    const right = node.childForFieldName(spec.rightField) ?? spec.rightNode?.(node) ?? node.namedChildren[node.namedChildren.length - 1];
     const line = node.startPosition.row + 1;
 
     // Detect a compound operator (`+=`, `-=`, …) from its text, so languages that
@@ -1123,8 +1393,9 @@ class CfgBuilder {
     const line = node.startPosition.row + 1;
     // Go short_var_declaration / var_spec: left & right are expression_lists.
     // C/C++ init_declarator uses a `declarator` field for the binding target.
-    const left = node.childForFieldName(spec.leftField) ?? node.childForFieldName('name') ?? node.childForFieldName('declarator');
-    const right = node.childForFieldName(spec.rightField) ?? node.childForFieldName('value');
+    const left = node.childForFieldName(spec.leftField) ?? spec.leftNode?.(node)
+      ?? node.childForFieldName('name') ?? node.childForFieldName('pattern') ?? node.childForFieldName('declarator');
+    const right = node.childForFieldName(spec.rightField) ?? spec.rightNode?.(node) ?? node.childForFieldName('value');
     if (right) this.recordUses(right, block, line);
     if (left) {
       this.recordTarget(left, block, line);
@@ -1211,12 +1482,12 @@ class CfgBuilder {
     // these in a for_clause/range_clause child (loopHeaderField descends into it).
     const init = loopHeaderField(stmt, 'initializer') ?? loopHeaderField(stmt, 'init');
     if (init) this.recordStmt(init, block);
-    const update = loopHeaderField(stmt, 'update') ?? loopHeaderField(stmt, 'increment');
-    if (update) this.recordUses(update, block);
     // for (const x of xs) / for x in xs / for i, v := range xs / Rust `for i in xs` /
     // Java enhanced-for `for (T name : value)` exposes the loop var in `name`.
-    const left = loopHeaderField(stmt, 'left') ?? loopHeaderField(stmt, 'pattern') ?? loopHeaderField(stmt, 'name');
-    const right = loopHeaderField(stmt, 'right') ?? loopHeaderField(stmt, 'value');
+    const left = loopHeaderField(stmt, 'left') ?? loopHeaderField(stmt, 'pattern')
+      ?? loopHeaderField(stmt, 'name') ?? spec.loopTargetNode?.(stmt) ?? null;
+    const right = loopHeaderField(stmt, 'right') ?? loopHeaderField(stmt, 'value')
+      ?? spec.loopIterableNode?.(stmt) ?? null;
     if (right) this.recordUses(right, block);
     if (left && (spec.identTypes.has(left.type) || left.type.includes('pattern') || left.type === 'expression_list')) {
       this.recordTarget(left, block, line);
@@ -1259,6 +1530,21 @@ class CfgBuilder {
         }
         return;
       }
+      if (spec.callTypes.has(t)) {
+        // This precedes member access because Ruby represents both `obj.m` and
+        // `obj.m(arg)` as `call` nodes.
+        const fn = n.childForFieldName(spec.callNameField) ?? n.childForFieldName('function') ?? n.namedChildren[0];
+        for (const c of n.namedChildren) {
+          if (sameNode(c, fn) && fn && spec.identTypes.has(fn.type)) continue;
+          visit(c);
+        }
+        const receiver = n.childForFieldName('receiver');
+        const args = n.childForFieldName('arguments');
+        if (spec.memberTypes.has(t) && receiver && !args) {
+          this.block(block).ops.push({ op: 'use', variable: normalizeLValue(n.text), key: normalizeLValue(n.text), line: n.startPosition.row + 1, precision: 'may', inDefLine: enclosingDefLine });
+        }
+        return;
+      }
       if (spec.memberTypes.has(t)) {
         // obj.field read: base obj is an exact use, the field path is a may use.
         const base = n.namedChildren[0];
@@ -1269,15 +1555,6 @@ class CfgBuilder {
       if (spec.subscriptTypes.has(t)) {
         for (const c of n.namedChildren) visit(c);
         this.block(block).ops.push({ op: 'use', variable: normalizeLValue(n.text), key: normalizeLValue(n.text), line: n.startPosition.row + 1, precision: 'may', inDefLine: enclosingDefLine });
-        return;
-      }
-      if (spec.callTypes.has(t)) {
-        // Skip the callee identifier; collect uses from arguments and receiver.
-        const fn = n.childForFieldName(spec.callNameField) ?? n.childForFieldName('function') ?? n.namedChildren[0];
-        for (const c of n.namedChildren) {
-          if (sameNode(c, fn) && fn && spec.identTypes.has(fn.type)) continue;
-          visit(c);
-        }
         return;
       }
       if (spec.identTypes.has(t)) {
@@ -1297,7 +1574,7 @@ class CfgBuilder {
 
   /** Children of a compound/block node, or the node itself wrapped as one statement. */
   private stmtChildren(node: CfgNode): CfgNode[] {
-    if (this.spec.blockTypes.has(node.type)) return node.namedChildren;
+    if (this.spec.blockTypes.has(node.type)) return flattenTransparent(node.namedChildren, this.spec);
     return [node];
   }
 
@@ -1333,7 +1610,8 @@ function normalizeLValue(text: string): string {
  * directly. This descends into the clause when present.
  */
 function loopHeaderField(stmt: CfgNode, field: string): CfgNode | null {
-  const clause = stmt.namedChildren.find(c => c.type === 'for_clause' || c.type === 'range_clause');
+  const clause = stmt.namedChildren.find(c =>
+    c.type === 'for_clause' || c.type === 'range_clause' || c.type === 'for_loop_parts');
   return (clause ?? stmt).childForFieldName(field);
 }
 
@@ -1529,10 +1807,34 @@ interface DefSite {
  * Reaching-definitions fixpoint sweep budget. Real code converges in O(loop-nesting
  * depth) sweeps (a handful); a function needing more than this is pathologically
  * nested (e.g. machine-generated) and is failed soft to no overlay rather than
- * spending quadratic time. 128 sweeps bounds the build to well under a second even
- * on adversarial input while never firing on real code.
+ * spending quadratic time.
+ *
+ * A sweep COUNT alone does not bound the build, and this comment used to claim it did
+ * ("128 sweeps bounds the build to well under a second even on adversarial input").
+ * That was measurably false: one sweep costs O(edges x |OUT|), and |OUT| grows with the
+ * number of definitions, so the total is roughly sweeps x edges x defs. Nested `try`
+ * blocks make all three grow together — measured on real `buildFunctionCfg`, a
+ * TypeScript function of nested try/catch cost 61ms at 3.5KB, 428ms at 7.2KB and
+ * 5,053ms at 18.5KB, i.e. cubic-ish in file size on an input far below the 4MB file
+ * cap. {@link MAX_CFG_BLOCKS} does not help: it bounds the region ABOVE this window, so
+ * the worst case sits just under it. {@link REACHING_MAX_WORK} is what actually bounds
+ * the work.
  */
 const REACHING_MAX_SWEEPS = 128;
+
+/**
+ * Upper bound on the WORK of the fixpoint, counted in def-set element visits.
+ *
+ * This is the bound the sweep count was mistakenly believed to provide. Chosen from
+ * measurement, not taste: the most expensive function in this repository's own source
+ * costs 764,040 element visits (measured over all 8,945 functions in `src/`), so the
+ * ceiling sits 26x above
+ * real code while capping an adversarial function to a fraction of a second. Exceeding
+ * it fails soft to no overlay, exactly as a non-converging fixpoint already does — the
+ * def-use overlay is advisory, and omitting it is a disclosed lower bound rather than
+ * wrong data.
+ */
+const REACHING_MAX_WORK = 20_000_000;
 
 /** Upper bound on CFG blocks per function; above this the overlay is skipped
  *  (fail soft) so an adversarial / machine-generated function can't blow up the
@@ -1606,14 +1908,23 @@ function computeReachingDefs(builder: CfgBuilder, params: string[], paramLine: n
 
   let changed = true;
   let sweeps = 0;
+  // Counted per predecessor and per IN element rather than per Set operation: one
+  // comparison against the ceiling for each inner loop, not for each element.
+  let work = 0;
   const maxSweeps = Math.min(n * n + 16, REACHING_MAX_SWEEPS);
   while (changed && sweeps++ < maxSweeps) {
     changed = false;
     for (let b = 0; b < n; b++) {
       const nin = new Set<number>();
-      for (const p of preds[b]) for (const s of outSet[p]) nin.add(s);
+      for (const p of preds[b]) {
+        work += outSet[p].size;
+        if (work > REACHING_MAX_WORK) return null;
+        for (const s of outSet[p]) nin.add(s);
+      }
       // OUT = GEN ∪ (IN − KILL)
       const nout = new Set<number>(gen[b]);
+      work += nin.size;
+      if (work > REACHING_MAX_WORK) return null;
       for (const s of nin) if (!kill[b].has(s)) nout.add(s);
       if (!setEq(nin, inSet[b])) { inSet[b] = nin; changed = true; }
       if (!setEq(nout, outSet[b])) { outSet[b] = nout; changed = true; }
@@ -1646,7 +1957,8 @@ function computeReachingDefs(builder: CfgBuilder, params: string[], paramLine: n
             // A variable that escapes (closure-mutated or address-taken) can be
             // changed outside the visible control flow, so its dependence is `may`.
             const precision: DataFlowPrecision =
-              (d.precision === 'may' || op.precision === 'may' || escaped.has(op.variable)) ? 'may' : 'exact';
+              (d.precision === 'may' || op.precision === 'may' || escaped.has(op.variable) ||
+                builder.rescueCrosses(op.variable, d.line, op.line)) ? 'may' : 'exact';
             const ekey = `${op.variable}|${d.line}|${op.line}|${precision}|${op.inDefLine ?? ''}`;
             if (!emitted.has(ekey)) {
               emitted.add(ekey);
@@ -1697,6 +2009,11 @@ function collectIdentLeaves(node: CfgNode, spec: CfgLangSpec, into: Set<string>)
   if (spec.identTypes.has(node.type) || node.type === 'shorthand_property_identifier_pattern' || node.type === 'shorthand_property_identifier') {
     into.add(node.text); return;
   }
+  if (node.type === 'assignment_pattern' || node.type === 'object_assignment_pattern') {
+    const left = node.childForFieldName('left') ?? node.namedChildren[0];
+    if (left) collectIdentLeaves(left, spec, into);
+    return;
+  }
   if (node.type === 'pair_pattern') {
     const v = node.childForFieldName('value') ?? node.namedChildren[node.namedChildren.length - 1];
     if (v) collectIdentLeaves(v, spec, into);
@@ -1710,6 +2027,20 @@ function collectDeclNames(node: CfgNode, spec: CfgLangSpec, into: Set<string>): 
   const name = node.childForFieldName('name') ?? node.childForFieldName(spec.leftField);
   if (name) { collectIdentLeaves(name, spec, into); return; }
   for (const c of node.namedChildren) if (spec.identTypes.has(c.type)) into.add(c.text);
+}
+
+/**
+ * Statement list with grammar-only wrappers flattened away — see
+ * {@link CfgLangSpec.transparentTypes}. A no-op for languages that declare none.
+ */
+function flattenTransparent(nodes: CfgNode[], spec: CfgLangSpec): CfgNode[] {
+  if (!spec.transparentTypes?.size) return nodes;
+  const out: CfgNode[] = [];
+  for (const n of nodes) {
+    if (spec.transparentTypes.has(n.type)) out.push(...flattenTransparent(n.namedChildren, spec));
+    else out.push(n);
+  }
+  return out;
 }
 
 /** Does this node open a new lexical scope (in the given language)? */
@@ -1785,12 +2116,19 @@ function resolveScopes(body: CfgNode, spec: CfgLangSpec, params: string[]): Map<
  * @param fnNode    The function/method declaration node.
  * @param language  Source language (TypeScript/JavaScript/Python/Go in v1).
  */
-export function buildFunctionCfg(fnNode: CfgNode, language: string): FunctionCfg | undefined {
+export function buildFunctionCfg(fnNode: CfgNode, language: string, bodyOverride?: CfgNode): FunctionCfg | undefined {
   const spec = SPEC_BY_LANGUAGE[language];
   if (!spec) return undefined;
   try {
-    const body = findBody(fnNode, spec);
+    const body = bodyOverride ?? findBody(fnNode, spec);
     if (!body) return undefined;
+    // Kotlin and Scala commonly use `if` as the RHS of a declaration. The
+    // statement-oriented builder cannot yet place the declaration's definition
+    // after both expression branches without fabricating straight-line flow.
+    // Refuse the whole overlay for that function instead of emitting a valid-
+    // looking CFG that silently omits the branch.
+    if ((language === 'Kotlin' || language === 'Scala') && hasNestedIfInitializer(body, spec)) return undefined;
+    if (language === 'Scala' && hasMultiEnumeratorFor(body)) return undefined;
     const params = extractParamNames(fnNode, spec);
     const paramLine = fnNode.startPosition.row + 1;
 
@@ -1823,6 +2161,39 @@ export function buildFunctionCfg(fnNode: CfgNode, language: string): FunctionCfg
   } catch {
     return undefined; // fail-soft: any visitor/grammar surprise yields no overlay
   }
+}
+
+function hasNestedIfInitializer(body: CfgNode, spec: CfgLangSpec): boolean {
+  const containsIf = (node: CfgNode): boolean => {
+    if (spec.nestedFnTypes.has(node.type)) return false;
+    if (spec.ifTypes.has(node.type)) return true;
+    return node.namedChildren.some(containsIf);
+  };
+  const visit = (node: CfgNode): boolean => {
+    if (node !== body && spec.nestedFnTypes.has(node.type)) return false;
+    if (spec.declTypes.has(node.type) || spec.assignTypes.has(node.type)) {
+      const rhs = node.childForFieldName(spec.rightField) ?? node.childForFieldName('value') ?? node.namedChildren.at(-1);
+      if (rhs && containsIf(rhs)) return true;
+    }
+    return node.namedChildren.some(visit);
+  };
+  return visit(body);
+}
+
+/** Scala's later generators are nested flatMap/withFilter operations. A single
+ * loop header cannot represent them without dropping iterable and binding facts. */
+function hasMultiEnumeratorFor(body: CfgNode): boolean {
+  const visit = (node: CfgNode): boolean => {
+    if (node !== body && SCALA_SPEC.nestedFnTypes.has(node.type)) return false;
+    if (node.type === 'for_expression') {
+      const enumerators = node.namedChildren.find(c => c.type === 'enumerators');
+      const entries = enumerators?.namedChildren.filter(c => c.type === 'enumerator') ?? [];
+      const containsGuard = (n: CfgNode): boolean => n.type === 'guard' || n.namedChildren.some(containsGuard);
+      if (entries.length !== 1 || entries.some(containsGuard)) return true;
+    }
+    return node.namedChildren.some(visit);
+  };
+  return visit(body);
 }
 
 /**
@@ -1896,8 +2267,50 @@ export function valueReachableLines(cfg: FunctionCfg, target?: string): Set<numb
   return reached;
 }
 
+export interface VariableSliceLine {
+  line: number;
+  precision: DataFlowPrecision;
+  roles: Array<'definition' | 'use'>;
+}
+
+/**
+ * Return the persisted, direct def/use evidence for one variable spelling.
+ *
+ * The overlay deliberately stores display names rather than scope-qualified
+ * identities, so this is a union of same-spelling variables within the function.
+ * Precision is aggregated conservatively per line: one `may` edge makes the line
+ * `may`. This helper shapes existing facts only; it does not infer relevance or a
+ * transitive slice.
+ */
+export function variableSliceLines(cfg: FunctionCfg, target: string): VariableSliceLine[] {
+  const byLine = new Map<number, { precision: DataFlowPrecision; roles: Set<'definition' | 'use'> }>();
+  const add = (line: number, precision: DataFlowPrecision, role: 'definition' | 'use'): void => {
+    const current = byLine.get(line);
+    if (current) {
+      if (precision === 'may') current.precision = 'may';
+      current.roles.add(role);
+    } else {
+      byLine.set(line, { precision, roles: new Set([role]) });
+    }
+  };
+
+  for (const edge of cfg.defUse) {
+    if (edge.variable !== target) continue;
+    add(edge.defLine, edge.precision, 'definition');
+    add(edge.useLine, edge.precision, 'use');
+  }
+
+  return [...byLine.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([line, evidence]) => ({
+      line,
+      precision: evidence.precision,
+      roles: [...evidence.roles].sort(),
+    }));
+}
+
 function findBody(fnNode: CfgNode, spec: CfgLangSpec): CfgNode | undefined {
-  const direct = fnNode.childForFieldName(spec.bodyField);
+  const direct = fnNode.childForFieldName(spec.bodyField) ?? spec.bodyNode?.(fnNode) ?? null;
   if (direct) return direct;
   // Fallback: first block-type child (arrow functions, lambdas with block bodies).
   for (const c of fnNode.namedChildren) if (spec.blockTypes.has(c.type)) return c;
@@ -1919,12 +2332,37 @@ function extractParamNames(fnNode: CfgNode, spec: CfgLangSpec): string[] {
   const params = fnNode.childForFieldName(spec.paramsField)
     // C/C++ nest the parameter_list under the `function_declarator`.
     ?? fnNode.childForFieldName('declarator')?.childForFieldName('parameters')
-    ?? fnNode.namedChildren.find(c => c.type === 'parameters' || c.type === 'parameter_list' || c.type === 'formal_parameters')
+    ?? fnNode.namedChildren.find(c => c.type === 'parameters' || c.type === 'parameter_list' || c.type === 'formal_parameters' || c.type === 'function_value_parameters' || c.type === 'formal_parameter_list')
     ?? findDescendantOfType(fnNode, 'parameter_list', 4);
-  if (!params) return [];
+  const directParams = params ? params.namedChildren : fnNode.namedChildren.filter(c => c.type === 'parameter');
+  if (directParams.length === 0) return [];
   const names: string[] = [];
-  const isBinder = (ty: string): boolean => ty === 'identifier' || spec.identTypes.has(ty); // PHP: variable_name
+  const isBinder = (ty: string): boolean =>
+    ty === 'identifier' || spec.identTypes.has(ty) ||
+    ty === 'shorthand_property_identifier_pattern' || ty === 'shorthand_property_identifier'; // PHP: variable_name
   const visit = (n: CfgNode): void => {
+    // Swift has no parameter-list wrapper. Each direct `parameter` carries an
+    // external label and the actual local binding in its `name` field.
+    if (n.type === 'parameter') {
+      const name = n.childForFieldName('name');
+      if (name) { names.push(name.text); return; }
+    }
+    if (n.type === 'required_parameter' || n.type === 'optional_parameter') {
+      const pattern = n.childForFieldName('pattern') ?? n.childForFieldName('name') ?? n.namedChildren[0];
+      if (pattern) visit(pattern);
+      return;
+    }
+    if (n.type === 'assignment_pattern' || n.type === 'object_assignment_pattern') {
+      const left = n.childForFieldName('left') ?? n.namedChildren[0];
+      if (left) visit(left);
+      return;
+    }
+    if (n.type === 'object_pattern' || n.type === 'array_pattern') {
+      const bound = new Set<string>();
+      collectIdentLeaves(n, spec, bound);
+      names.push(...bound);
+      return;
+    }
     // A parameter's binding identifier: required_parameter/optional_parameter
     // (TS), typed_parameter/identifier (Python), parameter_declaration (Go),
     // simple_parameter/variable_name (PHP).
@@ -1940,7 +2378,7 @@ function extractParamNames(fnNode: CfgNode, spec: CfgLangSpec): string[] {
       }
     }
   };
-  for (const c of params.namedChildren) visit(c);
+  for (const c of directParams) visit(c);
   // Go named return values (`func f() (x int) { x = 5; return }`) live in a
   // second `parameter_list` under the `result` field — they are real in-scope
   // locals (zero-initialized), so treat them as parameters.

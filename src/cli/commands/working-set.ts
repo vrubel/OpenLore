@@ -10,12 +10,15 @@
  */
 
 import { Command } from 'commander';
+import { writeStdout, jsonOutput } from '../output.js';
 import {
-  handleWorkingSetContext,
   type WorkingSetContextReport,
   type WorkingSetFinding,
 } from '../../core/services/mcp-handlers/working-set.js';
-import { configureLogger, logger } from '../../utils/logger.js';
+import { dispatchTool } from '../../core/services/tool-dispatch.js';
+import { withQuietLogger, logger } from '../../utils/logger.js';
+import { renderPushedMemories } from './pushed-memory-render.js';
+import { toCliVocabulary } from '../surface-vocabulary.js';
 
 const SEVERITY_MARK: Record<WorkingSetFinding['severity'], string> = {
   error: '✗',
@@ -36,6 +39,7 @@ function renderHuman(report: WorkingSetContextReport): string {
     if (t.briefed) {
       const intent = t.anchoredIntent.length ? `, ${t.anchoredIntent.length} anchored intent` : '';
       lines.push(`  ✓ ${t.target}: ${t.specDomains.length} spec domain(s)${intent}`);
+      lines.push(...renderPushedMemories(t, '      '));
     } else {
       lines.push(`  ⚠ ${t.target}: ${t.reason ?? 'not briefed'}`);
     }
@@ -76,23 +80,24 @@ export async function runWorkingSetContextCli(opts: WorkingSetContextCliOptions)
   const cwd = opts.cwd ?? process.cwd();
   // Suppress the per-call "Successfully validated directory" chatter so --json
   // is the only thing on stdout.
-  configureLogger({ quiet: true });
   let report: WorkingSetContextReport;
   try {
-    report = await handleWorkingSetContext(cwd, opts.change, opts.tokenBudget);
+    report = await withQuietLogger(() => dispatchTool('working_set_context', {
+      directory: cwd,
+      change: opts.change,
+      tokenBudget: opts.tokenBudget,
+    }, cwd)) as WorkingSetContextReport;
   } catch (err) {
     // Defensive: the handler is designed never to throw, but a surprise must still
     // surface cleanly and exit 0.
-    configureLogger({ quiet: false });
     const message = err instanceof Error ? err.message : String(err);
-    if (opts.json) process.stdout.write(JSON.stringify({ status: 'unavailable', error: message }, null, 2) + '\n');
-    else logger.warning(`working-set: ${message}`);
+    if (opts.json) await writeStdout(jsonOutput({ status: 'unavailable', error: toCliVocabulary(message) }) + '\n');
+    else logger.warning(`working-set: ${toCliVocabulary(message)}`);
     return 0;
   }
-  configureLogger({ quiet: false });
 
-  if (opts.json) process.stdout.write(JSON.stringify(report, null, 2) + '\n');
-  else process.stdout.write(renderHuman(report) + '\n');
+  if (opts.json) await writeStdout(jsonOutput(report) + '\n');
+  else await writeStdout(renderHuman(report) + '\n');
   return 0;
 }
 

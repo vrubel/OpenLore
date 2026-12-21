@@ -19,21 +19,22 @@
  */
 
 import { Command } from 'commander';
+import { sanitizeForTerminal as safe } from '../../utils/misc.js';
 import { join } from 'node:path';
 import { logger } from '../../utils/logger.js';
+import { resolveTrustedApiBase, resolveTrustedSslVerify } from '../../core/services/repo-config-trust.js';
 import { parseList, resolveLLMProvider } from '../../utils/command-helpers.js';
 import { readOpenLoreConfig } from '../../core/services/config-manager.js';
 import { createLLMService } from '../../core/services/llm-service.js';
+import { isLlmLoggingEnabled } from '../../core/services/llm-logging-policy.js';
 import type { LLMService } from '../../core/services/llm-service.js';
 import { analyzeTestCoverage } from '../../core/test-generator/index.js';
 import type { TestCoverageReport } from '../../types/test-generator.js';
 import {
   OPENLORE_DIR,
   OPENLORE_LOGS_SUBDIR,
-  OPENSPEC_DIR,
-  OPENSPEC_SPECS_SUBDIR,
 } from '../../constants.js';
-import { fileExists } from '../../utils/command-helpers.js';
+import { jsonOutput } from '../output.js';
 
 // ============================================================================
 // DISPLAY HELPERS
@@ -41,7 +42,7 @@ import { fileExists } from '../../utils/command-helpers.js';
 
 function displayCoverageReport(report: TestCoverageReport, json: boolean): void {
   if (json) {
-    console.log(JSON.stringify(report, null, 2));
+    console.log(jsonOutput(report));
     return;
   }
 
@@ -60,7 +61,10 @@ function displayCoverageReport(report: TestCoverageReport, json: boolean): void 
     report.minCoverage !== undefined
       ? `  (target: ${report.minCoverage}%) ${report.belowThreshold ? '✗ below threshold' : '✓'}`
       : '';
-  console.log(`   Effective coverage: ${report.coveragePercent}%${thresholdSuffix}`);
+  const notAssessed = report.note?.startsWith('not assessed') ? report.note : `not assessed, ${report.note ?? 'no spec source found'}`;
+  console.log(report.coveragePercent === null
+    ? `   Effective coverage: ${safe(notAssessed)}`
+    : `   Effective coverage: ${report.coveragePercent}%${thresholdSuffix}`);
   console.log('');
   console.log('   By domain:');
 
@@ -69,14 +73,16 @@ function displayCoverageReport(report: TestCoverageReport, json: boolean): void 
     const pct = `(${info.percent}%)`;
     const drift = info.hasDrift ? ' ⚠ drift detected' : '';
     const status = info.percent >= 80 ? ' ✓' : '';
-    console.log(`     ${domain.padEnd(20)} ${bar.padStart(6)}  ${pct.padEnd(8)}${status}${drift}`);
+    // The domain name is a spec directory name — repository-derived, like the
+    // scenario names below it. safe() before padEnd so the column width is right.
+    console.log(`     ${safe(domain).padEnd(20)} ${bar.padStart(6)}  ${pct.padEnd(8)}${status}${drift}`);
   }
 
   if (report.uncovered.length > 0) {
     console.log('');
     console.log('   Uncovered scenarios:');
     for (const s of report.uncovered.slice(0, 20)) {
-      console.log(`     ${s.domain}/${s.requirement}/${s.scenarioName}`);
+      console.log(`     ${safe(s.domain)}/${safe(s.requirement)}/${safe(s.scenarioName)}`);
     }
     if (report.uncovered.length > 20) {
       console.log(`     ... and ${report.uncovered.length - 20} more`);
@@ -145,12 +151,8 @@ To write tests, use the openlore-write-tests skill:
 
     if (!isJson) logger.section('Spec Test Coverage');
 
-    const specsPath = join(rootPath, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR);
-    if (!(await fileExists(specsPath))) {
-      logger.error('No specs found. Run "openlore generate" first.');
-      process.exitCode = 1;
-      return;
-    }
+    // No spec source is a state, not an error: the report states coverage as not assessed
+    // (change: spec-framework-neutrality, task 2.3).
 
     // ── LLM Setup (only needed for --discover) ───────────────────────────
     let llm: LLMService | undefined;
@@ -168,12 +170,12 @@ To write tests, use the openlore-write-tests skill:
         llm = createLLMService({
           provider: resolved.provider,
           openaiCompatBaseUrl: resolved.openaiCompatBaseUrl,
-          apiBase: globalOpts.apiBase ?? config?.llm?.apiBase,
-          sslVerify:
-            globalOpts.insecure != null ? !globalOpts.insecure : (config?.llm?.sslVerify ?? true),
+          apiBase: resolveTrustedApiBase(globalOpts.apiBase, config?.llm?.apiBase),
+          sslVerify: resolveTrustedSslVerify(globalOpts.insecure, config?.llm?.sslVerify),
           timeout: globalOpts.timeout ?? config?.generation?.timeout,
-          enableLogging: true,
+          enableLogging: isLlmLoggingEnabled(),
           logDir: join(rootPath, OPENLORE_DIR, OPENLORE_LOGS_SUBDIR),
+          logRoot: rootPath,
         });
       } catch (err) {
         logger.error(`LLM setup failed: ${(err as Error).message}`);

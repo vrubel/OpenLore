@@ -6,6 +6,7 @@
  * под капотом. Это доказывает работу транспорта end-to-end (initialize-хендшейк, session-id, tools/list,
  * Bearer-auth) без запуска агента/LLM.
  */
+import { getDefaultConfig } from '../../core/services/config-manager.js';
 import { describe, it, expect, afterEach } from 'vitest';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
-import { startHttpMcpServer, type HttpMcpHandle } from './mcp.js';
+import { startHttpMcpServer, TOOL_DEFINITIONS, type HttpMcpHandle } from './mcp.js';
 import { _resetRootAllowlistForTesting } from '../../core/services/mcp-handlers/root-allowlist.js';
 
 let handle: HttpMcpHandle | undefined;
@@ -46,7 +47,7 @@ describe('openlore mcp --http (Streamable HTTP transport)', () => {
       // канонические core-инструменты openlore доступны по сети
       expect(names).toContain('orient');
       expect(names).toContain('search_code');
-      expect(names.length).toBeGreaterThan(10);
+      expect(names.sort()).toEqual(TOOL_DEFINITIONS.map(tool => tool.name).sort());
     } finally {
       await client.close();
     }
@@ -98,6 +99,7 @@ describe('openlore mcp --http (Streamable HTTP transport)', () => {
     try {
       // обе сессии независимо отвечают на tools/list
       expect((await a.listTools()).tools.length).toBeGreaterThan(0);
+      await a.close(); // закрытие одной сессии не должно гасить сервер вместе с остальными
       expect((await b.listTools()).tools.length).toBeGreaterThan(0);
     } finally {
       await a.close();
@@ -220,7 +222,7 @@ describe('openlore mcp --http: корневой allowlist на транспор�
       // значит гейт не «выключил всё», а именно ограничил.
       await expect(callTool(handle.port, 'get_function_skeleton', {
         directory: home, functionName: 42,
-      })).rejects.toThrow();                       // кривые args → JSON-RPC -32602
+      })).resolves.toMatchObject({ isError: true, text: expect.stringContaining('INVALID_ARGS') });
       expect(existsSync(join(telemetryDir(home), 'mcp.jsonl'))).toBe(true);
     } finally {
       if (prevTelemetry === undefined) delete process.env['OPENLORE_TELEMETRY'];
@@ -329,7 +331,7 @@ describe('openlore mcp --http: корневой allowlist на транспор�
       mkdirSync(join(readOnly, '.openlore'), { recursive: true });
       writeFileSync(
         join(readOnly, '.openlore', 'config.json'),
-        JSON.stringify({ projectType: 'typescript', openspecPath: 'openspec', panicResponse: { mode: 'warn' } }),
+        JSON.stringify({ ...getDefaultConfig('nodejs', 'openspec'), panicResponse: { mode: 'warn' } }),
         'utf-8',
       );
       process.chdir(home);

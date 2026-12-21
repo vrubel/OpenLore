@@ -3,13 +3,50 @@
  * search_code, suggest_insertion_points, search_specs.
  */
 
-import { INSERTION_SEMANTIC_WEIGHT, INSERTION_STRUCTURAL_WEIGHT, INSERTION_ROLE_BONUS_ENTRY_POINT, INSERTION_ROLE_BONUS_ORCHESTRATOR, INSERTION_ROLE_BONUS_HUB, INSERTION_ROLE_BONUS_INTERNAL, INSERTION_ROLE_BONUS_UTILITY, INSERTION_ORCHESTRATOR_FAN_OUT_THRESHOLD, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR,  } from '../../../constants.js';
+import { callerLabel, isModuleCaller } from '../../analyzer/call-graph-types.js';
+import { NO_SPEC_SOURCE, SPEC_SOURCES_LOOKED_FOR, noSpecSourceText } from '../../spec-sources/state.js';
+import { anchorOnlyFields, anchorOnlyState } from '../../spec-sources/anchor-state.js';
+import { adrNotAssessed, loadAdrFolders, matchAdrRecords } from './adr-items.js';
+import { loadIntentSources, matchSpecItems, specSourcesState } from './spec-items.js';
+import {
+  INSERTION_SEMANTIC_WEIGHT,
+  INSERTION_STRUCTURAL_WEIGHT,
+  INSERTION_ROLE_BONUS_ENTRY_POINT,
+  INSERTION_ROLE_BONUS_ORCHESTRATOR,
+  INSERTION_ROLE_BONUS_HUB,
+  INSERTION_ROLE_BONUS_INTERNAL,
+  INSERTION_ROLE_BONUS_UTILITY,
+  INSERTION_ORCHESTRATOR_FAN_OUT_THRESHOLD,
+  OPENLORE_ANALYSIS_SUBDIR,
+  OPENSPEC_SPECS_SUBDIR,
+} from '../../../constants.js';
 import { fileExists } from '../../../utils/command-helpers.js';
-import { validateDirectory, safeJoin, loadMappingIndex, specsForFile, functionsForDomain, queryTooLongError } from './utils.js';
+import { validateDirectory, safeJoin, loadMappingIndex, specsForFile, functionsForDomain, queryTooLongError, notReadyResult, readCachedContext, getCachedNodeStartLine, refuseUnattestedIndex } from './utils.js';
+import { loadParseHealth, parseHealthBoundary, readabilityShortfall } from './parse-health-boundary.js';
 import { expandHandle, applyTokenBudget, collapseExactDuplicates, omissionNote } from './progressive.js';
-import { configuredEmbedder, searchWithStatus, unavailableIndex, type IndexCapability } from '../../analyzer/index-capabilities.js';
+import { missingSearchIndex } from './search-index-state.js';
+import { searchWithStatus, unavailableIndex, type IndexCapability } from '../../analyzer/index-capabilities.js';
 import type { IndexTable } from '../../analyzer/vector-store.js';
 import { openloreReadTarget } from '../write-target.js';
+import { readOpenLoreConfig } from '../config-manager.js';
+import { configuredSpecRoot, indexedSpecProvenanceAt, specRootRelOrNull } from './spec-paths.js';
+import {
+  readAnalysisContentProvenance,
+  reviewedFileContentProvenance,
+  type AnalysisContentProvenance,
+} from '../served-content.js';
+import { computeIndexStaleness, withIndexStaleness } from './index-staleness.js';
+import { notFoundMessage } from '../../analyzer/skipped-source.js';
+import { dirtySourcePaths, overlayResults } from './overlay-results.js';
+import {
+  coverageDisclosure,
+  coverageVerdict,
+  resolveCoverage,
+  requireMatchEvidence,
+  type QuestionKind,
+  type CoverageVerdict,
+  type ReadabilityShortfall,
+} from '../../analyzer/retrieval-evidence.js';
 
 // ============================================================================
 // INSERTION POINT HELPERS
@@ -127,29 +164,174 @@ export function compositeScore(semanticRelevance: number, role: InsertionRole): 
  * yields no matches, so the caller can fall through to its normal empty
  * response. In forced `text` mode it always returns an object.
  */
+interface TextSearchPayload {
+  query: string;
+  searchMode: 'text' | 'text_fallback';
+  retrievalMode: 'keyword' | 'keyword+vocabulary';
+  coverage: ReturnType<typeof coverageDisclosure> | { verdict: 'covered'; questionKind: QuestionKind };
+  count: number;
+  composition?: SearchComposition;
+  results: Array<{
+    filePath: string;
+    line: number;
+    text: string;
+    score: number;
+    scoreKind: 'bm25';
+    kind: 'text';
+    matchEvidence: import('../../analyzer/retrieval-evidence.js').MatchEvidence;
+    expansionTerms?: string[];
+    provenance: AnalysisContentProvenance;
+  }>;
+  note?: string;
+}
+
 async function searchTextLines(
   outputDir: string,
   query: string,
   limit: number,
   searchMode: 'text' | 'text_fallback',
-): Promise<unknown | null> {
+  provenance: AnalysisContentProvenance,
+  vocabularyExpansion = true,
+  questionKind: QuestionKind = 'where-is',
+): Promise<TextSearchPayload | null> {
+  const servedLimit = clampSearchLimit(limit);
   const { TextLineIndex } = await import('../../analyzer/text-line-index.js');
-  const hits = await TextLineIndex.searchText(outputDir, query, { limit: Math.max(1, Math.min(limit, 100)) });
+  const { servedRetrievalMode } = await import('../../analyzer/embedder.js');
+  const retrievalMode = servedRetrievalMode(null, outputDir, 'code', vocabularyExpansion) as 'keyword' | 'keyword+vocabulary';
+  if (!TextLineIndex.exists(outputDir)) {
+    return searchMode === 'text'
+      ? { query, searchMode, retrievalMode, coverage: coverageDisclosure('uncovered', questionKind), count: 0, results: [], note: 'No text line index found. Run "openlore analyze".' }
+      : null;
+  }
+  const hits = await TextLineIndex.searchText(outputDir, query, {
+    limit: servedLimit,
+    vocabularyExpansion,
+  });
   if (hits.length === 0 && searchMode === 'text_fallback') return null;
+  // A literal-text answer is a retrieval conclusion like any other: it states what its evidence is
+  // worth (spec `mcp-quality` NoFalseCoverage). It used to omit the verdict entirely.
+  const verdict = coverageVerdict(hits.map(h => h.matchEvidence));
   return {
     query,
     searchMode,
+    retrievalMode,
+    coverage: verdict === 'covered' ? { verdict, questionKind } : coverageDisclosure(verdict, questionKind),
     ...(searchMode === 'text_fallback'
-      ? { note: 'No code symbols matched; these are literal-text matches from markup/text files.' }
+      // Not "from markup/text files": a source line the symbol index has not caught up with (a
+      // file the watcher is still re-indexing) is served from here too.
+      ? { note: 'No indexed code symbol matched; these are literal-text line matches, which can include source lines the symbol index has not seen yet.' }
       : {}),
     count: hits.length,
+    composition: searchComposition(limit, servedLimit, hits.length, hits.length),
     results: hits.map((h) => ({
       filePath: h.filePath,
       line: h.lineNumber,
       text: h.text,
       score: h.score,
+      scoreKind: 'bm25' as const,
       kind: 'text' as const,
+      matchEvidence: h.matchEvidence,
+      ...(h.expansionTerms?.length ? { expansionTerms: h.expansionTerms } : {}),
+      provenance,
     })),
+  };
+}
+
+
+// ─── Bounded-result disclosure (change: fix-retrieval-coverage-over-unread-content) ──────────
+
+/** Hard ceiling on one `search_code` page. A caller asking for more is TOLD, not silently cut. */
+export const SEARCH_LIMIT_MAX = 100;
+
+export function clampSearchLimit(limit: number): number {
+  return Math.max(1, Math.min(Number.isFinite(limit) ? Math.trunc(limit) : 1, SEARCH_LIMIT_MAX));
+}
+
+/**
+ * What this page of results is, and is not.
+ *
+ * Every other bounded surface in this build discloses its bound — `report_coverage_gaps` carries
+ * `composition.returned` vs `composition.total`, `briefing_since` carries a truncation receipt —
+ * and `search_code` carried neither: `count` was the RETURNED count, `--limit 200` was silently
+ * clamped to 100, and nothing said how many matches were dropped.
+ *
+ * `total` is omitted, never guessed. The index was asked for `servedLimit` rows, so when it
+ * returned fewer the corpus is exhausted and `matched` IS the total; when it returned exactly
+ * that many, the total is unknown and `moreMayExist` says so rather than a fabricated number.
+ */
+export interface SearchComposition {
+  /** Rows in `results`. */
+  returned: number;
+  /** Rows the index returned before the token budget trimmed them. */
+  matched: number;
+  /** Rows dropped by the token budget. */
+  omitted: number;
+  /** The caller's `limit`, as asked. */
+  requestedLimit: number;
+  /** The limit actually served. */
+  servedLimit: number;
+  /** Present only when the request was clamped — the receipt for the clamp. */
+  limitClamped?: string;
+  /** The served limit was reached, so matches may exist beyond this page. */
+  moreMayExist?: boolean;
+}
+
+export function searchComposition(
+  requestedLimit: number,
+  servedLimit: number,
+  matched: number,
+  returned: number,
+): SearchComposition {
+  const clamped = Number.isFinite(requestedLimit) && Math.trunc(requestedLimit) !== servedLimit;
+  return {
+    returned,
+    matched,
+    omitted: Math.max(0, matched - returned),
+    requestedLimit,
+    servedLimit,
+    ...(clamped
+      ? {
+        limitClamped:
+            `limit ${requestedLimit} was clamped to ${servedLimit} (the per-call maximum is `
+            + `${SEARCH_LIMIT_MAX}); narrow the query or page by filtering instead.`,
+      }
+      : {}),
+    moreMayExist: matched >= servedLimit,
+  };
+}
+
+
+/**
+ * Attach the coverage verdict and the parse-health boundary to a literal-text answer.
+ *
+ * The text lane returned no `coverage` field at all, so a text search over a repository whose
+ * source files never parsed read as a plain answer. It gets the same verdict rule as the symbol
+ * lane: a hit list is `covered`, nothing is `uncovered`, and either becomes `partial` the moment
+ * material in scope went unread (change: fix-retrieval-coverage-over-unread-content).
+ */
+function withReadability<T extends object>(
+  payload: T,
+  health: Awaited<ReturnType<typeof loadParseHealth>>,
+  touchedFiles: string[],
+  questionKind: QuestionKind,
+  hasHits: boolean,
+): T & { coverage: ReturnType<typeof resolveCoverage>; parseHealth?: string } {
+  const shortfall: ReadabilityShortfall | undefined =
+    readabilityShortfall(health.report, health.artifactUnreadable);
+  const note = parseHealthBoundary(health.report, touchedFiles, {
+    repoWide: true,
+    artifactUnreadable: health.artifactUnreadable,
+  });
+  // The payload's own evidence verdict, when it carries one: a literal-text answer folds `weak` vs
+  // `covered` from its match evidence, and "it has hits" would promote weak evidence to covered.
+  const own = (payload as { coverage?: { verdict?: string } }).coverage?.verdict;
+  const evidence: CoverageVerdict = own === 'covered' || own === 'weak' || own === 'uncovered'
+    ? own
+    : hasHits ? 'covered' : 'uncovered';
+  return {
+    ...payload,
+    coverage: resolveCoverage(evidence, questionKind, shortfall),
+    ...(note ? { parseHealth: note } : {}),
   };
 }
 
@@ -160,45 +342,83 @@ export async function handleSearchCode(
   language?: string,
   minFanIn?: number,
   tokenBudget?: number,
-  mode?: 'text'
+  mode?: 'text',
+  /** What the caller is asking. Declared, never inferred from the query's wording. */
+  questionKind: QuestionKind = 'where-is',
 ): Promise<unknown> {
   const tooLong = queryTooLongError(query); if (tooLong) return tooLong;
   const absDir = await validateDirectory(directory);
   const outputDir = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR);
+  const analysisProvenance = await readAnalysisContentProvenance(absDir);
 
   const { VectorIndex } = await import('../../analyzer/vector-index.js');
+  const { embedderMode, resolveEmbedder, servedRetrievalMode, isKeywordRetrievalMode } = await import('../../analyzer/embedder.js');
+  const cfg = await readOpenLoreConfig(absDir);
+  const vocabularyExpansion = cfg?.retrieval?.vocabularyExpansion !== false;
 
   // Forced literal-text mode bypasses symbol search.
   if (mode === 'text') {
     try {
-      return await searchTextLines(outputDir, query, limit, 'text');
+      const [result, freshnessCtx, textHealth] = await Promise.all([
+        searchTextLines(outputDir, query, limit, 'text', analysisProvenance, vocabularyExpansion, questionKind),
+        readCachedContext(absDir),
+        loadParseHealth(absDir),
+      ]);
+      if (!result) return result;
+      const files = result.results.map(hit => hit.filePath);
+      return withIndexStaleness(absDir, withReadability(result, textHealth, files, 'where-is', result.count > 0), freshnessCtx, files);
     } catch (error) {
       const index = unavailableIndex(error);
       return { query, error: index.reason!.message, index };
     }
   }
 
-  const embedSvc = await configuredEmbedder(absDir);
-  limit = Math.max(1, Math.min(limit, 100));
-  const { readCachedContext } = await import('./utils.js');
-  const [code, mappingIdx, llmCtx] = await Promise.all([
-    searchWithStatus(status => VectorIndex.search(outputDir, query, embedSvc, { limit, language, minFanIn, status })),
+  if (!VectorIndex.exists(outputDir)) {
+    return {
+      index: missingSearchIndex(),
+      ...notReadyResult('No search index found. Run "openlore analyze" first.', 'index-absent'),
+      hint: 'Plain "openlore analyze" builds a keyword (BM25) index.',
+    };
+  }
+
+  // Resolve the active embedder (env → local provider → remote config); null is
+  // the first-class keyword default. retrievalMode is the honest, served mode.
+  const embedSvc = await resolveEmbedder(cfg, outputDir);
+  let retrievalMode = servedRetrievalMode(embedSvc, outputDir, 'code', vocabularyExpansion);
+
+  const requestedLimit = limit;
+  limit = clampSearchLimit(limit);
+  const [code, mappingIdx, llmCtx, parseHealth] = await Promise.all([
+    searchWithStatus(status => VectorIndex.search(outputDir, query, embedSvc, {
+      status,
+      limit,
+      language,
+      minFanIn,
+      vocabularyExpansion,
+      onRetrievalMode: mode => {
+        retrievalMode = mode === 'semantic' ? embedderMode(embedSvc) : mode;
+      },
+    })),
     loadMappingIndex(absDir),
     readCachedContext(absDir),
+    // One artifact read inside the block that was already running — the coverage verdict below
+    // needs it (change: fix-retrieval-coverage-over-unread-content).
+    loadParseHealth(absDir),
   ]);
   const { results, index } = code;
   if (index?.mode === 'unavailable') return { query, error: index.reason!.message, index };
 
   let textIndex: IndexCapability | undefined;
-  if (results.length === 0) {
-    try {
-      const textFallback = await searchTextLines(outputDir, query, limit, 'text_fallback');
-      if (textFallback) return { ...(textFallback as Record<string, unknown>), indexDiagnostics: { functions: index } };
-    } catch (error) {
-      textIndex = unavailableIndex(error);
-    }
+  // An index that exists and cannot be vouched for is refused with the SAME conclusion
+  // `get_subgraph`, `blast_radius`, `select_tests` and `find_dead_code` already emit, rather
+  // than served as ranked results stamped `source-derived` and `covered`.
+  if (!llmCtx) {
+    const refusal = await refuseUnattestedIndex(absDir);
+    if (refusal) return refusal;
   }
-
+  const unreadable = readabilityShortfall(parseHealth.report, parseHealth.artifactUnreadable);
+  const searchMode = isKeywordRetrievalMode(retrievalMode) ? 'bm25_fallback' : 'hybrid';
+  const indexDegraded = VectorIndex.degradationNotice?.(outputDir) ?? null;
   type Neighbour = { name: string; filePath: string };
 
   // ── RIG-20: cross-graph spec traversal — seed → spec domains → peer functions ──
@@ -223,53 +443,155 @@ export async function handleSearchCode(
     }
   }
 
-  const allResults = results.map((r) => ({
-    score: r.score,
-    name: r.record.name,
-    filePath: r.record.filePath,
-    // Exact expansion handle (Spec 25 P2): get_function_body(directory, filePath, name).
-    expand: expandHandle(r.record.name, r.record.filePath),
-    className: r.record.className || undefined,
-    language: r.record.language,
-    signature: r.record.signature || undefined,
-    docstring: r.record.docstring || undefined,
-    fanIn: r.record.fanIn,
-    fanOut: r.record.fanOut,
-    isHub: r.record.isHub,
-    isEntryPoint: r.record.isEntryPoint,
-    linkedSpecs: mappingIdx ? specsForFile(mappingIdx, r.record.filePath) : undefined,
-    callers: llmCtx?.edgeStore
-      ? llmCtx.edgeStore.getCallers(r.record.id)
-          .map(e => { const n = llmCtx!.edgeStore!.getNode(e.callerId); return n && !n.isExternal ? { name: n.name, filePath: n.filePath } : null; })
-          .filter((x): x is Neighbour => x !== null)
-      : undefined,
-    callees: llmCtx?.edgeStore
-      ? llmCtx.edgeStore.getCallees(r.record.id)
-          .map(e => { const n = llmCtx!.edgeStore!.getNode(e.calleeId); return n && !n.isExternal ? { name: n.name, filePath: n.filePath } : null; })
-          .filter((x): x is Neighbour => x !== null)
-      : undefined,
-  }));
+  const allResults = results.map((r) => {
+    const startLine = getCachedNodeStartLine(llmCtx, r.record.id);
+    return {
+      score: r.score,
+      scoreKind: r.scoreKind ?? (isKeywordRetrievalMode(retrievalMode) ? 'bm25' : 'rrf'),
+      matchEvidence: requireMatchEvidence(r.matchEvidence),
+      ...(r.expansionTerms?.length ? { expansionTerms: r.expansionTerms } : {}),
+      name: r.record.name,
+      filePath: r.record.filePath,
+      ...(startLine !== undefined ? { startLine } : {}),
+      // Exact expansion handle (Spec 25 P2): get_function_body(directory, filePath, name).
+      expand: expandHandle(r.record.name, r.record.filePath),
+      className: r.record.className || undefined,
+      language: r.record.language,
+      signature: r.record.signature || undefined,
+      docstring: r.record.docstring || undefined,
+      fanIn: r.record.fanIn,
+      fanOut: r.record.fanOut,
+      isHub: r.record.isHub,
+      isEntryPoint: r.record.isEntryPoint,
+      provenance: analysisProvenance,
+      linkedSpecs: mappingIdx ? specsForFile(mappingIdx, r.record.filePath) : undefined,
+      callers: llmCtx?.edgeStore
+        ? [...new Set(llmCtx.edgeStore.getCallers(r.record.id).map(e => e.callerId))].map(callerId => ({ callerId }))
+            .map(e => { const n = llmCtx!.edgeStore!.getNode(e.callerId); return n && !n.isExternal ? { name: callerLabel(n), filePath: n.filePath } : null; })
+            .filter((x): x is Neighbour => x !== null)
+        : undefined,
+      callees: llmCtx?.edgeStore
+        ? [...new Set(llmCtx.edgeStore.getCallees(r.record.id).map(e => e.calleeId))].map(calleeId => ({ calleeId }))
+            .map(e => { const n = llmCtx!.edgeStore!.getNode(e.calleeId); return n && !n.isExternal ? { name: n.name, filePath: n.filePath } : null; })
+            .filter((x): x is Neighbour => x !== null)
+        : undefined,
+    };
+  });
 
   // Progressive disclosure (Spec 25 P2–P4): default returns all hits; with a
   // tokenBudget, collapse exact duplicates then greedily keep the highest-scored
   // hits that fit. Every hit carries an `expand` handle for get_function_body.
-  const budgeted = tokenBudget
-    ? applyTokenBudget(collapseExactDuplicates(allResults), tokenBudget)
-    : { kept: allResults, omitted: 0 };
+  // A ranked list of incidental matches is shaped exactly like an answer. The verdict
+  // says which one this is, folded from the evidence each result already carries
+  // (spec `mcp-quality` NoFalseCoverage).
+  const citedStaleness = await computeIndexStaleness(absDir, { results: allResults }, llmCtx);
+  // A zero-hit index has no citation from which the normal freshness check can
+  // discover a newly written symbol. Inspect only bounded Git changes in that case.
+  const dirty = allResults.length === 0 ? await dirtySourcePaths(absDir) : [];
+  const dirtyStaleness = dirty.length > 0
+    ? await computeIndexStaleness(absDir, null, llmCtx, dirty)
+    : undefined;
+  const staleFiles = [...new Set([
+    ...(citedStaleness?.staleFiles ?? []),
+    ...(dirtyStaleness?.staleFiles ?? []),
+  ])];
+  const overlaid = await overlayResults(absDir, query, allResults, staleFiles);
+  const verdict = overlaid.additions.length > 0
+    ? 'covered'
+    : coverageVerdict(overlaid.results.map(r => r.matchEvidence));
 
-  return {
+  // The parse-health boundary, repository-wide as well as per-surfaced-file: a file that
+  // produced zero symbols never surfaces, so a result-scoped boundary cannot reach the very
+  // case a confident empty answer is built on.
+  const parseHealthNote = parseHealthBoundary(
+    parseHealth.report,
+    overlaid.results.map(r => r.filePath),
+    { repoWide: true, artifactUnreadable: parseHealth.artifactUnreadable },
+  );
+
+  // Static markup and literal strings may have no extracted symbol. Try the text
+  // index only after the working tree has had a chance to supply a new one.
+  if (results.length === 0 && overlaid.additions.length === 0) {
+    try {
+      const textFallback = await searchTextLines(
+        outputDir, query, limit, 'text_fallback', analysisProvenance, vocabularyExpansion, questionKind,
+      );
+      if (textFallback) {
+        return withIndexStaleness(absDir, withReadability({
+          ...textFallback,
+          indexDiagnostics: { functions: index },
+          ...(indexDegraded ? { indexDegraded } : {}),
+        }, parseHealth, textFallback.results.map(hit => hit.filePath), questionKind, textFallback.count > 0), llmCtx, textFallback.results.map(hit => hit.filePath));
+      }
+    } catch (error) { textIndex = unavailableIndex(error); }
+  }
+  if (verdict === 'uncovered') {
+    // The record of what the walk skipped, as every other absent-answer surface carries it. This
+    // is the highest-traffic one and it was unwired: a bare identifier query returned
+    // "Nothing in the index matched this query" with `moreMayExist: false` while the artifact
+    // named a tracked source file whose text holds that very name. A MULTI-WORD query cannot produce
+    // a false lead here — `lastSegment` drops anything holding whitespace, a slash or a colon, and
+    // a short or common word is declined — so a task-shaped query degrades to what is true of the
+    // whole index.
+    const skipped = await notFoundMessage(absDir, [query], '');
+    return withIndexStaleness(absDir, {
+      query,
+      index,
+      ...(textIndex ? { indexDiagnostics: { text_lines: textIndex } } : {}),
+      searchMode,
+      retrievalMode,
+      // "Nothing matched" and "I could not read it" must not render identically: with material
+      // in scope unread this is `partial`, naming the cause, not a confident empty answer.
+      coverage: resolveCoverage(verdict, questionKind, unreadable),
+      ...(parseHealthNote ? { parseHealth: parseHealthNote } : {}),
+      count: 0,
+      // No claim about what else exists when the record says the index does not hold a file whose
+      // text has this name. `moreMayExist: false` is about the served limit, and read beside that
+      // note it says the opposite of it in the same payload.
+      composition: skipped.length > 0
+        ? { ...searchComposition(requestedLimit, limit, 0, 0), moreMayExist: undefined }
+        : searchComposition(requestedLimit, limit, 0, 0),
+      // No ranked list: withholding it IS the abstention. `explain_retrieval_miss`
+      // answers which field would have had to match.
+      results: [],
+      ...(overlaid.disclosure ? { workingTreeOverlay: overlaid.disclosure } : {}),
+      ...(overlaid.removed.length > 0 ? { removedInWorkingTree: overlaid.removed } : {}),
+      nextStep: 'explain_retrieval_miss(directory, query, target) names why an expected symbol did not come back.',
+      ...(indexDegraded ? { indexDegraded } : {}),
+      ...(skipped.length > 0 ? { notFoundMessage: skipped } : {}),
+    }, llmCtx);
+  }
+
+  const budgetedRows = tokenBudget
+    ? applyTokenBudget(collapseExactDuplicates(overlaid.results), tokenBudget)
+    : { kept: overlaid.results, omitted: 0 };
+
+  const result = {
     query,
-    searchMode: index?.mode === 'semantic' ? 'hybrid' : 'bm25_fallback',
     index,
     ...(index?.mode === 'text' ? { note: index.reason?.message ?? 'This index uses keyword matching (BM25).' } : {}),
     ...(textIndex ? { indexDiagnostics: { text_lines: textIndex } } : {}),
-    count: budgeted.kept.length,
-    results: budgeted.kept,
-    ...(budgeted.omitted > 0
-      ? { resultsOmitted: omissionNote(budgeted.omitted, 'raise tokenBudget or narrow the query') }
+    searchMode,
+    retrievalMode,
+    coverage: resolveCoverage(verdict, questionKind, unreadable),
+    ...(parseHealthNote ? { parseHealth: parseHealthNote } : {}),
+    count: budgetedRows.kept.length,
+    composition: searchComposition(
+      requestedLimit, limit, overlaid.results.length, budgetedRows.kept.length,
+    ),
+    results: budgetedRows.kept,
+    ...(budgetedRows.omitted > 0
+      ? { resultsOmitted: omissionNote(budgetedRows.omitted, 'raise tokenBudget or narrow the query') }
       : {}),
+    // Symbols the index has never seen, read from the working tree. Unranked on purpose:
+    // a fabricated score would be worse than none.
+    ...(overlaid.additions.length > 0 ? { workingTreeAdditions: overlaid.additions } : {}),
+    ...(overlaid.removed.length > 0 ? { removedInWorkingTree: overlaid.removed } : {}),
+    ...(overlaid.disclosure ? { workingTreeOverlay: overlaid.disclosure } : {}),
     ...(specPeers.length > 0 ? { specLinkedFunctions: specPeers } : {}),
+    ...(indexDegraded ? { indexDegraded } : {}),
   };
+  return withIndexStaleness(absDir, result, llmCtx);
 }
 
 /**
@@ -286,15 +608,63 @@ export async function handleSuggestInsertionPoints(
   const outputDir = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR);
 
   const { VectorIndex } = await import('../../analyzer/vector-index.js');
-  const embedSvc = await configuredEmbedder(absDir);
+  const { resolveEmbedder } = await import('../../analyzer/embedder.js');
+
+  if (!VectorIndex.exists(outputDir)) {
+    return {
+      index: missingSearchIndex(),
+      ...notReadyResult('No search index found. Run "openlore analyze" first.', 'index-absent'),
+      hint: 'Plain "openlore analyze" builds a keyword (BM25) index.',
+    };
+  }
+
+  // Resolve the active embedder (env → local provider → remote config); null
+  // triggers the first-class BM25 path in VectorIndex.search().
+  const cfg = await readOpenLoreConfig(absDir);
+  const embedSvc = await resolveEmbedder(cfg, outputDir);
+
   limit = Math.max(1, Math.min(limit, 20));
   const { readCachedContext } = await import('./utils.js');
   const [code, llmCtx] = await Promise.all([
-    searchWithStatus(status => VectorIndex.search(outputDir, description, embedSvc, { limit: limit * 4, language, status })),
+    searchWithStatus(status => VectorIndex.search(outputDir, description, embedSvc, {
+      status,
+      limit: limit * 4,
+      language,
+      vocabularyExpansion: cfg?.retrieval?.vocabularyExpansion !== false,
+    })),
     readCachedContext(absDir),
   ]);
   const { results: rawResults, index } = code;
   if (index?.mode === 'unavailable') return { description, error: index.reason!.message, index };
+  const indexDegraded = VectorIndex.degradationNotice?.(outputDir) ?? null;
+
+  // A wrong insertion point costs more than no insertion point: it sends an agent to
+  // edit a function that has nothing to do with the task, with the product's confidence
+  // behind it. That is what happened on 2026-09-20 — a new step was recommended inside
+  // `restartServer` for a spinner bug it had no part in (spec `mcp-handlers`
+  // InsertionPointsAbstainWhenRetrievalIsUncovered).
+  // Judge only on evidence actually present. A retriever that supplied none is a case
+  // where coverage CANNOT be judged — abstaining there would suppress real answers on
+  // the strength of a missing field, which is its own dishonesty.
+  const insertionEvidence = rawResults.map(r => r.matchEvidence).filter((e): e is NonNullable<typeof e> => e !== undefined);
+  const evidenceComplete = insertionEvidence.length === rawResults.length;
+  const retrievalVerdict = evidenceComplete ? coverageVerdict(insertionEvidence) : 'covered';
+  if (retrievalVerdict === 'uncovered') {
+    return withIndexStaleness(absDir, {
+      description,
+      index,
+      coverage: coverageDisclosure(retrievalVerdict, 'where-is'),
+      count: 0,
+      // Same key as the answering shape, so a consumer reading `candidates` sees an
+      // empty list with a reason rather than a missing field.
+      candidates: [],
+      nextSteps: [
+        'No candidates: nothing in the index matched this description beyond noise.',
+        'Name an existing symbol or file this feature touches, or run "openlore analyze" if the index predates it.',
+      ],
+      ...(indexDegraded ? { indexDegraded } : {}),
+    }, llmCtx);
+  }
 
   // Normalise search scores to [0, 1] for compositeScore (scores are RRF/BM25: higher = better)
   const maxScore = rawResults.length > 0 ? Math.max(...rawResults.map((r) => r.score)) : 1;
@@ -338,7 +708,8 @@ export async function handleSuggestInsertionPoints(
       const callerIds = llmCtx.edgeStore.getCallers(seedResult.record.id).map(e => e.callerId);
       for (const callerId of callerIds) {
         const callerNode = llmCtx.edgeStore.getNode(callerId);
-        if (!callerNode) continue;
+        // Module code is not a function to add logic to (change: record-every-call-site).
+        if (!callerNode || isModuleCaller(callerNode)) continue;
         const key = `${callerNode.filePath}::${callerNode.name}`;
         if (existingIds.has(key) || seedIds.has(callerId)) continue;
         existingIds.add(key);
@@ -374,40 +745,62 @@ export async function handleSuggestInsertionPoints(
   }
 
   candidates.sort((a, b) => b.score - a.score);
-  const top = candidates.slice(0, limit).map((c, i) => ({ ...c, rank: i + 1 }));
+  const ranked = candidates.slice(0, limit).map((c, i) => ({ ...c, rank: i + 1 }));
+
+  // On weak evidence the LOCATIONS are still worth inspecting, but the advice built on
+  // them is not: naming a place is information, telling an agent how to edit it is a
+  // recommendation, and a recommendation resting on incidental matches is what put a new
+  // step inside an unrelated function on 2026-09-20 (spec `mcp-handlers`
+  // InsertionPointsWithholdRecommendationWithoutStrongEvidence).
+  const advisory = retrievalVerdict === 'covered';
+  const top = advisory
+    ? ranked
+    : ranked.map(({ insertionStrategy: _withheld, ...rest }) => rest);
 
   return {
     description,
     index,
+    coverage: advisory
+      ? { verdict: retrievalVerdict, questionKind: 'where-is' as const }
+      : coverageDisclosure(retrievalVerdict, 'where-is'),
     count: top.length,
     candidates: top,
-    nextSteps:
-      top.length > 0
-        ? [
-            `Run get_function_skeleton on "${top[0].filePath}" to see the internal structure of ${top[0].name}`,
-            `Run get_subgraph on "${top[0].name}" to understand its call neighborhood`,
-            `After implementing, run check_spec_drift to verify the code matches the spec`,
-          ]
-        : [
-            'No candidates found. Try a broader description or run "openlore analyze --embed" to build the index.',
-          ],
+    ...(indexDegraded ? { indexDegraded } : {}),
+    ...(advisory
+      ? {
+          nextSteps:
+            top.length > 0
+              ? [
+                  `Run get_function_skeleton on "${ranked[0].filePath}" to see the internal structure of ${ranked[0].name}`,
+                  `Run get_subgraph on "${ranked[0].name}" to understand its call neighborhood`,
+                  `After implementing, run check_spec_drift to verify the code matches the spec`,
+                ]
+              : [
+                  'No candidates found. Try a broader description or run "openlore analyze --embed" to build the index.',
+                ],
+        }
+      : {}),
   };
 }
 
 /**
  * Return the full content of a spec domain's spec.md plus its mapping entries.
  */
+
 export async function handleGetSpec(directory: string, domain: string): Promise<unknown> {
   const { existsSync } = await import('node:fs');
   const { readFile } = await import('node:fs/promises');
   const { join: pjoin } = await import('node:path');
   const absDir = await validateDirectory(directory);
 
+  const openspecRoot = await configuredSpecRoot(absDir);
+  const specsRoot = pjoin(openspecRoot.absolute, OPENSPEC_SPECS_SUBDIR);
+
   // `domain` is an untrusted tool arg; confine it to the repo so e.g.
   // domain="../../../../etc" can't escape to read arbitrary spec.md files.
   let specFile: string;
   try {
-    specFile = safeJoin(absDir, pjoin('openspec', 'specs', domain, 'spec.md'));
+    specFile = safeJoin(specsRoot, pjoin(domain, 'spec.md'));
   } catch {
     return {
       error: `No spec found for domain "${domain}". Run list_spec_domains to see available domains.`,
@@ -425,34 +818,57 @@ export async function handleGetSpec(directory: string, domain: string): Promise<
   ]);
   const linkedFunctions = mappingIdx ? functionsForDomain(mappingIdx, domain) : undefined;
 
+  // Both the reported path and the provenance must name the file actually read.
+  // Querying git about `openspec/...` while serving a relocated spec would report
+  // a clean, unrelated path — a modified spec could then be served as reviewed.
+  const relativeSpecFile = [
+    ...(openspecRoot.relative === '.' ? [] : [openspecRoot.relative]),
+    OPENSPEC_SPECS_SUBDIR,
+    domain,
+    'spec.md',
+  ].join('/');
   return {
     domain,
-    specFile: `openspec/specs/${domain}/spec.md`,
+    specFile: relativeSpecFile,
     content,
+    provenance: await reviewedFileContentProvenance(absDir, relativeSpecFile),
     linkedFunctions,
   };
 }
 
 /**
- * List all spec domains available in the project (reads openspec/specs/ directory).
+ * List all spec domains available in the project (reads the configured specs directory).
  * Useful for the agent to discover what domains exist before doing a targeted search.
+ *
+ * Honors the configured spec root for the same reason `handleGetSpec` does, and
+ * because that handler's not-found error sends the agent here: a relocated corpus
+ * would otherwise answer with an empty list of domains `get_spec` opens happily.
  */
 export async function handleListSpecDomains(directory: string): Promise<unknown> {
-  const { readdir } = await import('node:fs/promises');
+  const { readSpecFolderNames } = await import('../../spec-sources/openspec.js');
   const { join: pjoin } = await import('node:path');
   const absDir = await validateDirectory(directory);
 
-  const specsDir = pjoin(absDir, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR);
+  const openspecRoot = await configuredSpecRoot(absDir);
+  const specsDir = pjoin(openspecRoot.absolute, OPENSPEC_SPECS_SUBDIR);
+  const relativeSpecsDir = [
+    ...(openspecRoot.relative === '.' ? [] : [openspecRoot.relative]),
+    OPENSPEC_SPECS_SUBDIR,
+  ].join('/');
   if (!(await fileExists(specsDir))) {
+    // The sources found and looked for; a source with no code anchor has no domain (task 12.1).
+    const { readOpenLoreConfig } = await import('../config-manager.js');
+    const state = await anchorOnlyState(absDir, await readOpenLoreConfig(absDir).catch(() => null));
     return {
       domains: [],
-      note: 'No openspec/specs/ directory found. Run "openlore generate" first.',
+      ...anchorOnlyFields(state),
+      note: `${state.text}; no ${relativeSpecsDir}/ directory.`,
     };
   }
 
   let entries: string[];
   try {
-    entries = await readdir(specsDir);
+    entries = await readSpecFolderNames(specsDir);
   } catch {
     return { domains: [] };
   }
@@ -461,7 +877,11 @@ export async function handleListSpecDomains(directory: string): Promise<unknown>
     entries.map((e) => fileExists(pjoin(specsDir, e, 'spec.md')))
   );
   const domains = entries.filter((_, i) => domainChecks[i]);
-  return { domains, count: domains.length };
+  return {
+    domains,
+    count: domains.length,
+    provenance: await reviewedFileContentProvenance(absDir, relativeSpecsDir),
+  };
 }
 
 /**
@@ -477,34 +897,175 @@ export async function handleSearchSpecs(
 ): Promise<unknown> {
   const tooLong = queryTooLongError(query); if (tooLong) return tooLong;
   const absDir = await validateDirectory(directory);
+  const base = await searchOpenSpecIndex(absDir, directory, query, limit, domain, section).catch(error => {
+    const index = unavailableIndex(error);
+    return { query, error: index.reason!.message, index };
+  });
+  // A `domain` or `section` filter names an OpenSpec corpus; ADR files have neither.
+  if (domain || section) return base;
+  return withAdrItems(absDir, base, query, limit);
+}
+
+/**
+ * Items of the other spec sources beside the spec results (change: spec-framework-neutrality,
+ * tasks 8.2, 6.2, 7.2, 9.1 and 9.2). ADR files, Spec Kit and BMAD files, Markdown requirements and
+ * test titles are not in the spec index and have no code anchor: they are matched by the words of
+ * the query, served in `adrItems` and `specItems`, and never mixed into `results`. A repository
+ * with none of them gets `base` as is.
+ */
+async function withAdrItems(absDir: string, base: unknown, query: string, limit: number): Promise<unknown> {
+  if (!base || typeof base !== 'object' || 'error' in base) return base;
+  const answer = { ...(base as Record<string, unknown>) };
+  const noOpenSpec = answer.reason === NO_SPEC_SOURCE;
+  const { readOpenLoreConfig } = await import('../config-manager.js');
+  // An unreadable configuration still leaves the default folders to read.
+  const config = await readOpenLoreConfig(absDir).catch(() => null);
+  const [adr, intent] = await Promise.all([loadAdrFolders(absDir, { config }), loadIntentSources(absDir, config, !noOpenSpec)]);
+  const state = specSourcesState(!noOpenSpec, adr.folders.length > 0, intent);
+  if (state.found.some(id => id !== 'openspec')) {
+    if (noOpenSpec) {
+      // Another spec source is present: the "none found" state does not hold.
+      delete answer.reason;
+      delete answer.lookedFor;
+      answer.note = state.found.length === 1 && state.found[0] === 'adr'
+        ? 'No OpenSpec corpus; ADR folders were searched by the words of the query (adrItems). search_code searches the code itself.'
+        : `No OpenSpec corpus; the spec sources found (${state.found.join(', ')}) were searched by the words of the query (adrItems, specItems). search_code searches the code itself.`;
+    }
+    answer.specSources = state;
+  } else if (noOpenSpec) {
+    // This answer looked for every source with an adapter, so it names them all.
+    answer.lookedFor = state.lookedFor;
+    answer.note = `no spec source found (looked for: ${state.lookedFor.join(', ')}). search_code searches the code itself.`;
+  }
+  // `coverage` speaks for `results`, the spec index. With no index nothing in it matched; the items
+  // of the other sources are word matches served beside it, each with its `matchedTerms`. The "no
+  // spec source" answer had no verdict at all, which the dispatch contract reports as a shape violation.
+  answer.coverage ??= coverageDisclosure('uncovered', 'why-decided');
+  const listed = Math.max(1, Math.min(limit, 50));
+  const { items, total } = matchAdrRecords(adr.records, query, listed);
+  const other = matchSpecItems(intent.items, query, listed);
+  const unread = [...adrNotAssessed(adr), ...intent.notAssessed];
+  return {
+    ...answer,
+    ...(items.length ? { adrItems: items } : {}),
+    ...(total > items.length ? { adrItemsMatched: total } : {}),
+    ...(other.items.length ? { specItems: other.items } : {}),
+    ...(other.total > other.items.length ? { specItemsMatched: other.total } : {}),
+    ...(unread.length ? { notAssessed: unread } : {}),
+  };
+}
+
+async function searchOpenSpecIndex(
+  absDir: string,
+  directory: string,
+  query: string,
+  limit: number,
+  domain?: string,
+  section?: string
+): Promise<unknown> {
   const outputDir = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR);
 
   const { SpecVectorIndex } = await import('../../analyzer/spec-vector-index.js');
-  const embedSvc = await configuredEmbedder(absDir);
+  const { specRowProse } = await import('../../analyzer/spec-row-text.js');
+  const { resolveEmbedder, embedderMode, isKeywordRetrievalMode } = await import('../../analyzer/embedder.js');
+
+  if (!SpecVectorIndex.exists(outputDir)) {
+    // `analyze` builds no spec index when there are no specs to index, so "run analyze" was a loop
+    // on a repository that has none: say what is actually missing.
+    const listed = await handleListSpecDomains(directory) as { count?: number };
+    if (!listed.count) {
+      // A state, not an error: an error makes the agent retry or stop (change:
+      // spec-framework-neutrality, design section 3).
+      return {
+        query, count: 0, results: [], index: missingSearchIndex(),
+        reason: NO_SPEC_SOURCE,
+        lookedFor: [...SPEC_SOURCES_LOOKED_FOR],
+        note: `${noSpecSourceText()}. search_code searches the code itself.`,
+      };
+    }
+    return {
+      index: missingSearchIndex(),
+      error: 'No spec index found. Run "openlore analyze" first.',
+      hint: 'Plain "openlore analyze" builds a keyword (BM25) spec index; configure EMBED_* for semantic spec search.',
+    };
+  }
+
+  // Resolve the active embedder (env → local provider → remote config); null is
+  // the first-class keyword default for spec search.
+  const cfg = await readOpenLoreConfig(absDir);
+  const embedSvc = await resolveEmbedder(cfg, outputDir);
+  const vocabularyExpansion = cfg?.retrieval?.vocabularyExpansion !== false;
+  const semanticRetrievalMode = embedderMode(embedSvc);
+
   limit = Math.max(1, Math.min(limit, 50));
-  const [specs, mappingIdx] = await Promise.all([
-    searchWithStatus(status => SpecVectorIndex.search(outputDir, query, embedSvc, { limit, domain, section, status })),
+  let index: IndexCapability | undefined;
+  const options = { limit, domain, section, vocabularyExpansion, status: (state: IndexCapability) => { index = state; } };
+  const [searchSnapshot, mappingIdx] = await Promise.all([
+    typeof SpecVectorIndex.searchWithFreshness === 'function'
+      ? SpecVectorIndex.searchWithFreshness(outputDir, query, embedSvc, options)
+      : SpecVectorIndex.search(outputDir, query, embedSvc, options).then(async results => ({
+        results,
+        retrievalMode: results.length > 0 && results.every(result => result.scoreKind === 'bm25')
+          ? 'keyword' as const
+          : 'semantic' as const,
+        // Optional guard keeps legacy injected test doubles compatible.
+        indexFreshness: typeof SpecVectorIndex.freshness === 'function'
+          ? await SpecVectorIndex.freshness(outputDir)
+          : null,
+      })),
     loadMappingIndex(absDir),
   ]);
-  const { results, index } = specs;
-  if (index?.mode === 'unavailable') return { query, error: index.reason!.message, index };
+  const { results, indexFreshness, retrievalMode: snapshotRetrievalMode } = searchSnapshot;
+  const retrievalMode = isKeywordRetrievalMode(snapshotRetrievalMode)
+    ? snapshotRetrievalMode
+    : semanticRetrievalMode;
+  const searchMode = isKeywordRetrievalMode(retrievalMode) ? 'bm25_fallback' : 'hybrid';
+  const specRootRel = await specRootRelOrNull(absDir);
+  const servedResults = await Promise.all(results.map(async (r) => ({
+    score: r.score,
+    scoreKind: r.scoreKind ?? (isKeywordRetrievalMode(retrievalMode) ? 'bm25' : 'cosine_distance'),
+    matchEvidence: requireMatchEvidence(r.matchEvidence),
+    ...(r.expansionTerms?.length ? { expansionTerms: r.expansionTerms } : {}),
+    id: r.record.id,
+    domain: r.record.domain,
+    section: r.record.section,
+    title: r.record.title,
+    text: r.record.text,
+    provenance: await indexedSpecProvenanceAt(
+      absDir,
+      specRootRel,
+      r.record.domain,
+      [r.record.title, specRowProse(r.record.domain, r.record.title, r.record.text), ...r.record.linkedFiles],
+    ),
+    linkedFiles: r.record.linkedFiles,
+    linkedFunctions: mappingIdx ? functionsForDomain(mappingIdx, r.record.domain) : undefined,
+  })));
+
+  const verdict = coverageVerdict(servedResults.map(r => r.matchEvidence));
+  if (verdict === 'uncovered') {
+    return {
+      query,
+      searchMode,
+      retrievalMode,
+      index,
+      coverage: coverageDisclosure(verdict, 'why-decided'),
+      count: 0,
+      results: [],
+      ...(indexFreshness ? { indexFreshness } : {}),
+    };
+  }
 
   return {
     query,
-    searchMode: index?.mode === 'semantic' ? 'hybrid' : 'bm25_fallback',
+    searchMode,
+    retrievalMode,
     index,
-    ...(index?.mode === 'text' ? { note: index.reason?.message ?? 'This index uses keyword matching (BM25).' } : {}),
-    count: results.length,
-    results: results.map((r) => ({
-      score: r.score,
-      id: r.record.id,
-      domain: r.record.domain,
-      section: r.record.section,
-      title: r.record.title,
-      text: r.record.text,
-      linkedFiles: r.record.linkedFiles,
-      linkedFunctions: mappingIdx ? functionsForDomain(mappingIdx, r.record.domain) : undefined,
-    })),
+    coverage: verdict === 'covered'
+      ? { verdict, questionKind: 'why-decided' as const }
+      : coverageDisclosure(verdict, 'why-decided'),
+    count: servedResults.length,
+    results: servedResults,
+    ...(indexFreshness ? { indexFreshness } : {}),
   };
 }
 
@@ -523,8 +1084,14 @@ export async function handleUnifiedSearch(
   const absDir = await validateDirectory(directory);
   const outputDir = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR);
 
-  const { UnifiedSearch } = await import('../../analyzer/unified-search.js');
-  const embedSvc = await configuredEmbedder(absDir);
+  const { UnifiedSearch } =
+    await import('../../analyzer/unified-search.js');
+  const { resolveEmbedder } = await import('../../analyzer/embedder.js');
+
+  // Resolve the active embedder (env → local provider → remote config).
+  const cfg = await readOpenLoreConfig(absDir);
+  const embedSvc = await resolveEmbedder(cfg, outputDir);
+
   limit = Math.max(1, Math.min(limit, 50));
   const indexes: Partial<Record<IndexTable, IndexCapability>> = {};
   const results = await UnifiedSearch.unifiedSearch(outputDir, query, embedSvc, {
@@ -533,12 +1100,30 @@ export async function handleUnifiedSearch(
     domain,
     section,
     status: (table, capability) => { indexes[table] = capability; },
+    vocabularyExpansion: cfg?.retrieval?.vocabularyExpansion !== false,
   });
   const observed = Object.values(indexes);
   if (observed.length && observed.every(index => index.mode === 'unavailable')) {
     return { query, error: 'No requested search index is available.', indexes };
   }
-  return { query, count: results.length, results, indexes };
+  const analysisProvenance = await readAnalysisContentProvenance(absDir);
+  const specRootRel = await specRootRelOrNull(absDir);
+  const servedResults = await Promise.all(results.map(async result => ({
+    ...result,
+    provenance: result.source.domain
+      ? await indexedSpecProvenanceAt(
+          absDir,
+          specRootRel,
+          result.source.domain,
+          [result.source.section, result.source.title].filter((value): value is string => Boolean(value)),
+        )
+      : analysisProvenance,
+  })));
 
+  return {
+    query,
+    indexes,
+    count: servedResults.length,
+    results: servedResults,
+  };
 }
-

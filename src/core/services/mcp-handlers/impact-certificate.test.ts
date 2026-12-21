@@ -173,8 +173,27 @@ describe('detectNewlyOpenedPaths', () => {
     const p = out[0];
     expect(p.surface).toBe('client');
     expect(p.path).toEqual(['A', 'B', 'surfaceFn']);
+    expect(p.pathIds).toEqual([A, B, S]);
     expect(p.openingEdge).toEqual({ from: 'A', to: 'B' });
     expect(p.reaches).toBe('surfaceFn');
+  });
+
+  it('labels a path that crosses a message hop (change: add-message-topology-edges)', () => {
+    const msgCg = graph([node(A), node(B), node(S)], [{ ...edge(B, S), confidence: 'synthesized', synthesizedBy: 'message-topology' }]);
+    const out = detectNewlyOpenedPaths(msgCg, surfaces, { added: [{ from: A, to: B }], removed: [], unresolved: [] });
+    expect(out.map(p => p.crossesMessageHop)).toEqual([true]);
+    const direct = detectNewlyOpenedPaths(cg, surfaces, { added: [{ from: A, to: B }], removed: [], unresolved: [] });
+    expect(direct[0].crossesMessageHop).toBeUndefined();
+  });
+
+  it('prefers a plain-call path over a shorter one across a message hop', () => {
+    const M = 'src/m.ts::audit';
+    const msgCg = graph([node(A), node(B), node(S), node(M)], [
+      { ...edge(B, S), confidence: 'synthesized', synthesizedBy: 'message-topology' },
+      edge(B, M), edge(M, S),
+    ]);
+    const out = detectNewlyOpenedPaths(msgCg, surfaces, { added: [{ from: A, to: B }], removed: [], unresolved: [] });
+    expect(out.map(p => [p.pathIds, p.crossesMessageHop])).toEqual([[[A, B, M, S], undefined]]);
   });
 
   it('reports a direct opening edge into a surface member', () => {
@@ -210,8 +229,8 @@ describe('triggeredBlockSeverities', () => {
     impact: { unavailable: 'x' }, tests: { unavailable: 'x' }, specs: { unavailable: 'x' },
     lease: { anchors: [] }, findings: [], highestSurfaceSeverity: 'none', posture: 'advisory', caveats: [], headline: '',
   });
-  const crit: NewlyOpenedPath = { surface: 'client', surfaceSeverity: 'critical', openingEdge: { from: 'A', to: 'B' }, path: ['A', 'B'], reaches: 'B' };
-  const warn: NewlyOpenedPath = { surface: 'logs', surfaceSeverity: 'warn', openingEdge: { from: 'A', to: 'L' }, path: ['A', 'L'], reaches: 'L' };
+  const crit: NewlyOpenedPath = { surface: 'client', surfaceSeverity: 'critical', openingEdge: { from: 'A', to: 'B' }, path: ['A', 'B'], pathIds: ['a::A', 'b::B'], reaches: 'B' };
+  const warn: NewlyOpenedPath = { surface: 'logs', surfaceSeverity: 'warn', openingEdge: { from: 'A', to: 'L' }, path: ['A', 'L'], pathIds: ['a::A', 'l::L'], reaches: 'L' };
 
   it('fires only on a configured severity', () => {
     expect(triggeredBlockSeverities(cert([crit]), ['critical'])).toEqual(['critical']);
@@ -230,9 +249,9 @@ describe('contract', () => {
       kind: 'impact-certificate', version: 1, baseRef: 'HEAD', resolvedBaseRef: 'HEAD', change: 'add-x',
       changed: { files: 2, symbols: 4 },
       surfaces: [{ name: 'client', severity: 'critical', resolvedSymbols: 3, unresolvedMembers: [] }],
-      newlyOpenedPaths: [{ surface: 'client', surfaceSeverity: 'critical', openingEdge: { from: 'A', to: 'B' }, path: ['A', 'B', 'send'], reaches: 'send' }],
-      impact: { highestRiskLevel: 'high', maxAffectedCallers: 4, hubsTouched: [], layersCrossed: [], governingDecisions: [], topSymbols: [], analyzedSymbolCount: 1 },
-      tests: { count: 2, toRun: [], soundness: {} },
+      newlyOpenedPaths: [{ surface: 'client', surfaceSeverity: 'critical', openingEdge: { from: 'A', to: 'B' }, path: ['A', 'B', 'send'], pathIds: ['a::A', 'b::B', 'b::send'], reaches: 'send' }],
+      impact: { highestRiskLevel: 'high', maxAffectedCallers: 4, hubsTouched: [], layersCrossed: [], governingDecisions: [], governingDecisionProvenance: [], topSymbols: [], analyzedSymbolCount: 1 },
+      tests: { count: 2, toRun: [], files: [], soundness: {} },
       specs: { willGoStale: 1, items: [] },
       lease: { anchors: [{ nodeId: 'src/a.ts::A', filePath: 'src/a.ts', contentHash: 'abc' }] },
       findings: [], highestSurfaceSeverity: 'critical', posture: 'advisory', caveats: [], headline: 'x',
@@ -249,7 +268,7 @@ describe('contract', () => {
       expect(() => assertConclusionShape('change_impact_certificate', result)).not.toThrow();
       expect(result).toHaveProperty('error'); // no analysis → unavailable, advisory
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });
@@ -291,7 +310,7 @@ describe('certificate decay (freshness lease)', () => {
     root = mkdtempSync(join(tmpdir(), 'impactcert-'));
     mkdirSync(join(root, 'src'), { recursive: true });
   });
-  afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+  afterEach(() => { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
 
   it('a FILE-level anchor (as built for a new/unindexed file) decays when the file changes', () => {
     // New files have no indexed symbol, so buildLeaseAnchors anchors them at file level.
@@ -371,7 +390,7 @@ describe('certificate decay (freshness lease)', () => {
       addRepo(home, target, { name: 'app' });
       mkdirSync(join(scratch, 'store'), { recursive: true });
       writeFileSync(join(home, OPENLORE_DIR, OPENLORE_CONFIG_FILENAME), JSON.stringify({
-        version: '1.0.0', projectType: 'library', openspecPath: 'openspec',
+        version: '1.0.0', projectType: 'unknown', openspecPath: 'openspec',
         analysis: { maxFiles: 1000, includePatterns: [], excludePatterns: [] },
         generation: { model: 'x', domains: 'auto' }, createdAt: new Date().toISOString(), lastRun: null,
         specStore: { name: 'plans', path: join(scratch, 'store'), targets: ['app'] },
@@ -392,7 +411,7 @@ describe('certificate decay (freshness lease)', () => {
       expect(stale).toHaveLength(1);
       expect(stale[0].subject).toBe('app:add-x');
     } finally {
-      rmSync(scratch, { recursive: true, force: true });
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -443,7 +462,7 @@ describe('changed-file plumbing (rename + untracked)', () => {
     git('add', '-A');
     git('commit', '-q', '-m', 'base');
   });
-  afterEach(() => { rmSync(repo, { recursive: true, force: true }); });
+  afterEach(() => { rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
 
   it('a pure rename (calls unchanged) opens NO new path — old content read from oldPath', async () => {
     git('mv', 'src/caller.ts', 'src/caller_renamed.ts');
@@ -471,6 +490,18 @@ describe('changed-file plumbing (rename + untracked)', () => {
     expect(opened).toHaveLength(1);
     expect(opened[0].openingEdge).toEqual({ from: 'newCaller', to: 'surfaceFn' });
     expect(opened[0].surfaceSeverity).toBe('critical');
+  });
+
+  // OpenLore's own artifacts are untracked files inside the repo. Folding them in made
+  // every analyze() run look like a code change, so a certificate could never be clean.
+  it('untracked files under the OpenLore directory are NOT counted as changed', async () => {
+    write(`${OPENLORE_DIR}/analysis/CODEBASE.md`, '# digest\n');
+    write(`${OPENLORE_DIR}/config.json`, '{}\n');
+    write('src/realchange.ts', 'export function realChange() { return 1; }\n');
+    const entries = await collectChangedFiles(repo, 'HEAD');
+    const paths = entries.map(e => e.path);
+    expect(paths).toContain('src/realchange.ts');
+    expect(paths.filter(p => p.startsWith(`${OPENLORE_DIR}/`))).toEqual([]);
   });
 
   it('an in-place edit that adds a call into the surface is detected; one that does not opens nothing', async () => {

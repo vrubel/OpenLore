@@ -82,6 +82,9 @@ export const WRITING_TOOLS: ReadonlySet<string> = new Set([
   'annotate_story',
   'approve_decision',
   'change_impact_certificate',
+  'configure_openlore',
+  'declare_footprint',
+  'federation_status',
   'generate_change_proposal',
   'generate_tests',
   'record_decision',
@@ -92,6 +95,8 @@ export const WRITING_TOOLS: ReadonlySet<string> = new Set([
 
 /** The access a tool needs on its `directory` argument. */
 export function toolAccessMode(tool: string): RootAccessMode {
+  // Status also works in read-only roots. Fingerprint adoption has its own write check.
+  if (tool === 'federation_status') return 'read';
   return WRITING_TOOLS.has(tool) ? 'write' : 'read';
 }
 
@@ -141,7 +146,7 @@ function canonical(p: string, depth = 0): string {
   }
   // ENOENT. Either `cur` is a dangling symlink (follow it — see above), or some
   // component of it simply does not exist (canonicalize the parent, keep the tail).
-  let target: string | null = null;
+  let target: string | null;
   try {
     target = readlinkSync(cur);
   } catch {
@@ -389,7 +394,7 @@ export function assertPathAllowed(fsPath: string, mode: RootAccessMode = 'read')
       `openlore MCP: не удалось канонизировать "${resolve(fsPath)}" ` +
       `(${err instanceof Error ? err.message : String(err)}) — отказ по периметру (fail closed)\n`
     );
-    throw new Error(denialMessage(resolve(fsPath), 'read', state, false));
+    throw new Error(denialMessage(resolve(fsPath), 'read', state, false), { cause: err });
   }
   const readable = withinAny(cand, state.readRoots);
   if (!readable) throw new Error(denialMessage(resolve(fsPath), 'read', state, false));

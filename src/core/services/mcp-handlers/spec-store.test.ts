@@ -43,7 +43,7 @@ function writeBinding(binding: SpecStoreConfig | undefined): void {
   mkdirSync(join(home, OPENLORE_DIR), { recursive: true });
   const config: Record<string, unknown> = {
     version: '1.0.0',
-    projectType: 'library',
+    projectType: 'unknown',
     openspecPath: 'openspec',
     analysis: { maxFiles: 1000, includePatterns: [], excludePatterns: [] },
     generation: { model: 'x', domains: 'auto' },
@@ -122,6 +122,8 @@ describe('handleSpecStoreStatus', () => {
     writeBinding(undefined);
     const report = await handleSpecStoreStatus(home);
     expect(report.bound).toBe(false);
+    expect(report.provenance).toBe('local-unreviewed');
+    expect(report.findings[0].provenance).toBe('local-unreviewed');
     expect(report.sound).toBe(true);
     expect(report.findings).toHaveLength(1);
     expect(report.findings[0].code).toBe('no-binding');
@@ -160,7 +162,7 @@ describe('handleSpecStoreStatus', () => {
   it('a stale target index yields exactly one index-stale finding and does not block', async () => {
     const api = makeRepo('api', 'hash-v1');
     addRepo(home, api, { name: 'api' }); // registry captures hash-v1
-    rewriteFingerprint(api, 'hash-v2'); // working tree drifts
+    rewriteFingerprint(api, 'hash-v2'); // the target's index changed after registration
     const store = makeRepo('plans', null);
     writeBinding({ name: 'plans', path: store, targets: ['api'] });
 
@@ -171,6 +173,23 @@ describe('handleSpecStoreStatus', () => {
     expect(report.sound).toBe(true); // a warning does not make the binding unsound
   });
 
+  it('index-stale names a remediation that actually clears it (re-baseline, not re-analyze)', async () => {
+    const api = makeRepo('api', 'hash-v1');
+    addRepo(home, api, { name: 'api' });
+    rewriteFingerprint(api, 'hash-v2'); // the target was re-analyzed after registration
+    const store = makeRepo('plans', null);
+    writeBinding({ name: 'plans', path: store, targets: ['api'] });
+
+    const [stale] = (await handleSpecStoreStatus(home)).findings.filter(f => f.code === 'index-stale');
+    expect(stale.message).toMatch(/changed since it was registered/);
+    expect(stale.message).not.toMatch(/working tree/);
+    expect(stale.remediation).toMatch(/openlore federation add \S*api --name api$/);
+
+    // Re-analyzing again would only move the index further; following the remediation clears it.
+    addRepo(home, api, { name: 'api' });
+    expect((await handleSpecStoreStatus(home)).findings.filter(f => f.code === 'index-stale')).toHaveLength(0);
+  });
+
   it('an unindexed target yields an index-missing finding', async () => {
     const api = makeRepo('api', null); // dir exists, no fingerprint
     addRepo(home, api, { name: 'api' });
@@ -179,6 +198,27 @@ describe('handleSpecStoreStatus', () => {
 
     const report = await handleSpecStoreStatus(home);
     expect(report.findings.filter(f => f.code === 'index-missing')).toHaveLength(1);
+  });
+
+  // Regression (change: harden-federation-freshness): a target registered before
+  // its first analyze (empty stored fingerprint) that later gains an index must be
+  // disclosed as index-unbaselined, never implied a freshness-checked indexed.
+  it('an unbaselined target yields exactly one index-unbaselined finding and does not block', async () => {
+    const api = makeRepo('api', null); // registered with no index → empty fingerprint
+    addRepo(home, api, { name: 'api' });
+    // Index appears after registration (create the analysis dir, then the hash).
+    mkdirSync(join(api, OPENLORE_ANALYSIS_REL_PATH), { recursive: true });
+    rewriteFingerprint(api, 'hash-v1');
+    const store = makeRepo('plans', null);
+    writeBinding({ name: 'plans', path: store, targets: ['api'] });
+
+    const report = await handleSpecStoreStatus(home);
+    const unbaselined = report.findings.filter(f => f.code === 'index-unbaselined');
+    expect(unbaselined).toHaveLength(1);
+    expect(unbaselined[0].severity).toBe('warn');
+    expect(report.findings.filter(f => f.code === 'index-stale')).toHaveLength(0);
+    expect(report.targets.find(t => t.name === 'api')?.state).toBe('unbaselined');
+    expect(report.sound).toBe(true); // a warning does not make the binding unsound
   });
 
   it('a missing reference yields exactly one reference-missing finding', async () => {

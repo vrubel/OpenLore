@@ -1,0 +1,26 @@
+{
+  "$comment": [
+    "Test files that do not yet pass on Windows. The `windows-unit` CI job runs the ENTIRE unit suite",
+    "on windows-latest — nothing is filtered — and scripts/windows-unit-report.mjs judges the result",
+    "against this list (issue #434). Before that job, exactly one test file ran on Windows.",
+    "",
+    "The list is enforced in BOTH directions from that single run: a failing file that is not listed",
+    "is a new regression and fails the job; a listed file with zero failures has been fixed and also",
+    "fails the job, so the entry must be deleted. That keeps this a shrinking backlog rather than a",
+    "permanent hole, and keeps the job a real gate rather than a test of the list itself.",
+    "",
+    "It is a deny-list on purpose: a NEW test file runs on Windows unless someone deliberately names",
+    "it here. An allow-list would leave every future file uncovered by default, which is how the",
+    "original gap happened.",
+    "",
+    "`suspectedProductionBug` marks entries whose failure shows a platform separator inside a value",
+    "the product PERSISTS or SERVES (an artifact, a spec reference, a generated path) rather than",
+    "inside a test expectation. Those are portability questions about the artifact, not test bugs,",
+    "and are tracked separately.",
+    "`flaky: true` marks an entry that is NOT deterministically failing — it is exempt from both rules, because a file that oscillates would otherwise fail the build whichever list it sits on. It is a last resort, not a mute button: it needs observed evidence in its reason, it is reported on every run so it stays visible, and it belongs in the backlog issue as a bug to fix rather than a state to keep.",
+    "A `flaky` entry is SCOPED to the cases it names: it MUST carry a `tests` array of exact vitest `fullName` strings, and only those cases are tolerated. Any other failing case in the same file is still a new regression. Without that scope the flag would mute the whole file, so one unstable case would hide every real regression landing beside it later — and `flaky` is the only way a FAILING file leaves the job green, which is why it is the entry that has to be specific. A suite that could not be collected has no `fullName` to match and is never tolerated. The gate refuses a `flaky` entry with no `tests`.",
+    "",
+    "Backlog tracked in https://github.com/clay-good/OpenLore/issues/452"
+  ],
+  "exclusions": []
+}

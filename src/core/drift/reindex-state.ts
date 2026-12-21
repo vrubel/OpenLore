@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { confinedRename, confinedRm, confinedWriteFile, outputWriteRoot } from '../../utils/path-confinement.js';
 import { join, relative, sep } from 'node:path';
 import { readTarget, writeUnderApprovedDir } from '../services/write-target.js';
 import { hasStoredVectorIndex } from '../analyzer/vector-store.js';
@@ -36,7 +37,7 @@ export async function readState(outputPath: string, name = REINDEX_STATE_FILE): 
     return value as ReindexState;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw new Error(`Cannot read ${name}. Run "openlore analyze --force" to rebuild.`);
+    throw new Error(`Cannot read ${name}. Run "openlore analyze --force" to rebuild.`, { cause: error });
   }
 }
 
@@ -58,7 +59,7 @@ export async function analysisBase(outputPath: string, withRecords = true): Prom
     if (!value || (value.dirty && !Array.isArray(value.dirty))) throw new Error();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw new Error('Cannot read fingerprint.json. Run "openlore analyze --force" to rebuild.');
+    throw new Error('Cannot read fingerprint.json. Run "openlore analyze --force" to rebuild.', { cause: error });
   }
   if (!withRecords || !value.recordsSha256) return value;
   try {
@@ -67,8 +68,8 @@ export async function analysisBase(outputPath: string, withRecords = true): Prom
     const { dirty, sourceStamps } = JSON.parse(raw);
     if (!Array.isArray(dirty) || (sourceStamps && !Array.isArray(sourceStamps))) throw new Error();
     return { ...value, dirty, sourceStamps };
-  } catch {
-    throw new Error(`Missing or invalid ${ARTIFACT_SOURCE_STAMPS}. Run "openlore analyze --force" to rebuild.`);
+  } catch (error) {
+    throw new Error(`Missing or invalid ${ARTIFACT_SOURCE_STAMPS}. Run "openlore analyze --force" to rebuild.`, { cause: error });
   }
 }
 
@@ -76,8 +77,14 @@ export async function analysisBase(outputPath: string, withRecords = true): Prom
 export async function writeAtomically(outputPath: string, name: string, content: string): Promise<void> {
   const path = writeUnderApprovedDir(outputPath, name);
   const tmp = path + '.' + randomUUID() + '.tmp';
-  await writeFile(tmp, content, { flag: 'wx' });
-  await rename(tmp, writeUnderApprovedDir(outputPath, name));
+  const root = outputWriteRoot(outputPath);
+  await confinedWriteFile(root, tmp, content, { flag: 'wx' });
+  try {
+    await confinedRename(root, tmp, writeUnderApprovedDir(outputPath, name));
+  } catch (error) {
+    await confinedRm(root, tmp, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -93,7 +100,7 @@ export async function writeState(
   const done = new Set(settled);
   const rest = pending?.dirty?.filter(path => !done.has(path)) ?? [];
   if (!rest.length) {
-    await rm(writeUnderApprovedDir(outputPath, PENDING_FILE), { force: true });
+    await confinedRm(outputWriteRoot(outputPath), writeUnderApprovedDir(outputPath, PENDING_FILE), { force: true });
     return;
   }
   // This run already handled the rebuild flags, so only the paths remain.
@@ -155,13 +162,13 @@ export async function carrySearchDelta(
     ignoreRulesSha256: textIndex ? searchRules : undefined, textRebuildRequired: textIndex ? textRebuildRequired : undefined,
     textSkipped,
   });
-  await rm(writeUnderApprovedDir(output, REINDEX_STATE_FILE), { force: true });
+  await confinedRm(outputWriteRoot(output), writeUnderApprovedDir(output, REINDEX_STATE_FILE), { force: true });
 }
 
 // Only a successful publication of both search tables supersedes the delta.
 export async function clearDelta(output: string): Promise<void> {
   for (const name of [REINDEX_STATE_FILE, PENDING_FILE]) {
-    await rm(writeUnderApprovedDir(output, name), { force: true });
+    await confinedRm(outputWriteRoot(output), writeUnderApprovedDir(output, name), { force: true });
   }
 }
 

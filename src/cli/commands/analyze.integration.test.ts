@@ -51,14 +51,21 @@ vi.mock('../../core/analyzer/dependency-graph.js', () => ({
 
 vi.mock('../../core/analyzer/artifact-generator.js', () => ({
   AnalysisArtifactGenerator: vi.fn().mockImplementation(function(this: unknown) {
+    const artifacts = {
+      repoStructure: { architecture: { pattern: 'unknown' }, domains: [] },
+      llmContext: { callGraph: null },
+    };
     Object.assign(this as object, {
-      generateAndSave: vi.fn().mockResolvedValue({
-        repoStructure: { architecture: { pattern: 'unknown' }, domains: [] },
-        llmContext: { callGraph: null },
-      }),
+      generate: vi.fn().mockResolvedValue(artifacts),
+      generateAndSave: vi.fn().mockResolvedValue(artifacts),
     });
   }),
 }));
+
+vi.mock('../../core/runtime/analysis-generation.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../core/runtime/analysis-generation.js')>();
+  return { ...actual, publishGeneration: vi.fn(async () => ({ generationId: 'test-generation' })) };
+});
 
 // ============================================================================
 // HELPERS
@@ -171,11 +178,11 @@ describe('runAnalysis integration — excludePatterns', () => {
     expect(repoMap.summary.analyzedFiles).toBe(1);
   });
 
-  it('includePatterns override gitignore exclusions', async () => {
+  it('repository includePatterns cannot override gitignore exclusions', async () => {
     await createFile(tmpDir, '.openlore/config.json',
       OPENLORE_CONFIG([], ['*.graphql']));
 
-    // schema.graphql gitignored — should be force-included
+    // A committed config must not resurrect a developer-local ignored file.
     await createFile(tmpDir, '.gitignore', '*.graphql');
     await createFile(tmpDir, 'app/main.py', 'def main(): pass');
     await createFile(tmpDir, 'app/schema.graphql', 'type Query { hello: String }');
@@ -187,7 +194,7 @@ describe('runAnalysis integration — excludePatterns', () => {
     const paths = repoMap.allFiles.map(f => f.path);
 
     expect(paths.some(p => p.includes('main.py'))).toBe(true);
-    expect(paths.some(p => p.includes('schema.graphql'))).toBe(true);
+    expect(paths.some(p => p.includes('schema.graphql'))).toBe(false);
   });
 
   it('caller-supplied includePatterns also override gitignore exclusions', async () => {

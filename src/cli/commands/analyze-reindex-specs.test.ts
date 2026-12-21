@@ -22,9 +22,9 @@ beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'ol-reindex-specs-')));
   mkdirSync(join(root, '.openlore', 'analysis'), { recursive: true });
   writeFileSync(join(root, '.openlore', 'config.json'), JSON.stringify({
-    version: '1.0.0', projectType: 'library', openspecPath: 'openspec',
+    version: '1.0.0', projectType: 'nodejs', openspecPath: 'openspec',
     analysis: { maxFiles: 1000, includePatterns: [], excludePatterns: [] },
-    generation: { model: 'x', domains: 'auto' },
+    generation: { provider: 'openai', model: 'gpt-4', domains: 'auto' },
     createdAt: new Date().toISOString(), lastRun: null,
   }));
   // The published analysis this spec generation must be anchored to.

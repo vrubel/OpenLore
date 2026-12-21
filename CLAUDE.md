@@ -1,36 +1,32 @@
-@.openlore/analysis/CODEBASE.md
 @openspec/specs/overview/spec.md
 
-# openlore MCP tools — when to use them
+# openlore MCP tools
 
-| Situation | Tool |
-|-----------|------|
-| Starting any new task | `orient` — returns functions, files, specs, call paths, and insertion points in one call |
-| Don't know which file/function handles a concept | `search_code` |
-| Need call topology across many files | `get_subgraph` / `analyze_impact` |
-| "Which tests must I run for this change?" | `select_tests` — backward reachability to the reaching tests |
-| "What's the blast radius of my diff before I commit?" | `blast_radius` — one advisory briefing: callers/layers, tests to run, anchored memories/decisions that will drift, stale specs |
-| "What's unreachable / what dies if I delete X?" | `find_dead_code` — cross-language reachability (candidates) |
-| Reviewing a change: structural delta + stale callers | `structural_diff` |
-| "What changes together with this / what's volatile?" | `get_change_coupling` — co-change + churn from git |
-| Lay of the land / where do regions connect? | `get_map` (region view; pass a communityId to drill in) |
-| Find the route from A to B (by name, role, or landmark) | `find_path` (cheapest call path + alternates) |
-| Planning where to add a feature | `suggest_insertion_points` |
-| Reading a spec before writing code | `get_spec` |
-| Checking if code still matches spec | `check_spec_drift` |
-| Finding spec requirements by meaning | `search_specs` |
-| Checking spec coverage before starting a feature | `audit_spec_coverage` |
-| Recording an architectural decision before writing code | `record_decision` |
-| Persisting a durable, code-anchored fact for later sessions | `remember` (opt-in `memory` preset) — anchors a note to a symbol/file so it self-invalidates; optional `type` (invariant/gotcha/rationale/…, default note) and `supersedes=<id>` to retire a prior memory (kept queryable via `asOf`); re-recording the same content+anchor updates in place |
-| Recalling what's known about code you're touching | `recall` (opt-in `memory` preset) — returns memories with a freshness verdict (never serves orphaned ones as authoritative); two authoritative memories on one symbol surface in `unreconciled`; optional `asOf`/`changedSince` (commit-ish) for history and a `type` filter |
-| Persisting a durable, code-anchored fact for later sessions | `remember` (opt-in `memory` preset) — anchors a note to a symbol/file so it self-invalidates |
-| Recalling what's known about code you're touching | `recall` (opt-in `memory` preset) — returns memories with a freshness verdict; never serves orphaned ones as authoritative |
-| About to assert a structural fact to a user ("X is dead", "Y calls Z", "this is safe to change") | `verify_claim` (opt-in `verify` preset) — verify the claim against the graph, then cite the receipt to the human; an `unverifiable` verdict means hedge or read the source |
-| "Is my external spec store's binding to its code repos healthy?" | `spec_store_status` (opt-in `federation` preset) — read-only health of the `.openlore/config.json` `specStore` binding: per-target resolution + index freshness, reference presence, conclusion-shaped findings with stable codes; never blocks |
-| "Assemble the structural context an active change needs across its target repos" | `working_set_context` (opt-in `federation` preset) — `orient` generalized from one repo to a change's spec-store targets: reads the change's proposal, orients each indexed target on that intent, returns ONE token-budgeted, per-target-attributed briefing (symbols, callers, spec domains, insertion points) + fresh in-scope anchored intent (orphaned withheld, drifted flagged); read-only, never blocks |
-| "Certify what my change touches before it lands — does it open a new path into a sensitive boundary?" | `change_impact_certificate` (opt-in `federation` preset) — ONE conclusion-shaped certificate for the current diff: blast radius, the paths the change NEWLY OPENS into each declared covering surface (reachable after but not before — differential, no LLM), drifted specs, tests to run. Decays via the freshness lease (anchored to touched symbols; the spec-store health check re-fires a stale one). Advisory; opt-in blocking only on a configured surface severity. Declare surfaces under `impactCertificate.surfaces` in `.openlore/config.json`. Also `openlore impact-certificate [--base <ref>] [--change <id>] [--json] [--hook] [--save]` |
+Each tool's description says when to use it. The full list, grouped by capability family, is in
+[`docs/mcp-tools.md`](docs/mcp-tools.md). For reading a file, grepping, or listing files, use native tools.
 
-For all other cases (reading a file, grepping, listing files) use native tools directly.
+> **The default MCP surface is the `substrate` preset (change `refine-happy-path-and-defaults`):** a bare
+> `openlore mcp` / `openlore install` wires the 15-tool `substrate` preset — the navigation core, spec-workflow composites, and governance reads
+> (`prepare_spec_generation` + `prepare_spec_repair` + `recall` + `verify_claim` + `blast_radius`) — not all 84 tools. It cleared the
+> DefaultSurfaceRevealsAllFaces benchmark (no task-completion or selection regression across two models /
+> both tiers; decision c79ec7ca / ADR-0023, superseding ADR-0022). Narrower/wider is opt-in: the lean
+> navigate-only `navigation` preset (10 tools, the one-flag escape), `--minimal` (governance core),
+> `--preset memory` / `verify` / `federation` / `coordination`, or the full surface via `--preset full`
+> (`--all-tools`). The `record_decision` MCP tool is **not** in the default; on any preset, record a
+> decision for the commit gate with `openlore decisions record --title "…" --rationale "…"`, or
+> install with `--preset full` (or `--minimal`) to expose the MCP tool.
+
+> **OpenLore is one substrate with two faces (change `unify-navigation-and-governance-substrate`).**
+> Navigation (read the graph) and governance/memory (anchor facts, weigh changes) share one graph, one
+> anchored-fact store, one freshness lease (`architecture` `UnifiedStructuralSubstrate`). Every tool
+> declares exactly one of six **closed capability families** — `navigate` · `change` · `remember` ·
+> `verify` · `coordinate` · `federate` — in `TOOL_CAPABILITY_FAMILY` (`tool-contract.ts`), emitted in
+> each tool's MCP `annotations.family` so the full surface is discoverable by family, not as a flat
+> list. Adjacent tools in one family are NOT merged when each returns a distinct conclusion; each names
+> its near-sibling instead (`NoRedundantConclusions`). `tool-contract.test.ts` fails CI if a new tool
+> forgets a family, or an adjacent tool fails to cross-reference its sibling. The active out-of-box
+> default is `substrate` (navigation core + governance reads) — flipped from `navigation` on benchmark evidence (ADR-0023,
+> superseding ADR-0022); `--preset navigation` remains the lean navigate-only escape.
 
 > **Memory tools (`remember`/`recall`) are opt-in:** they ship in the `memory` preset
 > (`openlore mcp --preset memory`), not the default or `minimal` surface, per the
@@ -40,53 +36,52 @@ For all other cases (reading a file, grepping, listing files) use native tools d
 > `src/core/services/mcp-handlers/tool-contract.ts` — `tool-contract.test.ts` fails until you do.
 > Conclusion tools must return the computed answer, not a graph for the agent to traverse.
 
-<!-- openlore-decisions-instructions -->
-## Architectural decisions
+> **Adding a field that says your answer is incomplete?** (a refusal verdict, a cap, a fallback, a
+> degradation, a discarded input.) Classify it in `confidence-boundary.ts`: register it in
+> `DISCLOSURE_CHANNELS` with its own firing predicate, or record it in
+> `NON_DISCLOSURE_RESPONSE_FIELDS` with the reason it is not a completeness signal.
+> `completeness-invariant.test.ts` fails until you do. `confidenceBoundary.complete` is DERIVED from
+> that registry at the dispatch boundary and must never be asserted by a handler — `complete: true`
+> beside a disclosed gap tells the agent not to look further, turning a disclosed gap into a silent
+> one. A live disclosure that exists only in prose (`note`, `caveats`) is invisible to the sweep:
+> declare it with `assembleBoundary({ disclosures })`, and never pass a standing methodology caveat,
+> which would pin `complete` to false forever (change: never-claim-complete-beside-a-refusal).
 
-When making a significant design choice, call `record_decision` **before** writing the code.
+> **Writing, renaming or deleting a file?** Use the `confined*` functions in
+> `src/utils/path-confinement.ts` (or `atomicWriteFile`) and pass the repository root. A repository
+> can commit a symbolic link at any path, so a mutating `node:fs` import anywhere else fails
+> `confined-write-guard.test.ts`.
 
-Significant choices: data structure, library/dependency, API contract, auth strategy,
-module boundary, database schema, caching approach, error handling pattern.
+> **Authoring a new governance finding?** Register its stable `code` (with a source-declared default
+> class + description) in `FINDING_CODE_REGISTRY` in `src/core/services/mcp-handlers/enforcement-policy.ts`,
+> and emit it in the unified `GovernanceFinding` shape (`{ code, severity, source, subject, message }`).
+> A registered code is one an operator's `enforcement.policy` can name and `openlore enforce` can govern;
+> the source owns the finding's intrinsic `severity`, the policy owns its enforcement class. Findings stay
+> advisory by default — blocking is always opt-in (change: add-finding-enforcement-policy).
+## Agent skills
 
-```
-record_decision({
-  title: "Use JWTs for stateless auth",
-  rationale: "Avoids session store in infra",
-  consequences: "Tokens can't be revoked early",
-  affectedFiles: ["src/auth/middleware.ts"],
-  supersedes: "a1b2c3d4"  // 8-char ID of prior decision being reversed
-})
-```
+### Issue tracker
 
-Decisions are consolidated in the background immediately after `record_decision` is called — the pre-commit gate reads the already-consolidated store and adds no LLM latency.
+Issues live as GitHub issues on this repository, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
-**Performance note**: if you skip `record_decision`, the gate detects unrecorded source changes at commit time and triggers a slow LLM extraction on the *next* commit (~10-30s). Calling `record_decision` proactively keeps every commit instant.
+### Triage labels
 
-## When git commit is blocked by the decisions gate
+Stock GitHub labels only — `needs-info`→`question`, `ready-for-human`→`help wanted`, `wontfix`→`wontfix`; `needs-triage` and `ready-for-agent` are stated in a comment. See `docs/agents/triage-labels.md`.
 
-If `git commit` fails and the output is JSON with `"gated": true`, do NOT retry silently.
-Check the `reason` field and act accordingly:
+### Domain docs
 
-**`reason: "verified"` — decisions await review:**
-Present each decision to the user:
-> "The commit is blocked — I found N architectural decision(s) to validate:
-> 1. **[id]** Title — rationale
-Do you approve? (yes/no)"
-For each approval call `approve_decision`, for rejections call `reject_decision`.
-Then run `openlore decisions --sync` and retry `git commit`.
+Single-context; no `CONTEXT.md` yet, and ADRs live in `openspec/decisions/`, not `docs/adr/`. See `docs/agents/domain.md`.
 
-**`reason: "approved_not_synced"` — decisions approved but not written to specs:**
-Run `openlore decisions --sync` then retry `git commit`. Do not skip this step.
+# Chat reply standard
 
-**`reason: "drafts_pending_consolidation"` — drafts were recorded but not yet consolidated:**
-Present to the user:
-> "N decision draft(s) were recorded but never consolidated. Run consolidation now? (~10-30s)"
-If yes: run `openlore decisions --consolidate --gate` and handle the result.
-If no: retry with `git commit --no-verify` to skip the gate.
+Use this standard for your chat replies: **ASD-STE100 Simplified Technical English** (**STE**). Also consider ELI18 and TLDR. Apart from that: silence is gold
 
-**`reason: "no_decisions_recorded"` — source files staged but nothing recorded:**
-Present to the user:
-> "Source files are staged but no architectural decisions were recorded. Run fallback extraction to check for undocumented decisions? (~10-30s)"
-If yes: run `openlore decisions --consolidate --gate` and handle the result.
-If no: retry with `git commit --no-verify` to skip the gate.
-<!-- end-openlore-decisions-instructions -->
+<!-- BEGIN OPENLORE (managed — edits inside this block will be overwritten) -->
+<!-- openlore-fingerprint: 10ce2067b8190104 -->
+Where OpenLore hooks are wired, they push evidence about code you touch, and stay silent when they have nothing new.
+For code you have not read in this session, the `orient` tool (or `openlore orient "<task>"`) returns its functions, callers, and specs in one lookup.
+Record a significant design choice: `openlore decisions record --title "<decision>" --rationale "<why>"`.
+In an indexed repository, the full digest is `.openlore/analysis/CODEBASE.md` by default; read it when a task needs it.
+A tool reply may start with a freshness note (the Epistemic Lease); it is informational.
+Wired MCP surface: `substrate`; `openlore install --preset <name>` changes it.
+<!-- END OPENLORE -->

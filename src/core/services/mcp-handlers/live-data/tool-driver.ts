@@ -40,6 +40,8 @@ export interface RepoFacts {
   specDomain?: string;
   /** A decision id captured from a prior record_decision run (mutating tools). */
   decisionId?: string;
+  /** A real environment variable name from the repo's inventory (env-impact). */
+  envVar?: string;
 }
 
 export interface ToolPlan {
@@ -66,8 +68,13 @@ const needQuery =
   (build: (f: RepoFacts, q: string) => Record<string, unknown>) =>
   (f: RepoFacts): Record<string, unknown> | null =>
     f.searchTerm ? build(f, f.searchTerm) : null;
+const needEnvVar =
+  (build: (f: RepoFacts, v: string) => Record<string, unknown>) =>
+  (f: RepoFacts): Record<string, unknown> | null =>
+    f.envVar ? build(f, f.envVar) : null;
 
 export const TOOL_REGISTRY: Record<string, ToolPlan> = {
+  configure_openlore:{kind:'read',buildArgs:f => ({directory:f.directory,action:'inspect'})},
   // ── directory-only read tools ────────────────────────────────────────────
   analyze_codebase: { kind: 'read', buildArgs: (f) => ({ directory: f.directory, force: false }) },
   get_architecture_overview: { kind: 'read', buildArgs: dirOnly },
@@ -77,7 +84,7 @@ export const TOOL_REGISTRY: Record<string, ToolPlan> = {
   get_route_inventory: { kind: 'read', buildArgs: dirOnly },
   get_middleware_inventory: { kind: 'read', buildArgs: dirOnly },
   get_schema_inventory: { kind: 'read', buildArgs: dirOnly },
-  get_ui_components: { kind: 'read', buildArgs: dirOnly },
+  get_ui_component_inventory: { kind: 'read', buildArgs: dirOnly },
   get_env_vars: { kind: 'read', buildArgs: dirOnly },
   get_external_packages: { kind: 'read', buildArgs: dirOnly },
   list_spec_domains: { kind: 'read', buildArgs: dirOnly },
@@ -102,6 +109,12 @@ export const TOOL_REGISTRY: Record<string, ToolPlan> = {
   find_dead_code: { kind: 'read', buildArgs: dirOnly },
   select_tests: { kind: 'read', buildArgs: dirOnly },
   blast_radius: { kind: 'read', buildArgs: dirOnly },
+  verify_change: { kind: 'read', buildArgs: dirOnly },
+  certify_provenance: { kind: 'read', buildArgs: dirOnly },
+  certify_merge: { kind: 'read', buildArgs: (f) => ({ directory: f.directory, ours: 'HEAD', theirs: 'HEAD' }) },
+  fleet_status: { kind: 'read', buildArgs: dirOnly },
+  // Reading the board only: a declare would write to the clone's shared board.
+  declare_footprint: { kind: 'read', buildArgs: (f) => ({ directory: f.directory, action: 'list' }) },
 
   // ── function/symbol tools ────────────────────────────────────────────────
   get_subgraph: {
@@ -128,6 +141,77 @@ export const TOOL_REGISTRY: Record<string, ToolPlan> = {
   spec_store_status: { kind: 'read', buildArgs: dirOnly },
   working_set_context: { kind: 'read', buildArgs: dirOnly },
   change_impact_certificate: { kind: 'read', buildArgs: dirOnly },
+  plan_parallel_work: {
+    kind: 'read',
+    buildArgs: needFn((f, fn) => ({
+      directory: f.directory,
+      tasks: f.secondFunction && f.secondFunction !== fn
+        ? [{ id: 'a', seedSymbols: [fn] }, { id: 'b', seedSymbols: [f.secondFunction] }]
+        : [{ id: 'a', seedSymbols: [fn] }],
+    })),
+  },
+  map_in_flight_conflicts: {
+    kind: 'read',
+    // Drive on the cached repo's own branches/PRs; a cloned OSS repo with no
+    // in-flight changes yields an empty (but valid) map — still a covered read.
+    buildArgs: (f) => ({ directory: f.directory, includePullRequests: false }),
+  },
+  get_language_support: {
+    kind: 'read',
+    // Repo-mode coverage matrix over the cached repo's detected languages.
+    buildArgs: (f) => ({ directory: f.directory }),
+  },
+  report_coverage_gaps: {
+    kind: 'read',
+    // Whole-repo structural coverage gaps over the cached repo's graph.
+    buildArgs: (f) => ({ directory: f.directory }),
+  },
+  certify_public_surface: {
+    kind: 'read',
+    // Whole-repo public-surface listing over the cached repo's graph (surface mode).
+    buildArgs: (f) => ({ directory: f.directory }),
+  },
+  get_style_fingerprint: {
+    kind: 'read',
+    // Whole-repo descriptive idiom profile over the cached repo's fingerprint.
+    buildArgs: (f) => ({ directory: f.directory }),
+  },
+  certify_service_contract: {
+    kind: 'read',
+    // Contract surface and route parity of the repo's OpenAPI documents (surface mode).
+    buildArgs: (f) => ({ directory: f.directory }),
+  },
+  get_handoff_briefing: {
+    kind: 'read',
+    // Session-succession briefing of the working tree's in-flight state.
+    buildArgs: (f) => ({ directory: f.directory }),
+  },
+  briefing_since: {
+    kind: 'read',
+    // Change-significance briefing since the default base ref over the cached graph.
+    buildArgs: (f) => ({ directory: f.directory }),
+  },
+  find_clones: {
+    kind: 'read',
+    // Clone query for a known function symbol over the cached graph (symbol mode).
+    buildArgs: needFn((f, fn) => ({ directory: f.directory, symbol: fn })),
+  },
+  locate_symbol_span: {
+    kind: 'read',
+    // Locate a known function symbol's edit span + freshness verdict over the cached graph.
+    buildArgs: needFn((f, fn) => ({ directory: f.directory, symbol: fn })),
+  },
+  analyze_error_propagation: {
+    kind: 'read',
+    // Exception escape/handled analysis for a known function symbol over the cached graph.
+    buildArgs: needFn((f, fn) => ({ directory: f.directory, symbol: fn })),
+  },
+  analyze_env_impact: {
+    kind: 'read',
+    // Blast radius of removing a real env var from the repo's inventory (derive-skips
+    // when the repo declares/reads no env vars in a supported language).
+    buildArgs: needEnvVar((f, v) => ({ directory: f.directory, name: v })),
+  },
   get_function_body: {
     kind: 'read',
     buildArgs: (f) =>
@@ -144,6 +228,18 @@ export const TOOL_REGISTRY: Record<string, ToolPlan> = {
   orient: { kind: 'read', buildArgs: needQuery((f, q) => ({ directory: f.directory, task: q, limit: 5 })) },
   search_code: { kind: 'read', buildArgs: needQuery((f, q) => ({ directory: f.directory, query: q, limit: 10 })) },
   search_specs: { kind: 'read', buildArgs: needQuery((f, q) => ({ directory: f.directory, query: q, limit: 10 })) },
+  explain_retrieval_miss: {
+    kind: 'read',
+    buildArgs: (f) => f.searchTerm && f.functionName
+      ? {
+          directory: f.directory,
+          query: f.searchTerm,
+          surface: 'code',
+          target: { kind: 'symbol', value: f.functionName, ...(f.filePath ? { filePath: f.filePath } : {}) },
+          limit: 10,
+        }
+      : null,
+  },
   search_unified: { kind: 'read', buildArgs: needQuery((f, q) => ({ directory: f.directory, query: q, limit: 10 })) },
   suggest_insertion_points: {
     kind: 'read',
@@ -152,6 +248,8 @@ export const TOOL_REGISTRY: Record<string, ToolPlan> = {
 
   // ── domain tool ──────────────────────────────────────────────────────────
   get_spec: { kind: 'read', buildArgs: (f) => (f.specDomain ? { directory: f.directory, domain: f.specDomain } : null) },
+  prepare_spec_generation: { kind: 'read', buildArgs: (f) => (f.specDomain ? { directory: f.directory, domain: f.specDomain } : null) },
+  prepare_spec_repair: { kind: 'read', buildArgs: (f) => (f.specDomain ? { directory: f.directory, domain: f.specDomain } : null) },
 
   // ── mutating decision tools (write into the cached repo's gitignored .openlore) ──
   record_decision: {

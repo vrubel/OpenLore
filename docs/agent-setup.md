@@ -1,5 +1,9 @@
 ## Agent Setup
 
+> **Just want the setup steps?** Run one command — see [install.md](install.md), the canonical
+> setup guide (`openlore install` auto-detects and wires your agent). This page explains *why* the
+> wiring helps and what an agent gains; the concrete steps live there.
+
 Agents working on an unfamiliar codebase spend the first quarter of every session on discovery: reading files, running grep, inferring architecture from directory names. Each of those file reads costs tokens. On a large codebase, an agent can burn **tens of thousands of tokens** just answering "where do I even start?" — before writing a single line of useful code.
 
 openlore eliminates this overhead. Run it once, wire two files into your agent's context, and every subsequent session starts with the agent already knowing:
@@ -19,7 +23,7 @@ There are two ways an agent acquires codebase knowledge:
 - **Passive (zero friction, low token cost):** files listed in `CLAUDE.md` / `.clinerules` are injected at session start, before the agent processes your first message. No decision required, no tool calls, no extra round-trips.
 - **Active (friction, per-call token cost):** MCP tools must be consciously selected, called, and their output integrated. Even when the information would help, agents often skip this and read files directly — it's always the safe fallback, but it's expensive.
 
-Architectural context delivered passively is far more reliably absorbed and far cheaper. `openlore analyze` generates `.openlore/analysis/CODEBASE.md` for exactly this purpose: a compact, ~100-line digest that costs a fraction of what reading the equivalent source files would — and it's already pre-digested into what the agent actually needs.
+Architectural context delivered passively is far more reliably absorbed and far cheaper. The passive part is kept small: the prompt hook prints the slim digest (`CODEBASE.slim.md`, below) once per session, then, when something notable changed since the previous session, a catch-up of at most 6 lines (hub changes, decisions, stale memories, live peers), and the managed block `openlore install` writes is 8 lines or fewer. `openlore analyze` also writes `.openlore/analysis/CODEBASE.md`, a ~100-line digest the agent reads when a task needs it, instead of loading it on every turn.
 
 When passive context isn't enough, the MCP tools replace expensive multi-file reads with a single targeted call. `orient` — the main entry point — returns relevant functions, their call neighbours, matching spec sections, and insertion-point candidates in **one round-trip** instead of a dozen `Read` calls.
 
@@ -34,11 +38,43 @@ Generated from static analysis artifacts, it surfaces what an agent needs before
 - **God functions / oversized orchestrators** — complexity hotspots
 - **Layer violations** — if any
 
-This is structural signal, not prose. It pairs with `openspec/specs/overview/spec.md`, which provides the functional view: what the system does, what domains exist, data-flow requirements. Together they give agents both the architectural topology and the business intent — **at the cost of two small file reads instead of an unbounded exploration loop**.
+### CODEBASE.slim.md: once per session
+
+`openlore analyze` also writes `.openlore/analysis/CODEBASE.slim.md`: 12 lines or fewer with the
+count of functions outside test, generated and vendored files and the distinct resolved
+caller-callee pairs between them, up to three of them with the most callers, the languages with a
+call graph, where specs and ADRs
+live (only when the repository has them), and a pointer to `orient`. The prompt hook
+(`orient --inject`) prints it on the first prompt of a harness session, and again only if what it
+names changed (a count alone does not count) or after a compaction. It is not printed when the hook payload has no `session_id`, when
+`contextInjection.mode` is `"off"`, when there is no index on this machine or the index was
+imported, or when it does not fit in `contextInjection.tokenBudget` beside the task briefing (the
+task briefing is kept; the summary waits for a later prompt). A `CLAUDE.md` that
+`openlore analyze --ai-configs` generates names the full `CODEBASE.md` in one line instead of
+`@`-importing it, but only when the prompt hook delivers the slim digest; otherwise it keeps the
+import. The check runs on the machine that generates the file: a committed `CLAUDE.md` without the
+import gives a teammate with no prompt hook only the path line. An older generated `CLAUDE.md`
+keeps its import line; `openlore status` names it while the slim digest reaches the agent, names a
+path line while a setting stops the slim digest, and never edits the file.
+
+The Claude Code plugin ships five short skills: `openlore-orient`, `openlore-debug`,
+`openlore-review-changes`, `openlore-write-tests`, and `openlore-implement-story`.
+
+`CODEBASE.md` is structural signal, not prose. It pairs with `openspec/specs/overview/spec.md`, which provides the functional view: what the system does, what domains exist, data-flow requirements. Together they give agents both the architectural topology and the business intent — **at the cost of two small file reads instead of an unbounded exploration loop**.
 
 ### Setup
 
-Two commands, run once per project:
+The one-command path covers most projects:
+
+```bash
+openlore install   # detect your agent, wire it up, and build the index (no API key)
+openlore doctor    # confirm it worked and see what (if anything) to fix
+```
+
+`openlore install` wires the 15-tool read-only `substrate` MCP surface plus the `SessionStart` and
+`UserPromptSubmit` hooks, then builds the index. Use `--preset navigation` for the lean 10-tool
+escape. The granular commands below remain available
+when you want project-specific context files or the workflow skills:
 
 ```bash
 openlore analyze --ai-configs   # generate project-specific context files
@@ -52,10 +88,10 @@ openlore setup                   # install workflow skills
 ```
 openlore setup [--tools vibe,cline,claude,opencode,omoa,gsd,bmad]
 
-Mistral Vibe  ->  .vibe/skills/openlore-{name}/SKILL.md       (8 skills)
+Mistral Vibe  ->  .vibe/skills/openlore-{name}/SKILL.md       (10 skills)
 Cline / Roo   ->  .clinerules/workflows/openlore-{name}.md    (7 workflows)
-Claude Code   ->  .claude/skills/openlore-{name}/SKILL.md     (8 skills + decisions pre-commit hook)
-OpenCode      ->  .opencode/skills/openlore-{name}/SKILL.md   (8 skills)
+Claude Code   ->  .claude/skills/openlore-{name}/SKILL.md     (10 skills + decisions pre-commit hook)
+OpenCode      ->  .opencode/skills/openlore-{name}/SKILL.md   (10 skills)
               ->  .opencode/plugins/agent-guard.ts             (guard plugin)
 oh-my-openagent -> .opencode/plugins/{anti-laziness,openlore-enforcer,
               ->                      openlore-decision-extractor,openlore-context-injector}.ts
@@ -64,43 +100,18 @@ GSD           ->  .claude/commands/gsd/openlore-{name}.md     (2 commands)
 BMAD          ->  _bmad/openlore/{agents,tasks}/               (2 agents, 4 tasks)
 ```
 
-Wire the generated digest into your agent's context:
+Wire OpenLore into your agent's context:
 
-**Claude Code** — add to `CLAUDE.md`:
-
-```markdown
-@.openlore/analysis/CODEBASE.md
-@openspec/specs/overview/spec.md
-
-## openlore MCP workflow
-
-| Situation | Tool |
-|-----------|------|
-| Starting any new task | `orient` — returns functions, files, specs, call paths, and insertion points in one call |
-| Don't know which file/function handles a concept | `search_code` |
-| Need call topology across many files | `get_subgraph` / `analyze_impact` |
-| Planning where to add a feature | `suggest_insertion_points` |
-| Reading a spec before writing code | `get_spec` |
-| Checking if code still matches spec | `check_spec_drift` |
-| Finding spec requirements by meaning | `search_specs` |
-| Checking spec coverage before starting a feature | `audit_spec_coverage` |
-
-**Follow this sequence for every task:**
-
-1. **`orient "<task description>"`** — always start here. Returns relevant functions, files, spec domains, call paths, and insertion points in one call.
-2. **If the task involves data models, APIs, or config** — call the relevant inventory tool:
-   `get_schema_inventory` · `get_route_inventory` · `get_env_vars` · `get_ui_components` · `get_middleware_inventory`
-3. **If debugging a call flow** ("how does X reach Y?") — `trace_execution_path`
-4. **Before modifying a function** — `get_subgraph` to understand blast radius
-5. **Before opening a PR** — `check_spec_drift`
-
-**On-demand** (when orient's results aren't enough):
-`search_code` · `suggest_insertion_points` · `get_spec <domain>` · `search_specs` · `analyze_impact` · `get_function_body` · `get_function_skeleton`
-```
+**Claude Code** — run `openlore install`. It writes a short managed block (8 lines or fewer) into `CLAUDE.md` and
+wires the hooks that push evidence while the agent works. Do not `@`-import
+`.openlore/analysis/CODEBASE.md`: it would load on every turn, and the prompt hook gives the agent the
+slim digest on the first prompt of a session and again when it changes (unless injection or the
+prompt moment is off, or the digest does not fit the token budget). A task that needs the full digest reads the file. Each MCP tool's description
+says when to use it, so no tool table is needed.
 
 **Claude Code — MCP config (token-efficient two-server setup)**
 
-MCP clients load all tool schemas at session start. With 62 tools, this costs ~16k tokens of `tools/list` before any work begins (Spec 28 measured it; the lossless server-side trim is only ~2%, so the real lever is deferral). Claude Code supports `alwaysLoad: false` (deferred, default) — tools load only when the agent searches for them via Tool Search.
+MCP clients load all tool schemas at session start. With 84 tools, this costs roughly 16k tokens of `tools/list` before any work begins (Spec 28 measured the preceding seventy-three-tool surface; the lossless server-side trim is only ~2%, so the real lever is deferral). Claude Code supports `alwaysLoad: false` (deferred, default) — tools load only when the agent searches for them via Tool Search.
 
 The recommended setup uses two server entries: one always-visible core server and one deferred full server:
 
@@ -116,7 +127,7 @@ The recommended setup uses two server entries: one always-visible core server an
     "openlore": {
       "type": "stdio",
       "command": "openlore",
-      "args": ["mcp"],
+      "args": ["mcp", "--preset", "full"],
       "alwaysLoad": false
     }
   }
@@ -124,43 +135,15 @@ The recommended setup uses two server entries: one always-visible core server an
 ```
 
 - **`openlore-core`** exposes 6 tools always visible in context (~600 tokens): `orient`, `search_code`, `record_decision`, `detect_changes`, `check_spec_drift`, `get_health_map`. These are the tools most likely to be called at session start.
-- **`openlore`** exposes all 62 tools deferred — loaded on demand when the agent uses Tool Search (e.g. "find tool for BFS graph traversal").
+- **`openlore`** exposes all 84 tools deferred — loaded on demand when the agent uses Tool Search (e.g. "find tool for BFS graph traversal"). The `--preset full` is required here: a bare `openlore mcp` exposes only the 15-tool `substrate` default surface, so without it the deferred server would advertise only those 15 tools. (Deferral makes the full surface's up-front schema cost ~0, so wiring `full` on the *deferred* server is the right trade — the eager default targets the *non-deferred* case.)
 
-If you only need one server entry, use `alwaysLoad: false` (the default) with the standard `openlore mcp` command — all tools are deferred and searchable via Tool Search.
+If you only need one server entry and want every tool searchable, use `alwaysLoad: false` (the default) with `openlore mcp --preset full` — all 84 tools are deferred and searchable via Tool Search. A bare `openlore mcp` instead gives the 15-tool `substrate` default surface (navigation, governance reads, and spec preparation; use `--preset navigation` for the lean 10-tool core).
 
-**Cline / Roo Code / Kilocode** — create `.clinerules/openlore.md`:
+The full surface stays navigable despite its size because every tool declares one of six **capability families** — `navigate` · `change` · `remember` · `verify` · `coordinate` · `federate` — carried in its MCP `annotations.family`, so a client (or Tool Search) can group rather than face a flat list. Inspect any surface grouped by family with `openlore mcp --preset full --list-tools`.
 
-```markdown
-# openlore
-
-openlore provides static analysis artifacts and MCP tools to help you navigate this codebase.
-Always use these before writing or modifying code.
-
-## Before starting any task
-
-- Read `.openlore/analysis/CODEBASE.md` — architectural digest: entry points, critical hubs,
-  god functions, most-coupled files, and available spec domains. Generated locally by `openlore analyze`.
-- Read `openspec/specs/overview/spec.md` — functional domain map: what the system does,
-  which domains exist, data-flow requirements.
-
-## openlore MCP workflow
-
-**Follow this sequence for every task:**
-
-1. **`orient "<task description>"`** — always start here. Returns relevant functions, files, spec domains, call paths, and insertion points in one call.
-2. **If the task involves data models, APIs, or config** — call the relevant inventory tool:
-   `get_schema_inventory` · `get_route_inventory` · `get_env_vars` · `get_ui_components` · `get_middleware_inventory`
-3. **If debugging a call flow** ("how does X reach Y?") — `trace_execution_path`
-4. **Before modifying a function** — `get_subgraph` to understand blast radius
-5. **Before opening a PR** — `check_spec_drift`
-
-**On-demand** (when orient's results aren't enough):
-`search_code` · `suggest_insertion_points` · `get_spec <domain>` · `search_specs` · `analyze_impact` · `get_function_body` · `get_function_skeleton`
-```
-
-`CODEBASE.md` gives the agent passive architectural context. `overview/spec.md` gives the functional domain map. The workflow tells it exactly what to call and when, without requiring the agent to choose from a menu.
-
-> **Tip:** `openlore analyze` prints these snippets after every run as a reminder.
+**Cline / Roo Code / Kilocode** — run `openlore install --agent cline`. It writes the same short
+managed block into the `.clinerules` file. These hosts run no OpenLore hooks, so the agent calls
+`openlore orient "<task>"` itself and reads `.openlore/analysis/CODEBASE.md` when a task needs it.
 
 > **Note:** `.openlore/analysis/` is git-ignored — each developer generates it locally. Re-run `openlore analyze` after significant structural changes to keep the digest current.
 
@@ -189,7 +172,7 @@ Then invoke `/openlore` inside Vibe to get architecture context on demand.
 openlore setup --tools opencode
 ```
 
-This installs 8 workflow skills into `.opencode/skills/` and an `agent-guard.ts` plugin into `.opencode/plugins/`. OpenCode loads plugins from `.opencode/plugins/` automatically — no further configuration needed.
+This installs 10 workflow skills into `.opencode/skills/` and an `agent-guard.ts` plugin into `.opencode/plugins/`. OpenCode loads plugins from `.opencode/plugins/` automatically — no further configuration needed.
 
 The plugin does four things at runtime, with no LLM calls of its own:
 
@@ -222,15 +205,6 @@ Wire the SDD prompt into your OMOA config's `prompt_append` for the Sisyphus age
 
 ## Agentic Workflows
 
-openlore integrates with structured agentic workflows so AI agents follow a consistent process: orient → risk check → spec check → implement → drift verify.
+See [agentic-workflows/README.md](agentic-workflows/README.md) for the integration pattern and the BMAD, Mistral Vibe, GSD, spec-kit and Cline assets.
 
-| Integration | Description | Location |
-|-------------|-------------|----------|
-| **BMAD** | Brownfield agent workflow with architect + dev agents. Architect annotates stories with risk context at planning time; dev agent uses it to skip orientation on low-risk stories. | `examples/bmad/` |
-| **Mistral Vibe** | Skills for Mistral-powered agents (brainstorm, implement story, debug, plan/execute refactor). Includes small-model constraints (≤50-line edits). | `examples/mistral-vibe/` |
-| **GSD** | Minimal slash commands for `openlore orient` and `openlore drift` — drop into any agent that supports custom commands. | `examples/gsd/` |
-| **spec-kit** | Extension layer adding structural risk analysis to any existing agent setup. | `examples/spec-kit/` |
-| **Cline** | Workflow markdown files for Cline / Roo Code / Kilocode. Copy to `.clinerules/workflows/`. | `examples/cline-workflows/` |
-
-Each integration ships with a README explaining setup and the step-by-step workflow.
-
+The skills live at `skills/<name>/SKILL.md`. The former copies at `examples/opencode-skills/<name>/SKILL.md` and `examples/mistral-vibe/skills/<name>/SKILL.md` are removed; `openlore setup --tools opencode` or `--tools vibe` installs the same files.

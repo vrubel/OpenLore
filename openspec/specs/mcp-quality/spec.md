@@ -7,8 +7,7 @@
 ## Purpose
 
 OpenLore ships an MCP (Model Context Protocol) server (`openlore mcp`, stdio transport,
-`@modelcontextprotocol/sdk`) that currently exposes ~55 tools (and trending upward) across five
-handler modules (`graph`, `semantic`, `analysis`, `change`, `decisions`). The server is registered in
+`@modelcontextprotocol/sdk`) that exposes the full tool registry `TOOL_DEFINITIONS`. The server is registered in
 `src/cli/commands/mcp.ts` (`startMcpServer`, `TOOL_DEFINITIONS`) with handlers under
 `src/core/services/mcp-handlers/`. Because the total count grows over time, the quality lever is the
 *opt-in preset* surface, not the full registry (see "Tool Surface Size and Progressive Disclosure").
@@ -54,22 +53,23 @@ for parameters — an agent that reads only the schema SHALL be able to construc
 
 ### Requirement: Structured Output Schemas
 
-Tools that return machine-parseable data SHALL declare an `outputSchema` and return
-`structuredContent` alongside the human-readable `content` text, per the MCP structured-output
-capability. This lets calling agents parse results deterministically instead of regex-scraping
-JSON out of a text blob. Tools whose output is inherently prose (e.g. a rendered report) MAY
-omit `outputSchema` but SHALL document the output shape in the tool description.
+Tools that return machine-parseable data SHALL return it as one JSON text item in `content`,
+so a calling agent can parse the result without scraping prose. The size cap SHALL truncate at
+the structured level, so a capped JSON result still parses. Freshness, panic, and ledger notes
+SHALL be separate `content` items, never concatenated into the result text. Tools whose output
+is inherently prose (e.g. a rendered report) SHALL document the output shape in the tool
+description.
 
-#### Scenario: Structured tool advertises its output
-- **GIVEN** a tool that today returns `JSON.stringify(result)` as text (e.g. `orient`, `analyze_impact`, `get_route_inventory`)
-- **WHEN** the tool is defined
-- **THEN** it declares an `outputSchema` describing the JSON shape
-- **AND** the handler returns `structuredContent` matching that schema in addition to the text content
+#### Scenario: Structured tool returns parseable JSON text
+- **GIVEN** a tool that returns machine-parseable data (e.g. `orient`, `analyze_impact`, `get_route_inventory`)
+- **WHEN** the tool executes successfully
+- **THEN** its result `content` item is text that parses as JSON
+- **AND** any freshness or panic note is a separate `content` item
 
-#### Scenario: Output schema matches actual output
-- **GIVEN** a tool that declares an `outputSchema`
-- **WHEN** the tool executes successfully on a fixture project
-- **THEN** the returned `structuredContent` validates against the declared schema
+#### Scenario: Capped result stays parseable
+- **GIVEN** a JSON result larger than `MCP_TOOL_MAX_BYTES`
+- **WHEN** the server caps it
+- **THEN** the returned result text still parses as JSON
 
 ### Requirement: Description Quality and Token Budget
 
@@ -107,38 +107,53 @@ intent.
 
 ### Requirement: Tool Surface Size and Progressive Disclosure
 
-The server SHALL minimize the number of tools an agent must consider at once. A small,
-high-value default tool set SHALL be the recommended configuration, with the full set
-available opt-in. The existing `--minimal` mode (orient, search_code, record_decision,
-detect_changes, check_spec_drift) is the baseline; the server SHALL document which set is
-appropriate for which use case and SHOULD make the lean set the default for first-time users.
+The server SHALL minimize the number of tools an agent must consider at once. The **default**
+MCP surface (no preset selected) SHALL be a small, high-value subset and SHALL NOT be the full
+`TOOL_DEFINITIONS` registry. Breadth (the full surface and every governance/memory/verify/federation
+capability) SHALL remain available strictly by opt-in: a named preset, or the explicit full-surface
+selector (`--preset full` / `--all-tools`). The server SHALL document which set is appropriate for
+which use case.
 
-The *total* tool count trends upward over time (it has grown past ~50), which is precisely why
-the recommended surface is governed by **preset membership**, not by the total. A new tool SHALL
-default to opt-in: it joins `TOOL_PRESETS` only where it earns a clear trigger, and SHALL NOT be
-added to `MINIMAL_TOOLS` (or any future first-run-default preset) without an explicit justification
-that it belongs in the smallest useful surface. Specialized navigation/analysis tools (e.g.
-`get_map`, `get_landmarks`, `find_path`) belong in the opt-in `navigation` preset, not the lean
-default. The lean/first-run surface SHALL stay roughly constant in size as the full registry grows;
-growth of the *always-listed default* surface — not the full registry — is what this requirement
-constrains.
+The server SHALL define a **`substrate` surface**: the `navigation` graph-traversal core, the
+spec-preparation composites (`prepare_spec_generation`, `prepare_spec_repair`), and the
+highest-value governance *reads* — `recall`, `verify_claim`, and `blast_radius` — so that an
+out-of-box agent receives the value of the whole substrate (navigate, recall what is known, verify a
+claim, weigh a diff) and not navigation alone. The `substrate` surface SHALL remain small and SHALL
+hold governance *reads* only, never write or gate tools.
+
+The choice of the **active out-of-box default** SHALL be evidence-backed. Per decision `c79ec7ca`
+(ADR-0023, superseding ADR-0022), the benchmark showed the wider default does not regress selection
+accuracy or token economy, and the active default is the `substrate` preset; `navigation` remains the
+selectable lean navigate-only escape. The active default surface SHALL stay roughly constant in size
+as the full registry grows; growth of the *default* surface — not the full registry — is what this
+requirement constrains.
+
+A new tool SHALL default to opt-in: it joins `TOOL_PRESETS` only where it earns a clear trigger and
+declares its capability family, and SHALL NOT enter the active default surface without an explicit,
+evidence-backed justification.
 
 #### Scenario: A new tool does not inflate the lean default
 - **GIVEN** a newly added tool that is not essential to a first-time user's first task
 - **WHEN** it is registered
-- **THEN** it is placed in an opt-in preset (e.g. `navigation`) and is absent from `MINIMAL_TOOLS`
-- **AND** the size of the minimal/first-run surface is unchanged by its addition
+- **THEN** it is placed in an opt-in preset and is absent from the active default surface unless an evidence-backed decision adds it
+- **AND** the size of the active default surface is unchanged by its addition
 
-#### Scenario: Lean default is available and documented
-- **GIVEN** a new user installing the server
-- **WHEN** they follow the documented quickstart
-- **THEN** they can start with a minimal, high-signal tool set without enabling all ~45 tools
-- **AND** the docs explain how to expand to the full set and why they would
+#### Scenario: Lean default is the out-of-box surface
+- **GIVEN** a new user who installs the server the documented way (`openlore install`, or a bare `openlore mcp`)
+- **WHEN** the active tool surface is resolved
+- **THEN** they get the lean, high-signal `substrate` surface (the navigation core plus the governance reads), not the full registry
+- **AND** the docs explain how to expand to the full set (`--preset full` / `--all-tools`) and why they would
+
+#### Scenario: The default surface carries navigation, spec preparation and governance reads
+- **GIVEN** the `substrate` surface (navigation core + prepare_spec_generation + prepare_spec_repair + recall + verify_claim + blast_radius)
+- **WHEN** an out-of-box agent begins a task
+- **THEN** it can navigate, recall anchored knowledge, verify a claim, and weigh a diff without widening its preset
+- **AND** no write or gate tool is part of that default surface
 
 #### Scenario: Full surface does not dilute discovery
 - **GIVEN** the full tool set is enabled
 - **WHEN** an agent searches for the tool matching a task
-- **THEN** overlapping or rarely-used tools are grouped or clearly differentiated so the agent's selection accuracy does not degrade
+- **THEN** tools are grouped by capability family and adjacent tools state their distinct questions, so the agent's selection accuracy does not degrade
 
 ### Requirement: Output Token Budgeting and Reversible Disclosure
 
@@ -148,13 +163,14 @@ expansion handle rather than the full payload. This is OpenLore's answer to loss
 compression: do not shrink bytes, send fewer items and make every omitted or collapsed
 item recoverable by a single deterministic follow-up call. The reference implementation is
 `src/core/services/mcp-handlers/progressive.ts` (`applyTokenBudget`, `collapseExactDuplicates`,
-`expandHandle`, `omissionNote`), today wired into `orient` and `search_code`; this
+`expandHandle`, `omissionNote`); `orient`, `search_code`, `get_minimal_context`,
+`working_set_context`, `get_handoff_briefing`, and `recall` accept a `tokenBudget`; this
 requirement generalizes that pattern to every tool whose result is an unbounded or
 importance-rankable list.
 
 A **high-volume tool** is any tool whose successful result is a list whose length scales
 with codebase size rather than being inherently bounded — e.g. `get_signatures`,
-`get_schema_inventory`, `get_route_inventory`, `get_env_vars`, `get_ui_components`,
+`get_schema_inventory`, `get_route_inventory`, `get_env_vars`, `get_ui_component_inventory`,
 `get_middleware_inventory`, `find_dead_code`, `get_critical_hubs`, `get_god_functions`,
 `get_leaf_functions`, `get_duplicate_report`, `get_change_coupling`, `analyze_impact`, and
 `select_tests`. Such tools SHOULD accept an optional `tokenBudget` parameter and, when it is
@@ -290,31 +306,46 @@ safety rather than subverting the user.
 ### Requirement: Tool Behavior Annotations
 
 Every tool SHALL declare accurate behavior annotations (`readOnlyHint`, `destructiveHint`,
-`idempotentHint`, and `openWorldHint` where applicable) so a host can reason about side
-effects. Read-only analysis tools SHALL be marked read-only; tools that write files or mutate
-the decision store SHALL be marked accordingly and SHALL distinguish idempotent writes from
-non-idempotent ones. A human-gated tool SHALL carry an annotation reflecting that it requires
-authorization.
+`idempotentHint`, and `openWorldHint`) so a host can reason about side effects. Read-only analysis
+tools SHALL be marked read-only; tools that write files or mutate the decision store SHALL be marked
+accordingly and SHALL distinguish idempotent writes from non-idempotent ones, and a tool that
+overwrites or irreversibly changes user-authored state SHALL be marked destructive. A tool that can
+reach the network or an LLM SHALL be marked open-world; a tool that only performs local analysis
+SHALL NOT. A human-gated tool SHALL carry an annotation reflecting that it requires authorization.
+
+The annotation table SHALL have no silent default: every advertised tool SHALL have an explicit entry,
+a tool without one SHALL fail CI, and the server SHALL NOT serve fallback read-only hints for it. The
+read-only split SHALL be checked by a CI test that follows each tool's dispatch target through the
+source's resolved calls to file-writing and process-spawning primitives; the only writes a read-only
+tool may reach are named, audited rebuildable-cache and self-repair paths.
 
 #### Scenario: Annotations match real side effects
 - **GIVEN** any tool
 - **WHEN** its annotations are compared to its handler's behavior
 - **THEN** read-only tools have `readOnlyHint: true`, file/state-mutating tools have `readOnlyHint: false` with correct `destructiveHint`/`idempotentHint`, and the annotation matches what the handler actually does
 
+#### Scenario: A new tool without an annotation entry fails CI
+- **GIVEN** a tool added to `TOOL_DEFINITIONS` with no corresponding `TOOL_ANNOTATIONS` entry
+- **WHEN** the annotation-coverage test runs
+- **THEN** the test fails, naming the unannotated tool
+- **AND** the server never serves that tool with fallback read-only hints
+
+#### Scenario: A read-only tool that reaches a write fails CI
+- **GIVEN** a tool declared `readOnlyHint: true` whose dispatch target can call a file-writing or process-spawning primitive through any chain of resolved calls
+- **WHEN** the annotation-accuracy test runs
+- **THEN** the test fails with the call chain, unless the chain ends in a named, audited cache or self-repair path
+
 ### Requirement: MCP Protocol Capability Coverage
 
-The server SHOULD expose more than tools where it improves agent-native ergonomics. Stable,
-frequently-read artifacts (e.g. `CODEBASE.md`, generated spec domains, architecture overview)
-SHOULD be offered as MCP **resources** so an agent can read them without spending a tool call.
-Common multi-step workflows (e.g. the orient → search → analyze sequence) MAY be offered as
-MCP **prompts**. The server SHALL advertise exactly the capabilities it implements in its
-initialize response.
+The server SHALL advertise exactly the capabilities it implements in its initialize response.
+It implements tools only, so it SHALL advertise `capabilities: { tools: {} }` and no
+`resources` or `prompts` capability.
 
-#### Scenario: Stable artifacts are resources
-- **GIVEN** a project that has been analyzed
-- **WHEN** an agent lists MCP resources
-- **THEN** key generated artifacts (e.g. `CODEBASE.md`, spec domains) are available as resources to read directly
-- **AND** the server's advertised capabilities match what it actually serves
+#### Scenario: Advertised capabilities match what is served
+- **GIVEN** a client connected to `openlore mcp`
+- **WHEN** the client reads the initialize response
+- **THEN** `capabilities` is `{ tools: {} }`
+- **AND** no `resources` or `prompts` capability is present
 
 ### Requirement: Installation Reliability
 
@@ -399,14 +430,81 @@ extract the answer, and SHALL bound any included edge provenance to a small fixe
 > Decision recorded: 4b88176d
 > Date: 2026-06-08
 
+### Requirement: ConclusionShapeIsEnforcedAtDispatch
+
+The conclusion-over-graph contract SHALL be enforced on live responses, not only on synthetic test
+objects: the tool dispatch path SHALL run the conclusion-shape check (`assertConclusionShape`) on
+every successful response from a `conclusion`-classified tool before serialization, on both
+transports (MCP stdio and the serve HTTP daemon). Enforcement SHALL be fail-safe in production —
+a violation is logged and disclosed on the response as a governance finding with a stable
+registered code (`conclusion-shape-violation`, advisory by default per AdvisoryByDefault; an
+operator MAY escalate it via `enforcement.policy`) while the computed result is still returned —
+and strict in CI/tests, where a violation fails the suite. `explicit-topology` tools remain
+exempt by classification.
+
+#### Scenario: A handler regresses into a graph dump in production
+
+- **GIVEN** a `conclusion`-classified tool whose handler returns both a top-level `nodes[]` and a
+  top-level `edges[]`
+- **WHEN** the tool is dispatched in production (advisory mode)
+- **THEN** the response is still returned to the agent
+- **AND** it carries a `conclusion-shape-violation` governance finding naming the tool and the
+  violating shape, and the violation is logged
+
+#### Scenario: The same regression fails CI
+
+- **GIVEN** the same regressing handler
+- **WHEN** the dispatch path runs in strict mode (CI/tests)
+- **THEN** the conclusion-shape check throws and the test suite fails, naming the tool
+
+#### Scenario: Bounded provenance passes untouched
+
+- **GIVEN** a conclusion tool citing a small number of provenance edges (within
+  `MAX_PROVENANCE_EDGES`) to explain its answer
+- **WHEN** the response is dispatched
+- **THEN** no violation is raised and no disclosure is attached
+
+### Requirement: AdjacentConclusionsCrossReferenceAllPairs
+
+Every pair of tools whose conclusions could be read as answering the same question SHALL be
+registered in the adjacency table (`ADJACENT_TOOL_GROUPS`), including the point-to-point path pair
+(`find_path`, `trace_execution_path`) and the spec-parity pair (`audit_spec_coverage`,
+`check_spec_drift`). Within a registered group, **every** member's published description SHALL
+name **every** other member and state the distinct question it answers — all pairs, not merely one
+sibling — and the CI guard SHALL enforce the all-pairs property so a 3+-member group cannot pass
+on a single mention. Adjacent tools returning distinct conclusions remain deliberately unmerged.
+
+#### Scenario: The default-surface path pair is mutually legible
+
+- **GIVEN** the `find_path` and `trace_execution_path` descriptions published in `tools/list`
+- **WHEN** the adjacency guard runs
+- **THEN** each description names the other and states its distinct question (cheapest-route
+  selectors versus all-paths debugging trace)
+
+#### Scenario: A member omitting one sibling in a larger group fails CI
+
+- **GIVEN** a registered 3-member adjacency group where one member's description names only one of
+  its two siblings
+- **WHEN** the all-pairs guard runs
+- **THEN** it fails, naming the member and the missing sibling
+
+#### Scenario: A comment-paired sibling cannot bypass registration
+
+- **GIVEN** two tools whose classification rationale pairs them (e.g. "like its sibling …") but
+  which share no registered adjacency group
+- **WHEN** the pair is identified
+- **THEN** the pair is registered in `ADJACENT_TOOL_GROUPS` and covered by the all-pairs guard,
+  rather than remaining adjacent only in a comment
+
 ### Requirement: NoFalseCompleteness
 
-The system SHALL NOT present a conclusion as complete when the computation is known to have crossed a
-boundary — a synthesized-edge reliance, a reflection / computed-dispatch blind spot, an unindexed
-repository, or a stale index. A boundary-crossing or bounded answer SHALL always be distinguishable
-from a complete one via the `confidenceBoundary.complete` flag. This is the answer-level
-generalization of per-edge provenance and no-silent-truncation: a caller can always tell "this is
-everything" from "this is everything I could see."
+The system SHALL NOT present a conclusion as complete when it crossed a known boundary: a
+synthesized edge, reflection, an unindexed repository, or a stale index. An answer that rests on
+absence SHALL also be incomplete when a second source shows unexplained uses. A boundary-crossing
+or bounded answer SHALL always be distinguishable from a complete one by `complete`.
+
+> Decision recorded: 08e71184
+> Date: 2026-06-18
 
 #### Scenario: Incomplete is never dressed as complete
 
@@ -414,11 +512,1216 @@ everything" from "this is everything I could see."
 - **WHEN** the response is produced
 - **THEN** its `confidenceBoundary.complete` is `false` and the crossing (or staleness marker) is named
 
-> Decision recorded: 08e71184
-> Date: 2026-06-18
+#### Scenario: Zero callers with unexplained uses
+
+- **GIVEN** `analyze_impact` finds zero callers, and the name has unexplained uses in source
+- **WHEN** the response is produced
+- **THEN** `complete` is `false`, the uses are named, and no advice says the symbol is free or low risk to change
+
+### Requirement: NoCompleteBesideADisclosure
+
+`confidenceBoundary.complete` SHALL be DERIVED from what the answer disclosed, never asserted
+independently by a handler. `complete: true` SHALL be unsayable in the same response as an explicit
+refusal, cap, fallback, degradation or discarded input. A `complete: true` beside a disclosed gap is
+the most damaging form of a false claim, because it tells the agent not to look further — it converts
+a disclosed gap into a silent one.
+
+The derivation SHALL live at the dispatch boundary, the single point both transports and every CLI
+wrapper funnel through, as a sweep of a REGISTERED set of disclosure channels — `O(1)` in the size of
+the payload, reading named paths at most two segments deep, never walking the response. Every response
+field that means "something about this answer is incomplete" SHALL be classified: registered as a
+disclosure channel, or recorded as a non-disclosure with the reason it is not one. A structural guard
+over the boundary-carrying handlers SHALL fail when a new tool declares a disclosure-shaped field
+without classifying it.
+
+A prose field (`note`, `caveats`, `hint`, `reason`) SHALL NOT be swept automatically: each mixes
+standing methodology with live disclosure, so sweeping it would pin `complete` to `false` on every
+answer, and a flag that is always false carries no information. A handler whose live disclosure is
+prose SHALL declare it explicitly, so the derivation sees it.
+
+Where `complete` is `false`, the answer SHALL name WHICH part is incomplete — one reason per cause,
+each naming the field that holds the detail — so an agent can tell whether the gap touches the
+question it asked.
+
+#### Scenario: A refusal is never a complete answer
+
+- **GIVEN** `verify_claim` returns `verdict: "unverifiable"` because no such decision is recorded
+- **WHEN** the response is produced
+- **THEN** `confidenceBoundary.complete` is `false`, and `incompleteBecause` names the `verdict`
+  channel and says the answer is a refusal rather than a conclusion
+
+#### Scenario: An internally capped answer says so
+
+- **GIVEN** `briefing_since` degraded 29 of 34 files to whole-file granularity under an internal time cap
+- **WHEN** the response is produced
+- **THEN** `confidenceBoundary.complete` is `false`, and `incompleteBecause` names
+  `changeGranularity.reasons` and the cap that fired
+
+#### Scenario: A discarded input is a disclosed gap
+
+- **GIVEN** `recall` is called with an `asOf` that does not resolve to a commit, and discards the filter
+- **WHEN** the response is produced
+- **THEN** `confidenceBoundary.complete` is `false`, and the discarded filter is named as the cause
+
+#### Scenario: An empty scope is not an empty result
+
+- **GIVEN** `find_dead_code` is called with a `filePattern` that matches zero indexed files
+- **WHEN** the response is produced
+- **THEN** the answer carries a receipt saying the pattern matched zero files, and
+  `confidenceBoundary.complete` is `false` — an empty `candidateDead` over an empty scope means
+  "nothing was examined", not "nothing is dead"
+
+#### Scenario: A bounded negative answer does not assert the cause it cannot see
+
+- **GIVEN** `find_path` finds no path within its distance bound
+- **WHEN** the response is produced
+- **THEN** `confidenceBoundary.complete` is `false`, and the hint names the causes the search cannot
+  distinguish — unconnected endpoints, a path beyond the bound, a same-name collision — rather than
+  asserting that the endpoints are in different connected components
+
+#### Scenario: A genuinely complete answer still says so
+
+- **GIVEN** a conclusion that crossed no boundary, ran against a current index, and disclosed nothing
+- **WHEN** the response is produced
+- **THEN** `confidenceBoundary.complete` is `true` and no reason is attached; a standing methodology
+  caveat alone SHALL NOT flip it
+
+### Requirement: DefaultSurfaceCopyMatchesItsContents
+
+Every published description of a tool preset — the `instructions` breadth pointer, CLI `--help`,
+README, docs, and CLAUDE.md — SHALL match the preset's actual contents. A preset SHALL NOT be
+described as carrying a capability face (per the closed capability-family taxonomy) unless it
+contains that face's tools; in particular, a preset holding the navigation core, the
+spec-preparation composites (`prepare_spec_generation`, `prepare_spec_repair`) and only governance
+*reads* (`recall`, `verify_claim`, `blast_radius`) SHALL be described as "the navigation core, spec
+preparation, and governance reads," never as "both faces of the substrate," while it lacks the write face (`remember`,
+`record_decision`). Copy naming the active default preset SHALL name the preset the code actually
+resolves (`LEAN_DEFAULT_PRESET`). The corrected claims SHALL be guarded (per
+QuantitativeDocClaimsAreGuarded and the honesty-contract pattern) so the retired phrasing cannot
+reappear while the contents are unchanged. Any change to the default preset's contents SHALL
+follow the evidence-gated default process (the ADR-0023 precedent): a benchmark run on the
+candidate surface, a flip only on no-regression evidence, and a superseding recorded decision.
+
+#### Scenario: A reads-only default is described honestly
+
+- **GIVEN** the `substrate` preset containing the navigation core, `prepare_spec_generation`,
+  `prepare_spec_repair`, `recall`, `verify_claim`, and `blast_radius`, and no `remember` or
+  `record_decision`
+- **WHEN** any shipped surface (instructions channel, `--help`, README, docs) describes the
+  default surface
+- **THEN** it states the preset carries the navigation core, spec preparation, and governance reads
+- **AND** it does not claim the preset carries both faces of the substrate
+
+#### Scenario: The declared default matches the resolved default
+
+- **GIVEN** `LEAN_DEFAULT_PRESET` resolving a bare `openlore mcp` to the `substrate` preset
+- **WHEN** the `--preset` help or any doc names the default surface
+- **THEN** it names `substrate`, not a previously-shipped default retired by a superseding
+  decision
+
+#### Scenario: The write face is added only on benchmark evidence
+
+- **GIVEN** a proposal to add the write face (`remember` + `record_decision`) to the default
+  `substrate` preset
+- **WHEN** the change is evaluated
+- **THEN** the DefaultSurfaceRevealsAllFaces benchmark harness is run on the candidate surface
+  against the current default, across both models and both repo tiers
+- **AND** the default flips only on no-regression evidence, recorded as a decision superseding
+  the current default's decision (the c79ec7ca/ADR-0023 process)
+- **AND** a regression result keeps the reads-only default, with the copy remaining truthful about
+  reads-only
+
+#### Scenario: A face claim cannot silently rot
+
+- **GIVEN** the corrected copy and its guard
+- **WHEN** a future edit reintroduces a "both faces" claim while the preset still lacks the write
+  face
+- **THEN** CI fails, naming the surface carrying the over-claim
+
+### Requirement: PiSurfaceParityIsGuarded
+
+The Pi extension's native tool surface SHALL be held in verified parity with the MCP tool surface
+in both directions: every Pi-surfaced tool SHALL be dispatchable by the daemon (the existing
+direction), AND every dispatchable conclusion tool SHALL either be present in the Pi surface or
+appear on a named, source-commented exclusion list stating why its omission is deliberate. A tool
+is present in the Pi surface when the extension registers it, whether the tool is active at session
+start or becomes active through a tool group. A CI test SHALL fail when a conclusion tool is neither
+surfaced nor excluded, so a new MCP tool cannot silently drift out of Pi — the same
+fails-until-you-decide discipline the tool-contract classification test already enforces. Where a
+tool's input contract differs between surfaces (e.g. an enum of claim kinds), the Pi declaration
+SHALL NOT silently omit capabilities the MCP handler supports; a deliberate narrowing SHALL be
+stated in source.
+
+#### Scenario: A new conclusion tool cannot skip the Pi decision
+
+- **GIVEN** a new MCP tool classified `conclusion` in `TOOL_OUTPUT_CLASS`
+- **WHEN** it is added without a Pi surface entry and without an exclusion-list entry
+- **THEN** the parity guard test fails, naming the tool
+- **AND** the failure is resolved only by surfacing it in Pi or adding it to the exclusion list
+  with a stated reason
+
+#### Scenario: A deliberate omission is recorded, not silent
+
+- **GIVEN** a conclusion tool that belongs only to an opt-in preset surface (e.g. federation)
+- **WHEN** it is placed on the Pi exclusion list with its reason
+- **THEN** the parity guard passes and the omission is auditable in source
+
+#### Scenario: Pi's verify_claim expresses every claim kind the handler supports
+
+- **GIVEN** the MCP `verify_claim` handler supporting the `decision-current` claim kind
+- **WHEN** a Pi agent is about to cite a decision id to a human
+- **THEN** the Pi `verify_claim` tool accepts kind `decision-current` and returns the daemon's
+  verdict (including `refuted` with the live superseder for a superseded decision), instead of the
+  kind being inexpressible on the Pi surface
+
+#### Scenario: A registered but inactive tool counts as surfaced
+
+- **GIVEN** a conclusion tool that the Pi extension registers inside a tool group
+- **WHEN** the tool is inactive at session start
+- **THEN** the parity guard treats the tool as present in the Pi surface
+- **AND** the guard does not require an exclusion-list entry for it
+
+### Requirement: PiDefaultToolSurfaceIsLean
+
+When a Pi session starts with the default configuration, the Pi extension SHALL activate only its
+lean surface: the Pi tools that correspond to the MCP `substrate` preset, except the spec-authoring
+composites (`prepare_spec_generation`, `prepare_spec_repair`), plus the configuration tool and the
+tool-group activator. The spec-authoring composites SHALL belong to the `specs` tool group, and the
+activator description SHALL name that group for creating or repairing a spec. All other OpenLore
+tools SHALL stay registered and inactive. The
+extension SHALL NOT change the active state of any tool that OpenLore does not register. The lean
+surface SHALL apply in every Pi session mode.
+
+#### Scenario: Default session exposes only the lean surface
+
+- **GIVEN** a repository whose `.openlore/config.json` has no `pi.toolSurface` key
+- **WHEN** a Pi session starts
+- **THEN** the active OpenLore tools are exactly the Pi tools of the `substrate` preset other than
+  the spec-authoring composites, the configuration tool, and the activator
+- **AND** every other OpenLore tool is registered but inactive
+
+#### Scenario: Host tools are not changed
+
+- **GIVEN** a Pi session in which the host has activated built-in and other extension tools
+- **WHEN** the OpenLore extension applies its lean surface
+- **THEN** the active state of every non-OpenLore tool is unchanged
+
+#### Scenario: Substrate preset and Pi lean surface stay aligned
+
+- **GIVEN** a change that adds a tool to, or removes a tool from, the MCP `substrate` preset
+- **WHEN** the Pi lean surface does not match the Pi-registered tools of that preset
+- **THEN** a CI test fails, naming the tools that differ
+
+#### Scenario: Spec-authoring composites are activated on demand
+
+- **GIVEN** a default Pi session
+- **WHEN** the agent calls the activator with the `specs` group
+- **THEN** `openlore_prepare_spec_generation` and `openlore_prepare_spec_repair` become active
+
+### Requirement: PiToolGroupsAreActivatable
+
+Every OpenLore tool that the Pi extension registers outside the lean surface SHALL belong to exactly
+one named tool group. The activator SHALL accept a list of names. Each name SHALL be a group name, or
+the name of a tool (with or without the `openlore_` prefix), which activates the group that contains
+it. The activator description SHALL list every group with the names of its tools. Activation SHALL be
+additive and idempotent, and SHALL last until the session ends; a new session SHALL start with the
+lean surface. The activator SHALL NOT activate a tool that was inactive when the session started for a
+reason other than the lean surface (for example, a host tool allowlist).
+
+#### Scenario: Every non-lean tool has one group
+
+- **GIVEN** the set of tools the Pi extension registers
+- **WHEN** the group-coverage test runs
+- **THEN** it fails if a tool outside the lean surface belongs to no group or to more than one group
+
+#### Scenario: Activating a group
+
+- **GIVEN** a default Pi session
+- **WHEN** the agent calls the activator with one valid group name
+- **THEN** every tool in that group becomes active from the next model request
+- **AND** the result names the tools that were activated
+
+#### Scenario: Activating by tool name
+
+- **GIVEN** a default Pi session in which a tool is inactive
+- **WHEN** the agent calls the activator with that tool's name
+- **THEN** the group that contains the tool becomes active
+
+#### Scenario: Repeated activation changes nothing
+
+- **GIVEN** a group that is already active
+- **WHEN** the agent activates the same group again
+- **THEN** the set of active tools does not change
+- **AND** the result says that the group was already active
+
+#### Scenario: Unknown name
+
+- **WHEN** the agent calls the activator with a name that is neither a group nor a registered tool
+- **THEN** no tool is activated
+- **AND** the result is an error that lists the valid group names
+
+#### Scenario: Host exclusion is respected
+
+- **GIVEN** a Pi session in which the host allowlist excludes an OpenLore tool
+- **WHEN** the agent activates the group that contains that tool
+- **THEN** the excluded tool stays inactive
+- **AND** the result names the tool as excluded by the host
+
+### Requirement: PiToolSurfaceHasAnEscape
+
+The `.openlore/config.json` key `pi.toolSurface` SHALL select the Pi tool surface. The value `"all"`
+SHALL activate every OpenLore tool at session start and SHALL leave the activator inactive. The value
+`"lean"`, an absent key, a malformed value, or an unreadable configuration SHALL select the default
+lean surface. The key SHALL be read without requiring an LLM provider to be configured.
+
+#### Scenario: Operator keeps every tool active
+
+- **GIVEN** `.openlore/config.json` contains `"pi": { "toolSurface": "all" }`
+- **WHEN** a Pi session starts
+- **THEN** every OpenLore tool is active
+- **AND** the activator is inactive
+
+#### Scenario: Malformed value falls back to lean
+
+- **GIVEN** `.openlore/config.json` contains `"pi": { "toolSurface": 3 }`
+- **WHEN** a Pi session starts
+- **THEN** the lean surface is active and the session starts without error
+
+#### Scenario: No provider configured
+
+- **GIVEN** a configuration with `pi.toolSurface` set to `"all"` and no LLM provider
+- **WHEN** a Pi session starts
+- **THEN** every OpenLore tool is active
+
+### Requirement: PiStandingContextIsBudgeted
+
+A CI test SHALL compute a deterministic estimate of the standing context that the OpenLore tools add
+to the Pi prompt, for the lean surface and for the `"all"` surface. The estimate SHALL include each
+active tool's parameter schema, prompt snippet, and guideline. Each surface SHALL have a reviewed
+budget that records its measured baseline and its headroom; the test SHALL fail when an estimate
+exceeds its budget. Each tool's prompt snippet SHALL be one line and SHALL NOT be identical to the
+tool's full description.
+
+#### Scenario: Surface grows past its budget
+
+- **GIVEN** a change that adds tools or text to the Pi lean surface
+- **WHEN** the lean estimate exceeds the lean budget
+- **THEN** the budget test fails, naming the surface, the estimate, and the budget
+
+#### Scenario: Snippet duplicates the description
+
+- **WHEN** a Pi tool's prompt snippet equals its full description or contains a line break
+- **THEN** the snippet test fails, naming the tool
+
+### Requirement: QuantitativeDocClaimsAreGuarded
+
+Every quantitative claim published in a user-facing surface (README, `docs/`, `CLAUDE.md`,
+`package.json` metadata, install templates) SHALL either be derived from code at render time (the
+`${TOOL_DEFINITIONS.length}` pattern) or be bound to the code-derived value by a CI test that fails
+when they diverge. Claims whose value is directly computable — the tool count, named preset sizes,
+supported language and IaC ecosystem counts — SHALL be asserted equal to `TOOL_DEFINITIONS.length`,
+the preset set sizes, and `CODE_LANGUAGES`/`IAC_LANGUAGES` respectively. A floor claim (e.g. a
+minimum test count) that cannot be derived statically SHALL be pinned to a single canonical
+constant adjacent to its guard, so changing the published figure requires touching the guard in the
+same reviewed change. Guard failures SHALL name each stale file and location with the expected
+value. Qualitative self-descriptions in package metadata SHALL NOT contradict the product's
+recorded north star.
+
+#### Scenario: A new tool is added without updating the docs
+
+- **GIVEN** a change that grows `TOOL_DEFINITIONS` from 72 to 73 tools
+- **WHEN** CI runs the doc-claim sync guard
+- **THEN** the guard fails, listing every doc site still stating "72" with its file and location
+- **AND** the change cannot merge until each listed site states the derived value
+
+#### Scenario: A derived claim is verified, not trusted
+
+- **GIVEN** a doc stating the substrate preset is "13 tools"
+- **WHEN** the doc-claim sync guard runs
+- **THEN** the stated size is asserted equal to the actual preset set's size, not to another
+  hard-coded literal in the test
+
+#### Scenario: A floor claim is pinned to its guard
+
+- **GIVEN** the README states a minimum test count (e.g. "5500+ tests")
+- **WHEN** the published floor is changed in any surface
+- **THEN** the guard fails unless the canonical constant beside it is updated in the same change
+- **AND** the floor is published as a floor, never restated as a measured exact figure
+
+#### Scenario: Package metadata matches the recorded north star
+
+- **GIVEN** the north-star decision positioning OpenLore as a structural context substrate for
+  coding agents (`c6d1ad07`)
+- **WHEN** `package.json` keywords or the `openspec.summary` describe the product
+- **THEN** they describe the substrate positioning and do not restate the retired
+  "reverse-engineer specs from code" product framing that contradicts the package `description`
+
+### Requirement: CapabilityFamilyTaxonomy
+
+The server SHALL classify every tool into exactly one of a small, closed set of **capability families**,
+and SHALL present the full tool surface grouped by family rather than as a flat list. The family set is
+fixed and source-declared:
+
+- `navigate` — read the structural graph, return a conclusion (orient, find_path, analyze_impact,
+  get_subgraph, select_tests, find_dead_code, get_map, …).
+- `change` — reason about a specific diff or change set (structural_diff, blast_radius,
+  change_impact_certificate, certify_public_surface, briefing_since).
+- `remember` — record and recall durable, code-anchored facts (remember, recall, record_decision and
+  its lifecycle).
+- `verify` — settle a claim or a decision's currency against the graph before it reaches a human
+  (verify_claim).
+- `coordinate` — schedule or deconflict parallel work (plan_parallel_work, map_in_flight_conflicts).
+- `federate` — cross-repo / spec-store conclusions (federation_status, spec_store_status,
+  working_set_context).
+
+Each tool SHALL declare its family in source, the way each tool already declares its
+`conclusion`/`explicit-topology` class. The family set is closed: a new tool SHALL join an existing
+family, or the change SHALL justify and add a new family. The full surface — when enabled — SHALL be
+discoverable by family so that an agent selects among a handful of families and a handful of tools per
+family, never among the full undifferentiated registry.
+
+#### Scenario: Every tool declares a valid family
+
+- **GIVEN** the tool registry
+- **WHEN** the tool-contract check runs
+- **THEN** every tool declares exactly one family from the closed set
+- **AND** a tool missing a family declaration fails the check
+
+#### Scenario: The full surface is presented grouped by family
+
+- **GIVEN** the full tool surface is enabled
+- **WHEN** an agent inspects the available tools
+- **THEN** the tools are grouped by capability family
+- **AND** an agent selecting a tool chooses among ~6 families and the tools within one, not among the
+  flat registry of all tools
+
+### Requirement: NoRedundantConclusions
+
+Two tools in the same capability family that could be read as answering the same question SHALL each
+state its **distinct question** in one sentence within its own description and cross-reference its
+near-siblings, OR be consolidated into one tool. Adjacency SHALL be resolved either by disambiguation
+or by elimination; it SHALL NOT be left implicit. This requirement SHALL NOT be satisfied by merging
+tools that return genuinely distinct conclusions — a tool whose answer is separately useful SHALL be
+kept and disambiguated, not removed.
+
+#### Scenario: Adjacent tools disambiguate themselves
+
+- **GIVEN** two tools in the same family with adjacent purposes (e.g. a whole-repo audit and a scoped
+  one-vs-all query over the same detector)
+- **WHEN** their descriptions are read
+- **THEN** each states the distinct question it answers in one sentence and names its near-sibling
+- **AND** an agent can tell from the descriptions alone which one fits the task at hand
+
+#### Scenario: A genuine duplicate is consolidated, a distinct conclusion is kept
+
+- **GIVEN** a proposed tool whose conclusion is identical to an existing tool's
+- **WHEN** the surface is reviewed
+- **THEN** the duplicate is consolidated rather than added
+- **AND** a tool that returns a separately-useful conclusion is retained with a distinct-question
+  sentence rather than force-merged
+
+### Requirement: PresetMembershipIsEnforcedAtDispatch
+
+The MCP server SHALL enforce the active preset at `tools/call`: a registered tool that is not a
+member of the active preset SHALL NOT execute. The rejection SHALL be a tool execution error
+(`isError: true`), not a protocol error, and its text SHALL name the requested tool, the active
+preset, at least one preset that contains the tool, and the rewire command. A deprecated tool
+alias SHALL resolve to its canonical name before the membership check. The advertised surface
+(`tools/list`) and the callable surface SHALL be the same set, guarded by a CI test that
+checks every preset with at least one out-of-surface call and by a wire-protocol test that
+exercises the dispatch boundary.
+
+#### Scenario: A hidden navigation tool is not callable on the default surface
+
+- **GIVEN** a server started with the default `substrate` preset
+- **WHEN** the client calls `tools/call` with `find_dead_code` and valid arguments
+- **THEN** the response is a tool error naming `find_dead_code`, the `substrate` preset, a preset
+  that contains the tool, and `openlore install --preset <name>`, and no analysis is performed
+
+#### Scenario: A member tool is unaffected
+
+- **GIVEN** the same server
+- **WHEN** the client calls `orient` with valid arguments
+- **THEN** the call dispatches exactly as before this change
+
+#### Scenario: An unknown name is still distinguished from an out-of-surface name
+
+- **GIVEN** the same server
+- **WHEN** the client calls a name registered in no preset and no definition
+- **THEN** the response is the existing unknown-tool error, not the membership error
+
+### Requirement: DirectoryDefaultsToTheServerRoot
+
+Every tool whose `directory` argument is omitted SHALL have it resolved to the server's launch
+root (the working directory the MCP server was started in), validated by exactly the same
+directory checks as an explicit value. An explicit `directory` argument SHALL always override the
+default. The tool input schemas SHALL declare `directory` optional and document the default. When
+the launch root cannot serve as a valid directory, the error SHALL name the expected value with a
+concrete example path.
+
+#### Scenario: Orient works without a directory argument
+
+- **GIVEN** an MCP server started via the install-wired `.mcp.json` in a project root with an
+  existing index
+- **WHEN** the client calls `orient` with only a `task`
+- **THEN** the call succeeds against the launch root, identically to passing that root explicitly
+
+#### Scenario: An explicit directory still wins
+
+- **GIVEN** the same server
+- **WHEN** the client passes a different valid `directory`
+- **THEN** the call runs against the explicit directory
+
+### Requirement: UnknownArgumentsAreRejectedNotDropped
+
+Tool argument validation SHALL fail on unrecognized top-level properties. The error SHALL name
+the unrecognized property and, when a near match exists among the schema's properties, suggest it
+(did-you-mean). A tool SHALL NOT execute — and in particular SHALL NOT persist state — on a call
+whose arguments contained properties it did not understand.
+
+#### Scenario: A mis-named anchor is rejected instead of silently unanchored
+
+- **GIVEN** the `remember` tool whose schema anchors memories via its declared anchor property
+- **WHEN** a client calls it with `anchor: "chargeCard"` (not a schema property)
+- **THEN** the call fails with an error naming `anchor` and suggesting the correct property, and
+  no memory is persisted
+
+### Requirement: MissingArgumentErrorsAreSelfServe
+
+A missing-required-property error SHALL name the property, its expected shape, and a concrete
+example value the caller can use directly.
+
+#### Scenario: The error teaches the fix
+
+- **GIVEN** a tool call missing a required property with no resolvable default
+- **WHEN** validation fails
+- **THEN** the error contains the property name, its type, and an example value — enough for the
+  model to correct the call without external documentation
+
+### Requirement: PiConfigWizardPreservesUnknownKeys
+
+The Pi extension's configuration wizard SHALL preserve every top-level key in
+`.openlore/config.json` it does not itself manage (`enforcement`, `impactCertificate`,
+`specStore`, `contextInjection`, and any future block) when it writes the file, and SHALL
+preserve unmanaged sibling keys within a block it partially edits. When the provider changes,
+the wizard SHALL clear provider-coupled managed fields (model, compatibility URL, and TLS override)
+rather than carrying an incompatible value to the new provider. The wizard SHALL open only on an
+explicit configuration command or tool call, and SHALL refuse
+to overwrite an existing malformed or non-object config.
+
+#### Scenario: An unconfigured project does not block session startup
+
+- **GIVEN** a Pi session with UI and neither project configuration nor user defaults
+- **WHEN** the session starts, including an embedded RPC session
+- **THEN** startup emits an informational hint pointing to `/openlore configure` without awaiting a dialog
+- **AND** the hint is emitted at most once per cwd within the extension instance, without creating a config file
+
+#### Scenario: Global defaults are edited explicitly
+
+- **GIVEN** a user invokes `/openlore configure --global` or `openlore_configure` with `global: true`
+- **WHEN** the wizard saves
+- **THEN** it writes the user configuration and leaves the project config unchanged
+- **AND** it does not offer to run project analysis after saving global defaults
+
+#### Scenario: A governance policy survives a wizard save
+
+- **GIVEN** a repo whose config carries `enforcement.policy` and `contextInjection.mode: off`
+- **WHEN** a user changes the embedding URL in the Pi wizard and saves
+- **THEN** the enforcement policy and injection setting are retained unchanged
+
+#### Scenario: A provider-less config does not trigger onboarding
+
+- **GIVEN** an existing config with governance settings but no `generation.provider`
+- **WHEN** a Pi session starts
+- **THEN** the wizard does not auto-open and the existing file remains unchanged
+
+#### Scenario: A provider change preserves only compatible siblings
+
+- **GIVEN** a generation block with a provider-coupled model and an unknown timeout setting
+- **WHEN** the user selects a different provider
+- **THEN** the timeout setting is retained and the old provider's model is removed
+
+#### Scenario: Malformed config is never clobbered
+
+- **GIVEN** an existing `.openlore/config.json` containing malformed JSON
+- **WHEN** the user explicitly opens the Pi configuration command
+- **THEN** Pi reports that repair is required and leaves the file byte-for-byte unchanged
+
+### Requirement: PiDaemonFailuresAreBoundedAndHonest
+
+The Pi extension SHALL NOT call orient on the user's behalf before a turn: the prompt may be a
+greeting rather than a task, so no daemon round-trip is spent before the agent decides to orient.
+The extension SHALL launch the package's own CLI with the current Node runtime,
+without PATH lookup or a shell, and SHALL distinguish launch failure, startup preparation failure,
+early exit, draining, and health timeout rather than uniformly advising the user to run
+`openlore analyze`. Draining and health-timeout outcomes SHALL remain immediately retryable. A daemon
+that becomes reachable after session start SHALL have its keepalive armed so it is not reaped
+mid-session.
+
+#### Scenario: A greeting does not trigger orientation
+
+- **GIVEN** a Pi session whose first prompt is a greeting
+- **WHEN** the extension injects context before the turn
+- **THEN** no orient call reaches the daemon and the turn proceeds with the digest and spec index only
+
+#### Scenario: A packaged daemon exits before health
+
+- **GIVEN** the packaged daemon process launches and exits with a non-zero code before publishing health
+- **WHEN** a tool call needs the daemon
+- **THEN** Pi reports the early exit code and the serve-log remediation, not a misleading
+  "run openlore analyze"
+
+#### Scenario: A late daemon is retried promptly
+
+- **GIVEN** daemon startup crosses the first-turn health deadline but becomes healthy immediately after it
+- **WHEN** the next Pi tool call retries
+- **THEN** Pi re-probes immediately instead of serving a cached failure for 30 seconds
+
+### Requirement: PiDaemonUpgradeRecovery
+
+The Pi extension SHALL automatically recover from a detached daemon that survives an extension
+update when an authenticated health response proves the daemon belongs to this repository and its
+reported version is older than the installed extension. Recovery SHALL happen when Pi next opens
+the project, without requiring a globally
+installed CLI or a user command, regardless of the daemon's current preset. The replacement SHALL
+reuse the preset reported by the authenticated daemon health response, so the installed release
+applies its current definition of that preset. Discovery SHALL NOT replace a daemon whose identity
+and repository cannot be verified.
+
+Recovery SHALL invoke the packaged CLI with the current Node runtime and no shell. It SHALL reuse
+the authenticated repository/PID/protocol proof and graceful stop path, wait for the announcement
+to be removed, and start the daemon with the preset captured from its authenticated health response
+only after successful stop. A refused or incomplete stop SHALL NOT launch a replacement. Recovery
+SHALL respect the host's spawn opt-out before stopping or starting anything and serialize daemon
+acquisition with restart. Pi MAY also expose `/openlore restart` for an explicit full-preset retry
+while the agent is idle.
+
+#### Scenario: An old daemon survives the host restart after a package update
+
+- **GIVEN** a full-preset daemon whose authenticated health reports a version older than the installed extension
+- **WHEN** Pi opens the project and compares that reported version with its own
+- **THEN** the authenticated old daemon is gracefully stopped and replaced by a daemon exposing
+  the installed extension's required tools, without a user command, PATH lookup, or manual process kill
+
+#### Scenario: A supervising host owns the daemon lifecycle
+
+- **GIVEN** the host has disabled extension daemon spawning
+- **WHEN** Pi opens the project and attempts automatic recovery
+- **THEN** the extension stops and starts no process and directs the user to the supervising host
+
+#### Scenario: An older daemon uses an intentionally narrower preset
+
+- **GIVEN** a repository-bound daemon with an older version and a narrower preset
+- **WHEN** Pi opens the project and attempts automatic recovery
+- **THEN** it replaces the daemon using the same preset and the installed release's current tool definition
+- **AND** it reports any Pi tools that remain unavailable from that preset
+
+#### Scenario: The older daemon's preset is unknown to the installed release
+
+- **GIVEN** a repository-bound daemon with an older version whose reported preset the installed release does not define
+- **WHEN** Pi opens the project and attempts automatic recovery
+- **THEN** it stops and starts no process, keeps using the verified daemon, and warns with the explicit `/openlore restart` command
+
+#### Scenario: A current-version preset omits Pi tools
+
+- **GIVEN** a repository-bound daemon at the installed extension version with a narrower preset
+- **WHEN** Pi opens the project and discovers missing Pi tools
+- **THEN** it preserves the daemon and reports the explicit `/openlore restart` command to switch to Pi's full preset
+- **AND** it does not stop or replace the daemon automatically, because missing tools alone never trigger recovery
+
+#### Scenario: The announced listener cannot be authenticated for this repository
+
+- **GIVEN** a listener whose health does not prove the descriptor's identity and repository
+- **WHEN** Pi opens the project and attempts automatic recovery
+- **THEN** shutdown is refused, no replacement starts, and the UI explains that the owner must stop it
+
+### Requirement: PiInjectedContextIsBoundedAndCurrent
+
+The Pi extension SHALL build before-agent context from the current event's `cwd` and `mode`, not
+state captured at session start, and SHALL attach it on every turn, because Pi restores its base
+system prompt for a turn whose hook returns none. Its specification index SHALL contain at most 50 sorted domain
+entries and SHALL disclose the number of omitted domains when the repository contains more.
+
+#### Scenario: The active root changes after session start
+
+- **GIVEN** a session started in repository A and a before-agent event for repository B
+- **WHEN** Pi builds injected context
+- **THEN** the digest, specs, and mode behavior come from repository B
+
+#### Scenario: A large specification corpus is bounded
+
+- **GIVEN** a repository with 53 specification domains
+- **WHEN** Pi builds the specification index
+- **THEN** it emits the first 50 names in sorted order and an explicit "3 more domains" receipt
+
+### Requirement: PiStatusReportsFunctionalReadiness
+
+In a Pi session with a UI, the Pi extension SHALL show one footer status entry under the key
+`openlore`. The status SHALL come only from facts OpenLore already computes: the index readiness
+from the published health read (`absent`, `building`, `degraded`, `ready`), and the outcome of the
+extension's last daemon resolution (connecting, usable, incompatible, spawn-disabled, unavailable).
+The status SHALL NOT report ready unless the index is ready and the last daemon resolution gave a
+usable daemon. The status SHALL report a stopped watcher only when the daemon reports it stopped. An
+unknown watcher state SHALL NOT be shown as stopped. Each non-ready state SHALL name its condition
+(for example, no index, analysis running, index degraded, daemon incompatible, daemon spawning
+disabled), and it SHALL NOT use a generic failure label.
+The extension SHALL color ready status with the success theme color, in-progress status with the
+accent color, warning conditions with the warning color, and error conditions with the error color.
+
+#### Scenario: Ready repository with a usable daemon
+
+- **GIVEN** a repository whose index is ready and a Pi session whose daemon resolution gave a usable daemon
+- **WHEN** the extension updates its status
+- **THEN** the `openlore` status reports ready
+
+#### Scenario: No index yet
+
+- **GIVEN** a repository with no analysis index
+- **WHEN** a Pi session with a UI starts
+- **THEN** the `openlore` status reports that no index exists, and it does not report ready
+
+#### Scenario: Analysis in progress
+
+- **GIVEN** an analysis that owns the repository and no usable index
+- **WHEN** the extension updates its status
+- **THEN** the `openlore` status reports that analysis is running
+
+#### Scenario: Index ready but daemon unusable
+
+- **GIVEN** a ready index and a daemon resolution that is incompatible, spawn-disabled, or failed
+- **WHEN** the extension updates its status
+- **THEN** the `openlore` status names that daemon condition, and it does not report ready
+
+#### Scenario: Watcher state unknown
+
+- **GIVEN** a ready index and a daemon that does not report its watcher state
+- **WHEN** the extension updates its status
+- **THEN** the `openlore` status does not mention a stopped watcher
+
+### Requirement: PiStatusFollowsTheSessionLifecycle
+
+The Pi extension SHALL set the `openlore` status only through the context of the event that it is
+handling. The session-start daemon warmup MAY retain that event's context after the handler returns
+while the same session remains active, but it MUST NOT use the retained context after shutdown or
+session replacement. It SHALL show a connecting state while the session-start daemon resolution
+runs without making the session-start handler await that resolution. It SHALL update the status
+when that resolution ends, after each agent run, and after the configuration wizard's analysis ends.
+It SHALL clear the status when the session shuts down, and a pending warmup MUST NOT repaint it or
+restart keepalive afterward. In a session without a UI (print or JSON mode), the extension SHALL
+NOT set a status. A status update that fails SHALL NOT fail the session event, the agent run, or a
+tool call.
+
+#### Scenario: Session start shows connecting, then the outcome
+
+- **GIVEN** a Pi session with a UI in a repository with a ready index
+- **WHEN** the session starts and the daemon resolution completes
+- **THEN** the `openlore` status first reports connecting and then reports the resolved state
+
+#### Scenario: Session start does not await daemon resolution
+
+- **GIVEN** a daemon resolution that is still pending
+- **WHEN** the session-start handler runs
+- **THEN** the handler returns while the status continues to report connecting
+
+#### Scenario: Status refreshes after an agent run
+
+- **GIVEN** a session whose status reports that analysis is running
+- **WHEN** the analysis completes and an agent run ends
+- **THEN** the `openlore` status reports the new readiness
+
+#### Scenario: Headless sessions get no status
+
+- **GIVEN** a Pi session in print or JSON mode
+- **WHEN** the session starts and an agent run ends
+- **THEN** the extension does not set any status
+
+#### Scenario: Shutdown clears the status
+
+- **GIVEN** a session with an `openlore` status
+- **WHEN** the session shuts down
+- **THEN** the extension clears the `openlore` status
+
+#### Scenario: Daemon resolution finishes after shutdown
+
+- **GIVEN** a session that shuts down while its daemon warmup is still pending
+- **WHEN** the daemon resolution finishes
+- **THEN** the extension leaves the status cleared and does not restart keepalive
+
+#### Scenario: A failing status read does not break the turn
+
+- **GIVEN** a health read that throws
+- **WHEN** the extension updates its status after an agent run
+- **THEN** the agent run completes normally, and the status reports that readiness is unknown
+
+### Requirement: StandingSurfaceCostIsMeasuredAndBudgeted
+
+The standing context cost of each tool preset — the token cost of the exact served `tools/list`
+result a client loads at session start, before any tool is called — SHALL be measured
+deterministically and offline, with no model call and no network request. The measurement SHALL use
+a stated, version-pinned tokenizer approximation, so that the same registry yields the same number.
+
+Each preset SHALL declare a standing-cost budget in the same source-declared form as the preset
+itself. Continuous integration SHALL fail when a preset's measured standing cost exceeds its
+declared budget. Raising a budget SHALL be an explicit, reviewed edit accompanied by its
+justification; the budget SHALL NOT be raised as an incidental consequence of the change that
+exceeded it.
+
+The measured standing cost of each preset SHALL be published, and a documentation guard SHALL fail
+when a published figure does not equal the measured one. A published standing-cost figure SHALL NOT
+be an estimate stated as a measurement.
+
+#### Scenario: A description edit that inflates the surface fails the build
+
+- **GIVEN** a preset at or near its declared standing-cost budget
+- **WHEN** a tool description or input schema is enlarged so the preset exceeds that budget
+- **THEN** continuous integration fails
+- **AND** the failure names the preset, its measured cost, and its budget
+
+#### Scenario: The measurement is a property of the registry
+
+- **GIVEN** an unchanged tool registry
+- **WHEN** the standing cost is measured repeatedly
+- **THEN** the same number is produced each time, with no network access
+
+#### Scenario: Raising a budget is deliberate
+
+- **GIVEN** a change that raises a preset's declared budget
+- **WHEN** it is reviewed
+- **THEN** the justification for the new budget is present in the same change
+- **AND** the budget was not adjusted merely to accommodate the code that exceeded it
+
+#### Scenario: The published figure matches the measured one
+
+- **GIVEN** documentation stating a preset's standing context cost
+- **WHEN** the documentation guard runs
+- **THEN** the published figure equals the measured figure
+- **AND** a stale published figure fails the guard
+
+### Requirement: BothDeliveryFacesAreFirstClassAndReachTheSameConclusion
+
+The command-line surface and the tool surface SHALL both be supported first-class delivery paths
+for structural context, and the documentation SHALL state the trade-off between them: the tool
+surface lets a model decide when to retrieve mid-conversation at a standing context cost, and the
+command-line surface costs nothing until it is invoked. Neither SHALL be documented as deprecated
+in favour of the other.
+
+For every conclusion capability exposed on both faces, their common input projection SHALL yield
+the same successful semantic conclusion before transport serialization, including its disclosed
+boundaries, semantic truncation receipts, and staleness signals. The two faces SHALL use one
+dispatch implementation, not two implementations that agree by convention. Protocol-specific
+error envelopes and MCP's transport byte cap are not semantic conclusions and MAY differ. A guard
+SHALL enumerate paired and face-only capabilities, declare face-only input controls, and fail when
+the shared dispatch inputs or semantic conclusion diverge.
+
+#### Scenario: The two faces agree
+
+- **GIVEN** a conclusion capability available on both the command-line and the tool surface
+- **WHEN** the same common inputs produce a successful result on each
+- **THEN** the pre-transport conclusions are identical, including semantic boundaries and staleness signals
+
+#### Scenario: An unpaired capability is declared, not silent
+
+- **GIVEN** a registered conclusion capability present on one face and absent from the other
+- **WHEN** the parity guard runs
+- **THEN** the build fails unless the asymmetry is declared with its reason
+
+#### Scenario: The zero-standing-cost path is documented as a choice
+
+- **GIVEN** a user deciding how to ground an agent
+- **WHEN** they read the delivery documentation
+- **THEN** it states when the command-line path is preferable and when the tool surface is
+- **AND** neither is presented as superseding the other
+
+### Requirement: DefaultSurfaceDecisionsRideTheBenchmarkProtocol
+
+Any change to the composition of the default MCP tool surface (the preset wired by a bare
+`openlore mcp` / `openlore install`) SHALL be gated by the checked-in benchmark protocol: a
+decision rule pre-registered before any measured run, evaluation on a distractor-aware task
+corpus across both repo tiers and at least two models, and a results artifact checked in with the
+change and cited by the governing ADR. Scoring SHALL be deterministic — independent oracles and
+post-hoc trajectory metrics computed from logged runs — with no LLM-as-judge in any scoring path.
+A default-surface change without a conforming benchmark run SHALL NOT be merged on assertion.
+
+#### Scenario: A proposed default-surface widening must present a conforming run
+
+- **GIVEN** a change proposing to add a tool to the default preset
+- **WHEN** the change is reviewed
+- **THEN** it carries a results artifact from the protocol (pre-registered rule, distractor-aware
+  corpus, both tiers, two models) and the ADR cites that run
+
+#### Scenario: The decision rule cannot be tuned after the results
+
+- **GIVEN** a benchmark run whose results narrowly miss the pre-registered rule
+- **WHEN** the outcome is evaluated
+- **THEN** the verdict is HOLD under the pre-registered rule
+- **AND** relaxing the rule requires a new pre-registration and a fresh run, stated in the change
+
+#### Scenario: Selection accuracy is measured against distractors
+
+- **GIVEN** a task whose corpus entry declares an expected tool and required distractor tools
+- **WHEN** the selection benchmark runs against a surface missing a declared distractor
+- **THEN** the run reports the absent distractor rather than silently scoring the task
+
+### Requirement: RemediationFirstGovernanceFindings
+
+A governance finding MAY carry an optional `remediation`: a source-declared, deterministic,
+per-code template registered alongside the code's default class and description, instantiated
+with the finding's `subject`. Remediation text SHALL be a static template with subject
+interpolation — no LLM, no inference — and a code without a declared template SHALL render
+exactly as today: a remediation is never invented. Every finding renderer (agent-hook, git hook,
+review output) SHALL print the remediation first when present, so the message tells the consuming
+agent what to do, not only what is wrong.
+
+#### Scenario: A registered template yields an actionable finding
+
+- **GIVEN** a finding code whose registry entry declares the template
+  "Layer violation: {subject}; route through the declared interface layer"
+- **WHEN** a finding with subject `billing → db` fires
+- **THEN** the finding carries the instantiated remediation and renderers print it before the
+  descriptive message
+
+#### Scenario: No template means no invented advice
+
+- **GIVEN** a finding code with no declared remediation template
+- **WHEN** a finding with that code fires
+- **THEN** the finding carries no `remediation` field and renders exactly as before this change
+
+#### Scenario: Remediation is deterministic
+
+- **GIVEN** the same finding fired twice on the same subject
+- **WHEN** the remediation is instantiated
+- **THEN** the two remediation strings are byte-identical
+
+### Requirement: NoFalseCoverage
+
+A retrieval-backed conclusion SHALL NOT be shaped like an answered question when its results rest on
+evidence too weak to answer it. Every such conclusion SHALL carry a coverage verdict derived from the
+match evidence already attached to its results: `covered`, `weak`, `uncovered`, or `partial`. A conclusion whose
+verdict is `uncovered` SHALL NOT return a ranked list of results; it SHALL return the reason and the
+remedy. A conclusion whose verdict is `weak` MAY return results, and SHALL state that every result
+rests on low-tier evidence.
+
+The verdict SHALL be computed from the existing evidence tiers, with no relevance threshold, no new
+score, and no LLM. This is the coverage counterpart to `NoFalseCompleteness`: a caller can always
+tell "this is what you asked for" from "this is the closest thing I hold."
+
+#### Scenario: An uncovered question returns no ranked list
+
+- **GIVEN** a query whose every candidate result matches only on incidental, low-tier evidence
+- **WHEN** a retrieval-backed conclusion is produced
+- **THEN** the verdict is `uncovered`, no ranked results are returned, and the response names why
+  and what would answer it
+
+#### Scenario: Weak coverage is stated, not hidden
+
+- **GIVEN** a query whose results all rest on low-tier evidence but are not noise
+- **WHEN** the conclusion is produced
+- **THEN** the verdict is `weak` and the response states that every result rests on low-tier evidence
+
+#### Scenario: A covered question is unchanged
+
+- **GIVEN** a query with at least one result matching on a strong field
+- **WHEN** the conclusion is produced
+- **THEN** the verdict is `covered` and the result set is the same as before this requirement
+
+#### Scenario: A partial verdict names material the retrieval could not read
+
+- **GIVEN** a repository where some material in scope was unparseable, excluded by a size cap,
+  served from an index that cannot be vouched for, or whose readability record is itself unreadable
+- **WHEN** a retrieval-backed conclusion is produced
+- **THEN** the verdict is `partial`, never `covered` and never `uncovered`, and the conclusion names
+  the cause and carries the verdict the evidence alone would have produced as `evidenceVerdict`
+
+#### Scenario: A receipt never names evidence its field does not contain
+
+- **GIVEN** a result whose match evidence names a field and the terms that matched
+- **WHEN** the receipt is read
+- **THEN** every named term occurs in the named field's own text, so a hit on the corpus's language
+  marker is attributed to `language` and not to a path that contains no such token
+
+#### Scenario: A bounded page discloses its bound
+
+- **GIVEN** a retrieval request whose `limit` exceeds the per-call maximum, or whose matches reach
+  the served limit
+- **WHEN** the conclusion is produced
+- **THEN** it carries the returned count, the matched count, the requested and served limits, a
+  receipt for any clamp, and whether matches may exist beyond the page — never a silent cut
+
+#### Scenario: The verdict is derived, not tuned
+
+- **GIVEN** two runs of the same query against the same index
+- **WHEN** the verdict is computed
+- **THEN** both produce the identical verdict, from the evidence tiers alone, with no configurable
+  relevance threshold involved
+
+### Requirement: UnservedQuestionKindsAreNamed
+
+A conclusion whose coverage verdict is `weak` or `uncovered` SHALL name the kind of question it could
+not serve, from a closed vocabulary: `where-is`, `who-calls`, `what-gates`, `what-order`,
+`is-it-tested`, `why-decided`. When another shipped tool answers that kind, the response SHALL name
+that tool. When no shipped tool answers it, the response SHALL say so plainly rather than offering a
+substitute.
+
+#### Scenario: A structural question is routed to the tool that answers it
+
+- **GIVEN** an uncovered query asking which functions call a symbol
+- **WHEN** the conclusion is produced
+- **THEN** the question kind `who-calls` is named together with the tool that answers it
+
+#### Scenario: An unserved kind is admitted
+
+- **GIVEN** an uncovered query asking what makes a piece of interface appear
+- **WHEN** the conclusion is produced
+- **THEN** the question kind `what-gates` is named and the response states that no shipped tool
+  answers it, offering no substitute ranking
+
+#### Scenario: The vocabulary is closed
+
+- **GIVEN** any conclusion carrying a question-kind disclosure
+- **WHEN** the value is read
+- **THEN** it is one of the six defined kinds, and an unrecognized kind is a contract violation
+
+### Requirement: PiDaemonSpawnAuthorityIsOverridable
+
+The Pi extension SHALL support an explicit opt-out that makes it **discover and use** an existing
+daemon but never spawn one. The opt-out SHALL be reachable through the extension's normal
+configuration surface — an environment variable and a configuration key — and SHALL apply to the
+extension's default daemon-acquisition path, not only to an internal seam a caller can override.
+
+Spawning is the correct default when nothing else manages a daemon. When a supervising host already
+runs one daemon per working tree — with its own restart bound, retained diagnostics, and a handle
+released at shutdown — an extension-initiated spawn produces a second, unsupervised process that can
+outlive the session and silently defeats the host's stop-retrying policy. With the opt-out set, the
+extension SHALL treat "no healthy daemon discovered" exactly as it treats a daemon connection
+failure today: a bounded, honest, retryable outcome that names the absent daemon as the cause, never
+a silent spawn and never a misleading remediation.
+
+#### Scenario: A supervised daemon is used, never duplicated
+
+- **GIVEN** a host that already supervises a healthy daemon for the working tree, with the spawn
+  opt-out set
+- **WHEN** the Pi extension needs the daemon for a tool call
+- **THEN** it discovers and uses the supervised daemon, and starts no process of its own
+
+#### Scenario: No daemon means an honest failure, not a spawn
+
+- **GIVEN** the spawn opt-out is set and no healthy daemon is discoverable for the working tree
+- **WHEN** the Pi extension needs the daemon
+- **THEN** it reports a bounded, retryable daemon-connection failure naming the absent daemon, and
+  no daemon process is launched
+
+#### Scenario: The default is unchanged
+
+- **GIVEN** the spawn opt-out is not set
+- **WHEN** the Pi extension finds no healthy daemon
+- **THEN** it launches one exactly as it does today, with its existing bounded failure handling
+
+### Requirement: DataDependentFollowupHints
+
+Conclusion tool responses SHALL carry at most two deterministic follow-up hints, emitted only
+when a rule in a closed, source-declared rule table matches fields already present in that
+response's payload. Each hint SHALL name the suggested tool and cite the triggering field and its
+value (a receipt, not advice). Rules SHALL reference existing classifier outputs and constants
+only — a rule SHALL NOT introduce a new threshold or re-test an existing one downstream of the
+classifier that computed it. The rule table SHALL be guarded in CI so that a rule naming an
+unregistered tool, on either side, fails the build. Hints SHALL be attached at dispatch, as a
+`followUp` array, and never to an error response. Hints are the
+data-dependent complement to the static NoRedundantConclusions sibling cross-references in tool
+descriptions; they are advisory payload content and SHALL never gate or block. Hint emission
+SHALL be deterministic: the same payload yields the same hints.
+
+#### Scenario: A hub search hit routes to impact analysis
+
+- **GIVEN** a `search_code` response whose top hit is classified a hub (`isHub: true`)
+- **WHEN** the response is returned
+- **THEN** it carries a hint naming `analyze_impact` and citing the hit's actual fan-in value as
+  the trigger
+
+#### Scenario: No matching data, no hint
+
+- **GIVEN** a `search_code` response whose hits are all low-fan-in utilities
+- **WHEN** the response is returned
+- **THEN** it carries no follow-up hints — hints never fire unconditionally
+
+#### Scenario: The hint cap holds under multiple matches
+
+- **GIVEN** a response whose fields satisfy three or more rules
+- **WHEN** hints are evaluated
+- **THEN** exactly two hints are emitted, selected by declared table order, deterministically
+
+#### Scenario: The table cannot drift open
+
+- **GIVEN** a new rule added to the table that names a tool not in the tool registry
+- **WHEN** the CI guard runs
+- **THEN** the build fails until the rule names a real tool and a real payload field
+
+### Requirement: MomentsAreQuietAndEveryFindingIsActionable
+
+A hook moment SHALL emit no finding unless the finding is new (not yet stated in the same harness
+session) and real (it carries proof: a file and line, a graph edge, or a receipt). Each emitted
+finding SHALL state its proof and exactly one action: `fix`, `decide`, or `raise`. The rule SHALL
+hold for every harness that runs the moments.
+
+#### Scenario: Nothing new prints no finding
+
+- **GIVEN** a session in which a finding was already stated
+- **WHEN** a later moment computes the same finding and nothing else
+- **THEN** the moment gives the agent no finding; the before-stop receipt for the user may list it once
+
+#### Scenario: An emitted finding has proof and an action
+
+- **GIVEN** an edit that adds a reference to a symbol that does not exist
+- **WHEN** the after-edit moment reports it
+- **THEN** the finding names the file and line and carries the action `fix`
+
+#### Scenario: The three actions are defined
+
+- **GIVEN** an emitted finding
+- **WHEN** its action is read
+- **THEN** `fix` means the agent repairs it, `decide` means the agent records a decision with a
+  link to the proof, and `raise` means the agent tells a human in its final message or
+  pull-request body
+
+#### Scenario: A finding without proof is dropped
+
+- **GIVEN** a check that returns a result with no file, edge, or receipt
+- **WHEN** the moment builds its receipt
+- **THEN** that result is not printed
+
+### Requirement: PluginToolSetIsFixedAndSmall
+
+The server SHALL define a `plugin` preset of at most 12 tools for the Claude Code plugin, and it
+SHALL contain `orient`, `blast_radius`, `verify_change`, `verify_claim` and `recall`. Every `plugin`
+tool except `verify_change` SHALL also be in the `substrate` preset, and the `plugin` preset SHALL
+NOT contain a spec-generation tool. The npm default SHALL stay the `substrate` preset with its
+current 15 members; `verify_change` is not added to it (owner decision, 2026-11-15: the benchmark
+run that would gate it is not done). Every tool outside the `plugin`
+preset SHALL stay registered under its current name and callable through the other presets, the
+full surface, and Pi. A CI test SHALL guard the set.
+
+#### Scenario: The plugin preset lists 11 tools
+
+- **WHEN** `openlore mcp --preset plugin --list-tools` runs
+- **THEN** it lists exactly `orient`, `search_code`, `get_subgraph`, `analyze_impact`, `find_path`,
+  `get_function_skeleton`, `suggest_insertion_points`, `recall`, `verify_claim`, `blast_radius`
+  and `verify_change`
+
+#### Scenario: The npm default is unchanged
+
+- **WHEN** `openlore mcp` starts with no preset
+- **THEN** the active surface is the `substrate` preset: its 15 tools from before this change
+
+#### Scenario: The plugin set is a subset of the default
+
+- **WHEN** the presets are compared
+- **THEN** every tool in `plugin` except `verify_change` is also in `substrate`
+- **AND** `prepare_spec_generation` and `prepare_spec_repair` are not in `plugin`
+
+#### Scenario: A hidden tool stays reachable
+
+- **GIVEN** a server started with `--preset plugin`
+- **WHEN** the client calls `certify_public_surface`
+- **THEN** the tool error names a preset that contains the tool and the rewire command
+- **AND** the same tool runs under `openlore mcp --preset full` and in Pi
+
+### Requirement: CertificatesAreEvidenceSourcesBehindMoments
+
+The before-stop moment SHALL be able to use `certify_public_surface`, `certify_service_contract`
+and `change_impact_certificate` as evidence sources, each under its current name, each only when
+its trigger holds, and each inside its own time limit and the moment's limits. A source that fails
+or passes its limit SHALL add nothing and SHALL NOT be reported as a clean result. No source SHALL
+run before an edit or after an edit.
+
+#### Scenario: Each source has one trigger
+
+- **GIVEN** the three evidence sources
+- **WHEN** the before-stop moment decides what to run
+- **THEN** `certify_public_surface` runs only when the session diff touches a TypeScript,
+  JavaScript or Python file, `certify_service_contract` only when it touches a service-contract
+  file, and `change_impact_certificate` only when a covering surface is declared in configuration
+
+#### Scenario: A public-API break is stated before stop
+
+- **GIVEN** a session diff that removes an exported TypeScript function with an indexed consumer
+- **WHEN** the before-stop moment runs
+- **THEN** the receipt carries the breaking finding, the consumer as proof, and an action
+
+#### Scenario: No trigger means no cost
+
+- **GIVEN** a session diff that touches only Markdown files and no declared surface
+- **WHEN** the before-stop moment runs
+- **THEN** none of the three sources runs
+
+#### Scenario: A slow source is silent
+
+- **GIVEN** a source that does not finish inside its time limit
+- **WHEN** the before-stop moment builds its receipt
+- **THEN** the receipt has no item from that source and does not claim the check passed
+
+### Requirement: ConfigurationAssistantIsAvailableThroughTheExistingHost
+
+The existing agent host SHALL provide a configuration-assistant workflow using shared local evidence
+and operations rather than a second OpenLore-owned LLM conversation. Pi and RPC hosts SHALL support
+an extension-only installation without a mandatory terminal or globally installed executable.
+Existing configure-wizard invocations SHALL remain compatible.
+
+#### Scenario: A Pi extension is the only installation
+- **GIVEN** OpenLore is installed as a Pi package and no global CLI is on PATH
+- **WHEN** the user invokes the assistant from Pi or an RPC host such as pi-outpost
+- **THEN** inspection, preview and authorized recovery are available through the installed package
+
+#### Scenario: An existing configure invocation is used
+- **GIVEN** a user invoking the existing bare configure command or wizard tool
+- **WHEN** the assistant feature is added
+- **THEN** the existing invocation retains its behavior rather than silently starting the new workflow
+
+#### Scenario: A host cannot display an interactive dialog
+- **GIVEN** a host that supports structured tool results but no interactive selection UI
+- **WHEN** the assistant needs a user decision or additional authority
+- **THEN** it returns a structured pending action or plan without hanging on a UI response
+
+### Requirement: ConfigurationAdaptersShareEvidenceAndAuthoritySemantics
+
+Pi, optional CLI and opt-in MCP adapters SHALL use the same inspection, policy, planning,
+publication, verification and rollback contracts. Each mutating action SHALL enforce trusted host
+authorization; an action string or plan received over the transport SHALL not grant that authority.
+An operational inspection SHALL NOT require or trigger structural index bootstrap first.
+
+#### Scenario: An MCP inspection sees a missing index
+- **GIVEN** an explicitly enabled configuration-management tool and no index
+- **WHEN** its inspect action is called
+- **THEN** it returns missing-index evidence without waiting for automatic analysis
+
+#### Scenario: Adapters receive the same stale plan
+- **GIVEN** equivalent host authority and a stale configuration plan
+- **WHEN** the plan is submitted through Pi, CLI or the enabled MCP management adapter
+- **THEN** each refuses publication with the same stale-plan meaning and unchanged project state
+
+### Requirement: ConfigurationAssistanceDoesNotInflateTheDefaultToolSurface
+
+The MCP configuration-management tool SHALL be opt-in and SHALL NOT be added to existing default
+structural presets by this change. It SHALL declare the applicable existing family, a conclusion
+output class and conservative mutation annotations, with incomplete evidence registered in the
+shared disclosure mechanism. Read-only action names SHALL not cause the whole management tool to
+be advertised as read-only when other actions mutate persistent or runtime state.
+
+#### Scenario: A normal structural session does not use configuration assistance
+- **GIVEN** an unchanged default MCP installation
+- **WHEN** its tool list is requested after this feature ships
+- **THEN** the management tool and assistant instructions do not add standing context to that session
+
+#### Scenario: An enabled tool can apply a plan
+- **GIVEN** a management tool exposing both inspection and mutation actions
+- **WHEN** its annotations are read
+- **THEN** they conservatively disclose mutation and individual actions still enforce authorization
 
 ## Technical Notes
 
+- **Implementation**: `bench/PROTOCOL.md`, `bench/corpora/default-surface.json`,
+  `bench/rules/adr-0023.json`, `bench/results/adr-0023-default-surface.json`, `bench/run.ts`,
+  `scripts/bench-preset-surface.ts`, `scripts/bench-preset-selection.ts`,
+  `scripts/bench-preset-completion.ts`, `src/bench/preset-protocol.ts`, and
+  `src/bench/preset-surface.ts`.
 - **Tension to manage:** description conciseness (token budget) vs. agent guidance ("USE THIS
   WHEN", preconditions). Resolve by leading with a tight summary, keeping triggers to one
   line, and moving long-form guidance to resources/README rather than deleting useful cues.
@@ -431,9 +1734,7 @@ everything" from "this is everything I could see."
   rejected (see `cli/spec.md` — server-side savings are ~2% and cost per-tool validation and
   discoverability). The high-leverage move is sending *fewer items* with exact, deterministic
   expansion handles, so omission is recoverable in one call rather than a fuzzy re-search. The
-  generic mechanism already exists in `progressive.ts`; the remaining work is wiring `tokenBudget`
-  through the high-volume list tools that do not yet accept it (today only `orient` and
-  `search_code` do).
+  generic mechanism is in `progressive.ts`.
 - **Trust is earned, not configured.** The external "Trust 50" is a no-data default; it rises
   only with real successful calls. The reliability, graceful-degradation, and smoke-validation
   requirements above are how OpenLore maximizes real-world success rate — the thing trust

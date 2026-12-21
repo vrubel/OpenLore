@@ -34,7 +34,8 @@
  * new one cannot be added quietly.
  */
 
-import { lstatSync, mkdirSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
+import { confinedMkdirSync } from '../../utils/path-confinement.js';
 import { dirname, join } from 'node:path';
 import { OPENLORE_DIR } from '../../constants.js';
 import {
@@ -157,6 +158,7 @@ function materializeUnderApprovedRoot(target: string): void {
   // What matters for the race is that every component is a real directory that
   // existed, or was created here, rather than a name resolved later by `mkdir -p`.
   const parts: string[] = [];
+  let ancestor: string | undefined;
   for (let cur = target; ; cur = dirname(cur)) {
     let st;
     try { st = lstatSync(cur); } catch { parts.unshift(cur); if (dirname(cur) === cur) break; continue; }
@@ -167,10 +169,12 @@ function materializeUnderApprovedRoot(target: string): void {
         `Root allowlist: "${cur}" became a symbolic link after it was approved; refusing to write through it.`,
       );
     }
+    ancestor = cur;
     break;                                     // deepest existing, non-link ancestor
   }
+  if (!ancestor) throw new Error('No existing ancestor of the approved write directory');
   for (const p of parts) {
-    try { mkdirSync(p); } catch { /* raced or exists — the lstat below decides */ }
+    try { confinedMkdirSync(ancestor, p); } catch { /* raced or exists — the lstat below decides */ }
     const st = lstatSync(p);
     if (st.isSymbolicLink() || !st.isDirectory()) {
       throw new Error(`Root allowlist: "${p}" is not a real directory; refusing to write through it.`);

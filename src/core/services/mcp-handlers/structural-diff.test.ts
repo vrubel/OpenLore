@@ -60,7 +60,7 @@ describe('handleStructuralDiff', () => {
     } as never);
   });
 
-  afterEach(() => rmSync(repo, { recursive: true, force: true }));
+  afterEach(() => rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   it('reports added, removed, and signature-changed functions', async () => {
     const r = await handleStructuralDiff({ directory: repo, baseRef: 'HEAD' }) as {
@@ -75,6 +75,70 @@ describe('handleStructuralDiff', () => {
     expect(alpha.before).toContain('a: string): number');
     expect(alpha.after).toContain('b: number');
     expect(r.summary.signatureChanges).toBe(1);
+  });
+
+  it('counts a symbol whose stored signature is cut, so its silence is not read as unchanged', async () => {
+    // Both sides of an over-long declaration are cut at the same offset, so they compare EQUAL
+    // and land in neither count. `review` then printed its affirmative "No structural changes
+    // detected." over a parameter removed past the cut.
+    const params = Array.from({ length: 90 }, (_, i) => `param${i}: string`).join(', ');
+    write(repo, 'src/big.ts', `export function big(${params}, lastParam: number): string { return ''; }\n`);
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'big', '--no-gpg-sign']);
+    write(repo, 'src/big.ts', `export function big(${params}): string { return ''; }\n`);
+    const r = await handleStructuralDiff({ directory: repo, baseRef: 'HEAD' }) as {
+      summary: Record<string, number>;
+    };
+    expect(r.summary.signatureChanges).toBe(0);
+    // `summary.signatureUnassessed` is a registered disclosure channel, so the dispatch boundary
+    // derives `complete: false` from it and names it — see `completeness-invariant.test.ts`.
+    expect(r.summary.signatureUnassessed).toBe(1);
+  });
+
+  // #807: a file that does not parse is named with its revision and cause, never silent.
+  it('names each file revision that did not parse, with the error lines', async () => {
+    write(repo, 'src/mod.ts', V2.replace('export function delta', '<<<<<<< HEAD\nexport function delta'));
+    const r = await handleStructuralDiff({ directory: repo, baseRef: 'HEAD' }) as {
+      parseFailures?: Array<{ file: string; revision: string; cause: string }>;
+      soundness: { caveats: string[] };
+    };
+    expect(r.parseFailures).toEqual([{ file: 'src/mod.ts', revision: 'head', cause: expect.stringMatching(/^syntax error at lines? \d/) }]);
+    expect(r.parseFailures![0].cause).toContain('3');
+    expect(r.soundness.caveats.some(c => c.includes('parseFailures'))).toBe(true);
+  });
+
+  it('reports no parseFailures when both revisions parse', async () => {
+    const r = await handleStructuralDiff({ directory: repo, baseRef: 'HEAD' }) as { parseFailures?: unknown };
+    expect(r.parseFailures).toBeUndefined();
+  });
+
+  it('applies a file scope before category limits and summary computation', async () => {
+    write(repo, 'src/unrelated.ts', 'export function before(): void {}\n');
+    git(repo, ['add', 'src/unrelated.ts']);
+    git(repo, ['commit', '-q', '-m', 'unrelated baseline', '--no-gpg-sign']);
+    write(repo, 'src/unrelated.ts', 'export function after(): void {}\n');
+
+    const r = await handleStructuralDiff({
+      directory: repo,
+      baseRef: 'HEAD',
+      files: ['src/mod.ts'],
+      maxResults: 1,
+    }) as { changedFiles: Array<{ path: string }>; summary: Record<string, number>; added: Array<{ name: string }> };
+
+    expect(r.changedFiles.map(file => file.path)).toEqual(['src/mod.ts']);
+    expect(r.summary.addedFunctions).toBe(2);
+    expect(r.added).toHaveLength(1);
+    expect(r.added.map(item => item.name)).not.toContain('after');
+  });
+
+  it('treats an explicit empty file scope as empty rather than repo-wide', async () => {
+    const r = await handleStructuralDiff({
+      directory: repo,
+      baseRef: 'HEAD',
+      files: [],
+    }) as { message: string; summary: Record<string, number> };
+
+    expect(r.message).toMatch(/No changed code files/);
+    expect(Object.values(r.summary).every(value => value === 0)).toBe(true);
   });
 
   it('lists stale callers of a signature-changed function from the canonical graph', async () => {
@@ -123,7 +187,7 @@ describe('handleStructuralDiff', () => {
       const r = await handleStructuralDiff({ directory: dir }) as { error: string };
       expect(r.error).toMatch(/git repository/i);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -132,6 +196,22 @@ describe('handleStructuralDiff', () => {
     const r = await handleStructuralDiff({ directory: repo, baseRef: 'HEAD' }) as { summary: Record<string, number>; message?: string };
     expect(r.summary.addedFunctions).toBe(0);
     expect(r.summary.removedFunctions).toBe(0);
+  });
+
+  // fix-git-derived-signal-honesty: a below-root directory is inside a real repo, so
+  // structural_diff must NOT refuse it as "Not a git repository"; instead it discloses
+  // the below-root boundary rather than returning a confident empty delta.
+  it('discloses the below-root boundary instead of refusing a real repository', async () => {
+    const pkg = join(repo, 'packages', 'foo');
+    write(pkg, 'lib.ts', 'export function q(): number { return 1; }\n');
+    git(repo, ['add', '.']); git(repo, ['commit', '-q', '-m', 'add pkg', '--no-gpg-sign']);
+    const r = await handleStructuralDiff({ directory: pkg, baseRef: 'HEAD' }) as {
+      error?: string; boundary?: { belowRepoRoot: boolean; prefix: string };
+    };
+    expect(r.error).not.toMatch(/Not a git repository/i);
+    expect(r.error).toMatch(/below the repository root/i);
+    expect(r.boundary).toMatchObject({ belowRepoRoot: true });
+    expect(r.boundary?.prefix).toBe('packages/foo/');
   });
 });
 
@@ -161,7 +241,7 @@ describe('handleStructuralDiff — stable-id matching', () => {
     vi.mocked(readCachedContext).mockResolvedValue(null as never);
   });
 
-  afterEach(() => rmSync(repo, { recursive: true, force: true }));
+  afterEach(() => rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
   it('reports a pure cross-file move as the same symbol, not remove+add', async () => {
     const r = await handleStructuralDiff({ directory: repo, baseRef: 'HEAD' }) as {
@@ -252,7 +332,7 @@ describe('handleStructuralDiff — stable-id matching', () => {
       // gone.ts's dup was genuinely deleted → reported removed.
       expect(r.removed.some(n => n.name === 'dup' && n.file === 'src/gone.ts')).toBe(true);
     } finally {
-      rmSync(repo2, { recursive: true, force: true });
+      rmSync(repo2, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

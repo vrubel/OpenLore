@@ -16,6 +16,8 @@ import {
   validateFullSpec,
   validateSpecsDirectory,
   createOpenSpecCompat,
+  spliceTopLevelBlock,
+  parseOpenSpecRequirements,
   type OpenSpecConfig,
   type OpenLoreMetadata,
 } from './openspec-compat.js';
@@ -49,6 +51,57 @@ function createMockSurvey(): ProjectSurveyResult {
 // ============================================================================
 // VALIDATOR TESTS
 // ============================================================================
+
+describe('parseOpenSpecRequirements', () => {
+  it('parses requirement prose, normative strength, and complete scenario blocks', () => {
+    const parsed = parseOpenSpecRequirements(`# Example\n\n## Requirements\n\n### Requirement: BoundedWork\n\n> Implementation: worker in \`src/worker.ts\`\n\nThe system SHALL finish within 200 ms.\n\n#### Scenario: Fast path\n- **GIVEN** cached input\n- **WHEN** work runs\n- **THEN** it finishes within 20 ms\n\n#### Scenario: Slow path\n- **GIVEN** uncached input\n- **WHEN** work runs\n- **THEN** it finishes within 200 ms\n`);
+
+    expect(parsed).toEqual([{
+      name: 'BoundedWork',
+      text: 'The system SHALL finish within 200 ms.',
+      scenarios: [
+        { name: 'Fast path', text: '- **GIVEN** cached input\n- **WHEN** work runs\n- **THEN** it finishes within 20 ms' },
+        { name: 'Slow path', text: '- **GIVEN** uncached input\n- **WHEN** work runs\n- **THEN** it finishes within 200 ms' },
+      ],
+      normativeKeyword: 'SHALL',
+      normativeRank: 3,
+      deltaKind: null,
+    }]);
+  });
+
+  it('uses the strongest keyword and accepts delta requirement headings', () => {
+    const [parsed] = parseOpenSpecRequirements(`## MODIFIED Requirements\n\n### Requirement: Mixed\n\nThe system MAY cache results but MUST preserve ordering.\n`);
+
+    expect(parsed.normativeKeyword).toBe('MUST');
+    expect(parsed.normativeRank).toBe(3);
+    expect(parsed.deltaKind).toBe('MODIFIED');
+  });
+
+  it('ignores requirement and scenario headings inside fenced examples', () => {
+    const parsed = parseOpenSpecRequirements(`## REMOVED Requirements\n\n### Requirement: Real\n\nThe system SHALL work.\n\n\`\`\`markdown\n### Requirement: Forged\n#### Scenario: Forged scenario\n\`\`\`\n\n#### Scenario: Real scenario\n- **GIVEN** input\n- **WHEN** work runs\n- **THEN** it works\n`);
+
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toMatchObject({
+      name: 'Real',
+      deltaKind: 'REMOVED',
+      scenarios: [{ name: 'Real scenario' }],
+    });
+  });
+
+  it('ignores HTML-comment headings and resets delta kind at a later section', () => {
+    const parsed = parseOpenSpecRequirements(`## REMOVED Requirements\n\n### Requirement: Removed\n\nThe system SHALL retire.\n\n<!--\n### Requirement: Hidden\n#### Scenario: Hidden\n-->\n\n## Migration Notes\n\n### Requirement: ExampleOnly\n\nThe system SHALL remain illustrative.\n`);
+
+    expect(parsed.map(({ name, deltaKind }) => ({ name, deltaKind }))).toEqual([
+      { name: 'Removed', deltaKind: 'REMOVED' },
+      { name: 'ExampleOnly', deltaKind: null },
+    ]);
+  });
+
+  it('does not let an HTML comment literal inside a fence mask later requirements', () => {
+    const parsed = parseOpenSpecRequirements(`## Requirements\n\n\`\`\`html\n<!--\n\`\`\`\n\n### Requirement: Real\n\nThe system SHALL work.\n`);
+    expect(parsed.map((requirement) => requirement.name)).toEqual(['Real']);
+  });
+});
 
 describe('OpenSpecValidator', () => {
   let validator: OpenSpecValidator;
@@ -516,6 +569,190 @@ describe('OpenSpecConfigManager', () => {
     });
   });
 
+  describe('config-key ownership (plugin model)', () => {
+    const metadata: OpenLoreMetadata = {
+      version: '2.0.0',
+      generatedAt: '2026-06-22T00:00:00Z',
+      domains: ['user'],
+      confidence: 0.9,
+    };
+
+    it('preserves a host-managed config byte-for-byte except the openlore key', async () => {
+      // A config.yaml created by OpenSpec: host-owned keys + a comment + nested block.
+      const hostConfig = [
+        '# Managed by OpenSpec — do not hand-edit above the openlore block',
+        'version: 1',
+        'profile: default',
+        'delivery: both',
+        'workflows:',
+        '  - propose',
+        '  - apply',
+        'featureFlags:',
+        '  experimental: true',
+        '',
+      ].join('\n');
+      await mkdir(join(tempDir, 'openspec'), { recursive: true });
+      await writeFile(join(tempDir, 'openspec', 'config.yaml'), hostConfig);
+
+      await manager.updateWithOpenLoreMetadata(metadata, {
+        techStack: 'TypeScript',
+        architecture: 'Layered',
+        domains: ['user'],
+        patterns: [],
+      });
+
+      const after = await readFile(join(tempDir, 'openspec', 'config.yaml'), 'utf-8');
+
+      // Every host-owned line survives verbatim — including the comment.
+      for (const line of hostConfig.split('\n').filter((l) => l.length > 0)) {
+        expect(after, `host line dropped/altered: ${line}`).toContain(line);
+      }
+      // openlore was added; context (host-owned) was NOT injected.
+      const parsed = await manager.readConfig();
+      expect(parsed?.['openlore']).toEqual(metadata);
+      expect(parsed?.context).toBeUndefined();
+      expect((parsed as Record<string, unknown>).schema).toBeUndefined();
+    });
+
+    it('does not introduce host-owned keys when the host created the config', async () => {
+      await mkdir(join(tempDir, 'openspec'), { recursive: true });
+      await writeFile(join(tempDir, 'openspec', 'config.yaml'), 'version: 1\nprofile: default\n');
+
+      await manager.updateWithOpenLoreMetadata(metadata);
+
+      const parsed = (await manager.readConfig()) as Record<string, unknown>;
+      // Only version, profile, openlore — OpenLore never added schema.
+      expect(Object.keys(parsed).sort()).toEqual(['openlore', 'profile', 'version']);
+    });
+
+    it('still seeds schema when creating a standalone config from scratch', async () => {
+      await manager.updateWithOpenLoreMetadata(metadata);
+      const parsed = await manager.readConfig();
+      expect(parsed?.schema).toBe('spec-driven');
+      expect(parsed?.['openlore']).toEqual(metadata);
+    });
+
+    it('preserves CRLF line endings in a host-managed config', async () => {
+      await mkdir(join(tempDir, 'openspec'), { recursive: true });
+      const crlf = 'version: 1\r\nprofile: default\r\n';
+      await writeFile(join(tempDir, 'openspec', 'config.yaml'), crlf);
+
+      await manager.updateWithOpenLoreMetadata(metadata);
+
+      const after = await readFile(join(tempDir, 'openspec', 'config.yaml'), 'utf-8');
+      expect(after).toContain('version: 1\r\n');
+      expect(after).toContain('profile: default\r\n');
+      expect(after).toContain('\r\nopenlore:\r\n'); // our block also uses the file's EOL
+      expect(/[^\r]\n/.test(after)).toBe(false); // every LF is part of a CRLF — no bare-LF intrusion
+    });
+
+    it('preserves inline-comment spacing and folded scalars byte-for-byte', async () => {
+      await mkdir(join(tempDir, 'openspec'), { recursive: true });
+      const host = 'version: 1  # pinned\nprofile: default\nnote: >\n  line one\n  line two\n';
+      await writeFile(join(tempDir, 'openspec', 'config.yaml'), host);
+
+      await manager.updateWithOpenLoreMetadata(metadata);
+
+      const after = await readFile(join(tempDir, 'openspec', 'config.yaml'), 'utf-8');
+      // The host region is untouched, byte for byte.
+      expect(after.startsWith(host)).toBe(true);
+      expect(after).toContain('version: 1  # pinned'); // two spaces NOT collapsed
+      expect(after).toContain('note: >\n  line one\n  line two'); // folded scalar NOT reflowed
+      expect(after).toContain('openlore:');
+    });
+
+    it('replaces (not duplicates) an existing openlore block, preserving host keys', async () => {
+      await mkdir(join(tempDir, 'openspec'), { recursive: true });
+      const host = 'version: 1\nopenlore:\n  version: old\n  domains: []\n  confidence: 0.1\nprofile: default\n';
+      await writeFile(join(tempDir, 'openspec', 'config.yaml'), host);
+
+      await manager.updateWithOpenLoreMetadata(metadata);
+
+      const after = await readFile(join(tempDir, 'openspec', 'config.yaml'), 'utf-8');
+      expect((after.match(/^openlore:/gm) ?? []).length).toBe(1); // exactly one block
+      expect(after).toContain('version: 2.0.0'); // new metadata.version
+      expect(after).not.toContain('version: old');
+      expect(after).toContain('profile: default'); // host key after the block survives
+      const parsed = await manager.readConfig();
+      expect(parsed?.['openlore']).toEqual(metadata);
+    });
+
+    it('replaces a hand-edited openlore block with an embedded blank line without corrupting the file', async () => {
+      await mkdir(join(tempDir, 'openspec'), { recursive: true });
+      // The old block has a blank line followed by more indented content — the
+      // case that previously orphaned the tail and wrote invalid YAML to disk.
+      const host = 'version: 1\nopenlore:\n  version: old\n\n  note: hand-edited\nprofile: prod\n';
+      await writeFile(join(tempDir, 'openspec', 'config.yaml'), host);
+
+      await manager.updateWithOpenLoreMetadata(metadata);
+
+      const after = await readFile(join(tempDir, 'openspec', 'config.yaml'), 'utf-8');
+      expect((after.match(/^openlore:/gm) ?? []).length).toBe(1); // exactly one block
+      expect(after).not.toContain('note: hand-edited'); // old body fully replaced
+      expect(after).not.toContain('version: old');
+      expect(after).toContain('profile: prod'); // host key after the block survives
+      // The result is valid YAML with host keys intact.
+      const parsed = (await manager.readConfig()) as Record<string, unknown>;
+      expect(parsed.openlore).toEqual(metadata);
+      expect(parsed.version).toBe(1);
+      expect(parsed.profile).toBe('prod');
+    });
+
+    it('refuses to overwrite a malformed host config (never clobbers)', async () => {
+      await mkdir(join(tempDir, 'openspec'), { recursive: true });
+      const malformed = 'version: : :\nprofile: [unterminated\n';
+      await writeFile(join(tempDir, 'openspec', 'config.yaml'), malformed);
+
+      await expect(manager.updateWithOpenLoreMetadata(metadata)).rejects.toThrow(/not valid YAML/);
+
+      // The malformed file is left exactly as it was.
+      const after = await readFile(join(tempDir, 'openspec', 'config.yaml'), 'utf-8');
+      expect(after).toBe(malformed);
+    });
+  });
+
+  describe('spliceTopLevelBlock', () => {
+    const block = 'openlore:\n  version: 1\n';
+
+    it('appends when the key is absent, leaving prior bytes intact', () => {
+      expect(spliceTopLevelBlock('version: 1\n', 'openlore', block, '\n')).toBe('version: 1\nopenlore:\n  version: 1\n');
+    });
+
+    it('adds a separator newline when the source lacks a trailing newline', () => {
+      expect(spliceTopLevelBlock('version: 1', 'openlore', block, '\n')).toBe('version: 1\nopenlore:\n  version: 1\n');
+    });
+
+    it('replaces an existing block in the middle, keeping following keys', () => {
+      const src = 'version: 1\nopenlore:\n  version: old\nprofile: x\n';
+      expect(spliceTopLevelBlock(src, 'openlore', block, '\n')).toBe('version: 1\nopenlore:\n  version: 1\nprofile: x\n');
+    });
+
+    it('honors a CRLF end-of-line', () => {
+      const out = spliceTopLevelBlock('version: 1\r\n', 'openlore', block, '\r\n');
+      expect(out).toBe('version: 1\r\nopenlore:\r\n  version: 1\r\n');
+    });
+
+    it('returns just the block for empty input', () => {
+      expect(spliceTopLevelBlock('', 'openlore', block, '\n')).toBe('openlore:\n  version: 1\n');
+    });
+
+    it('replaces a block with an embedded blank line without orphaning its tail', () => {
+      const src = 'version: 1\nopenlore:\n  a: 1\n\n  stale: 99\nprofile: x\n';
+      expect(spliceTopLevelBlock(src, 'openlore', block, '\n')).toBe('version: 1\nopenlore:\n  version: 1\nprofile: x\n');
+    });
+
+    it('preserves a trailing blank line that separates the block from the next key', () => {
+      const src = 'version: 1\nopenlore:\n  a: 1\n\nprofile: x\n';
+      expect(spliceTopLevelBlock(src, 'openlore', block, '\n')).toBe('version: 1\nopenlore:\n  version: 1\n\nprofile: x\n');
+    });
+
+    it('does not match a sibling key whose name only starts with the target', () => {
+      const src = 'openlore_meta: keep\nprofile: x\n';
+      // No top-level `openlore:` → append, leaving the sibling untouched.
+      expect(spliceTopLevelBlock(src, 'openlore', block, '\n')).toBe('openlore_meta: keep\nprofile: x\nopenlore:\n  version: 1\n');
+    });
+  });
+
   describe('getExistingDomains', () => {
     it('should return empty array when specs dir does not exist', async () => {
       const domains = await manager.getExistingDomains();
@@ -614,6 +851,10 @@ describe('normalizeDomainName', () => {
 
   it('should collapse multiple hyphens', () => {
     expect(normalizeDomainName('user--profile')).toBe('user-profile');
+  });
+
+  it('normalizes an adversarial hyphen run in linear time', () => {
+    expect(normalizeDomainName(`user${'-'.repeat(100_000)}profile`)).toBe('user-profile');
   });
 
   it('should remove special characters', () => {

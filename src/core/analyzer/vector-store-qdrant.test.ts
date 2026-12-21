@@ -232,3 +232,14 @@ describe('D16: a legacy Qdrant index (ru18 marker, no generation) is cached whil
     expect(fullScans()).toBe(2);
   });
 });
+
+it('finds a matching row beyond the first dense window in a filtered search', async () => {
+  const records = [
+    { id: 'one', text: 'nearest', language: 'JavaScript', vector: [1, 0] },
+    { id: 'two', text: 'other', language: 'TypeScript', vector: [0, 1] },
+  ];
+  await publishVectorIndex(dbPath(), 'functions', records, 'embed-model', null);
+  const { backend } = await openStoredVectorIndex(dbPath(), 'functions');
+  const hits = await backend.searchDense([1, 0], 1, null, row => row.language === 'TypeScript');
+  expect(hits.map(hit => hit.id)).toEqual(['two']);
+});

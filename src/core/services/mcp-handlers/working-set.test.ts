@@ -10,7 +10,7 @@
  * with synthetic orient-shaped inputs.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -47,7 +47,7 @@ afterEach(() => {
 function writeBinding(binding: SpecStoreConfig | undefined): void {
   mkdirSync(join(home, OPENLORE_DIR), { recursive: true });
   const config: Record<string, unknown> = {
-    version: '1.0.0', projectType: 'library', openspecPath: 'openspec',
+    version: '1.0.0', projectType: 'unknown', openspecPath: 'openspec',
     analysis: { maxFiles: 1000, includePatterns: [], excludePatterns: [] },
     generation: { model: 'x', domains: 'auto' },
     createdAt: new Date().toISOString(), lastRun: null,
@@ -139,9 +139,9 @@ describe('briefTargetFromOrient', () => {
     // flagged only via `verify`. Orphaned anchors NEVER appear here (orient routes
     // them to staleDecisions, which the handler deliberately does not consume).
     pendingDecisions: [
-      { id: 'd1', title: 'Use JWTs', status: 'approved', freshness: 'fresh' },
-      { id: 'd2', title: 'Old cache policy', status: 'approved', freshness: 'drifted' },
-      { id: 'd3', title: 'Verify me', status: 'draft', verify: true },
+      { id: 'd1', title: 'Use JWTs', status: 'approved', freshness: 'fresh', provenance: 'reviewed-corpus' },
+      { id: 'd2', title: 'Old cache policy', status: 'approved', freshness: 'drifted', provenance: 'reviewed-corpus' },
+      { id: 'd3', title: 'Verify me', status: 'draft', verify: true, provenance: 'local-unreviewed' },
     ],
   };
 
@@ -161,6 +161,9 @@ describe('briefTargetFromOrient', () => {
     const drifted = brief.anchoredIntent.filter(a => a.verdict === 'drifted');
     expect(current.map(a => a.id)).toEqual(['d1']);
     expect(drifted.map(a => a.id)).toEqual(['d2', 'd3']); // freshness:'drifted' AND verify:true
+    expect(brief.anchoredIntent.map(a => a.provenance)).toEqual([
+      'reviewed-corpus', 'reviewed-corpus', 'local-unreviewed',
+    ]);
   });
 
   // Spec: "orphaned intent SHALL be withheld." Orphaned anchors live in orient's
@@ -180,9 +183,9 @@ describe('briefTargetFromOrient', () => {
 // ── Pure: rank + budget ──────────────────────────────────────────────────────
 describe('rankAndBudget', () => {
   const items: WorkingSetItem[] = [
-    { target: 'web', name: 'low', filePath: 'a', score: 1, expand: 'x', callers: [], specDomains: [] },
-    { target: 'api', name: 'high', filePath: 'b', score: 9, expand: 'y', callers: [], specDomains: [] },
-    { target: 'api', name: 'mid', filePath: 'c', score: 5, expand: 'z', callers: [], specDomains: [] },
+    { target: 'web', provenance: 'source-derived', name: 'low', filePath: 'a', score: 1, expand: 'x', callers: [], specDomains: [] },
+    { target: 'api', provenance: 'source-derived', name: 'high', filePath: 'b', score: 9, expand: 'y', callers: [], specDomains: [] },
+    { target: 'api', provenance: 'source-derived', name: 'mid', filePath: 'c', score: 5, expand: 'z', callers: [], specDomains: [] },
   ];
 
   it('ranks by score descending and keeps all when budget is ample', () => {
@@ -200,9 +203,9 @@ describe('rankAndBudget', () => {
 
   it('is deterministic for equal scores (stable on target then name)', () => {
     const tie: WorkingSetItem[] = [
-      { target: 'b', name: 'q', filePath: 'p', score: 3, expand: 'e', callers: [], specDomains: [] },
-      { target: 'a', name: 'z', filePath: 'p', score: 3, expand: 'e', callers: [], specDomains: [] },
-      { target: 'a', name: 'a', filePath: 'p', score: 3, expand: 'e', callers: [], specDomains: [] },
+      { target: 'b', provenance: 'source-derived', name: 'q', filePath: 'p', score: 3, expand: 'e', callers: [], specDomains: [] },
+      { target: 'a', provenance: 'source-derived', name: 'z', filePath: 'p', score: 3, expand: 'e', callers: [], specDomains: [] },
+      { target: 'a', provenance: 'source-derived', name: 'a', filePath: 'p', score: 3, expand: 'e', callers: [], specDomains: [] },
     ];
     expect(rankAndBudget(tie, 100_000).kept.map(i => `${i.target}/${i.name}`))
       .toEqual(['a/a', 'a/z', 'b/q']);
@@ -213,8 +216,8 @@ describe('rankAndBudget', () => {
   // regardless of input order / engine sort stability.
   it('breaks score+target+name ties on filePath', () => {
     const fwd: WorkingSetItem[] = [
-      { target: 'api', name: 'init', filePath: 'b.ts', score: 5, expand: 'e', callers: [], specDomains: [] },
-      { target: 'api', name: 'init', filePath: 'a.ts', score: 5, expand: 'e', callers: [], specDomains: [] },
+      { target: 'api', provenance: 'source-derived', name: 'init', filePath: 'b.ts', score: 5, expand: 'e', callers: [], specDomains: [] },
+      { target: 'api', provenance: 'source-derived', name: 'init', filePath: 'a.ts', score: 5, expand: 'e', callers: [], specDomains: [] },
     ];
     const rev = [...fwd].reverse();
     expect(rankAndBudget(fwd, 100_000).kept.map(i => i.filePath)).toEqual(['a.ts', 'b.ts']);
@@ -281,6 +284,19 @@ describe('handleWorkingSetContext', () => {
     expect(() => assertConclusionShape('working_set_context', report)).not.toThrow();
   });
 
+  it('does not follow a proposal.md symlink out of the store', async () => {
+    const api = makeRepo('api', 'h');
+    addRepo(home, api, { name: 'api' });
+    const store = makeRepo('plans', null);
+    writeBinding({ name: 'plans', path: store, targets: ['api'] });
+    mkdirSync(join(store, 'openspec', 'changes', 'c1'), { recursive: true });
+    writeFileSync(join(scratch, 'key.pem'), '# KEY\n\n## Why\n\nPRIVATE KEY MATERIAL');
+    symlinkSync(join(scratch, 'key.pem'), join(store, 'openspec', 'changes', 'c1', 'proposal.md'));
+
+    const report = await handleWorkingSetContext(home, 'c1');
+    expect(JSON.stringify(report)).not.toContain('PRIVATE KEY MATERIAL');
+  });
+
   it('a resolved-but-unindexed target is reported as target-not-briefable, not briefed', async () => {
     const api = makeRepo('api', null); // dir exists, no index
     addRepo(home, api, { name: 'api' });
@@ -317,6 +333,34 @@ describe('handleWorkingSetContext', () => {
     expect(report.ready).toBe(false);
     expect(report.findings.some(f => f.code === 'no-briefable-targets')).toBe(true);
     expect(() => assertConclusionShape('working_set_context', report)).not.toThrow();
+  });
+
+  it("reads the change under the store's own openspecPath, and names that path when it is missing", async () => {
+    const api = makeRepo('api', null);
+    addRepo(home, api, { name: 'api' });
+    const store = makeRepo('plans', null);
+    writeBinding({ name: 'plans', path: store, targets: ['api'] });
+    mkdirSync(join(store, OPENLORE_DIR), { recursive: true });
+    writeFileSync(join(store, OPENLORE_DIR, OPENLORE_CONFIG_FILENAME), JSON.stringify({
+      version: '1.0.0', projectType: 'unknown', openspecPath: 'docs',
+      analysis: { maxFiles: 1000, includePatterns: [], excludePatterns: [] },
+      generation: { model: 'x', domains: 'auto' },
+      createdAt: new Date().toISOString(), lastRun: null,
+    }));
+    // A change at the default place is NOT this store's: its corpus is under docs/.
+    writeChange(store, 'feat-x', '# Wrong place\n\n## Why\n\nDefault layout.');
+    const changeDir = join(store, 'docs', 'changes', 'feat-y');
+    mkdirSync(join(changeDir, 'specs', 'api'), { recursive: true });
+    writeFileSync(join(changeDir, 'proposal.md'), '# Feat Y\n\n## Why\n\nMoved layout.');
+    writeFileSync(join(changeDir, 'specs', 'api', 'spec.md'), '# api delta\n');
+
+    const found = await handleWorkingSetContext(home, 'feat-y');
+    expect(found.change?.intent).toBe('Feat Y. Moved layout.');
+    expect(found.change?.declaredScope).toEqual(['api']);
+
+    const missing = await handleWorkingSetContext(home, 'feat-x');
+    const finding = missing.findings.find(f => f.code === 'change-not-found');
+    expect(finding?.remediation).toContain(join('docs', 'changes', 'feat-x', 'proposal.md'));
   });
 
   it('surfaces declared scope and an unsound binding as a warning while still reporting', async () => {

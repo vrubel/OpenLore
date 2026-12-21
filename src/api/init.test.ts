@@ -3,6 +3,9 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdtemp, mkdir, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { openloreInit } from './init.js';
 
 // ============================================================================
@@ -16,6 +19,7 @@ vi.mock('../core/services/project-detector.js', () => ({
 
 vi.mock('../core/services/config-manager.js', () => ({
   getDefaultConfig: vi.fn(),
+  readOpenLoreConfig: vi.fn(),
   writeOpenLoreConfig: vi.fn(),
   openloreConfigExists: vi.fn(),
   openspecDirExists: vi.fn(),
@@ -36,6 +40,7 @@ import {
 } from '../core/services/project-detector.js';
 import {
   getDefaultConfig,
+  readOpenLoreConfig,
   writeOpenLoreConfig,
   openloreConfigExists,
   openspecDirExists,
@@ -51,6 +56,7 @@ import {
 const mockDetectProjectType = vi.mocked(detectProjectType);
 const mockGetProjectTypeName = vi.mocked(getProjectTypeName);
 const mockGetDefaultConfig = vi.mocked(getDefaultConfig);
+const mockReadOpenLoreConfig = vi.mocked(readOpenLoreConfig);
 const mockWriteOpenLoreConfig = vi.mocked(writeOpenLoreConfig);
 const mockOpenLoreConfigExists = vi.mocked(openloreConfigExists);
 const mockOpenspecDirExists = vi.mocked(openspecDirExists);
@@ -64,7 +70,7 @@ const mockEnsureGitignored = vi.mocked(ensureGitignored);
 // SETUP
 // ============================================================================
 
-const ROOT = '/test/project';
+const ROOT = resolve('/test/project');
 const DEFAULT_CONFIG = { version: '1.0.0', openspecPath: './openspec' } as ReturnType<typeof getDefaultConfig>;
 
 beforeEach(() => {
@@ -72,6 +78,7 @@ beforeEach(() => {
   mockDetectProjectType.mockResolvedValue({ projectType: 'nodejs' } as Awaited<ReturnType<typeof detectProjectType>>);
   mockGetProjectTypeName.mockReturnValue('nodejs');
   mockGetDefaultConfig.mockReturnValue(DEFAULT_CONFIG);
+  mockReadOpenLoreConfig.mockResolvedValue(DEFAULT_CONFIG as Awaited<ReturnType<typeof readOpenLoreConfig>>);
   mockWriteOpenLoreConfig.mockResolvedValue(undefined);
   mockOpenLoreConfigExists.mockResolvedValue(false);
   mockOpenspecDirExists.mockResolvedValue(false);
@@ -88,14 +95,30 @@ beforeEach(() => {
 
 describe('openloreInit', () => {
   describe('happy path — new project', () => {
-    it('creates config and openspec structure', async () => {
+    it('normalizes a relative root before calling project services', async () => {
+      await openloreInit({ rootPath: 'relative-project' });
+
+      expect(mockDetectProjectType).toHaveBeenCalledWith(resolve('relative-project'));
+      expect(mockOpenLoreConfigExists).toHaveBeenCalledWith(resolve('relative-project'), undefined);
+    });
+
+    it('honors a custom configPath for exists, write, and result reporting', async () => {
+      const custom = 'config/openlore.json';
+      const result = await openloreInit({ rootPath: ROOT, configPath: custom });
+
+      expect(mockOpenLoreConfigExists).toHaveBeenCalledWith(ROOT, custom);
+      expect(mockWriteOpenLoreConfig).toHaveBeenCalledWith(ROOT, DEFAULT_CONFIG, custom);
+      expect(result.configPath).toBe(custom);
+    });
+
+    it('creates config and no spec folder', async () => {
       const result = await openloreInit({ rootPath: ROOT });
 
       expect(result.created).toBe(true);
       expect(result.projectType).toBe('nodejs');
       expect(result.configPath).toBe('.openlore/config.json');
       expect(mockWriteOpenLoreConfig).toHaveBeenCalledOnce();
-      expect(mockCreateOpenSpecStructure).toHaveBeenCalledOnce();
+      expect(mockCreateOpenSpecStructure).not.toHaveBeenCalled();
     });
 
     it('delegates .openlore/ gitignore handling to ensureGitignored (which creates the file when absent)', async () => {
@@ -103,7 +126,7 @@ describe('openloreInit', () => {
 
       // The create-or-append/skip decision lives in ensureGitignored (covered by its
       // own tests); init just delegates so a fresh `git init` repo always gets ignored.
-      expect(mockEnsureGitignored).toHaveBeenCalledWith(ROOT, '.openlore/', expect.any(String));
+      expect(mockEnsureGitignored).toHaveBeenCalledWith(ROOT, '.openlore/');
     });
 
     it('skips createOpenSpecStructure when openspec dir already exists', async () => {
@@ -123,6 +146,19 @@ describe('openloreInit', () => {
 
       expect(result.created).toBe(false);
       expect(mockWriteOpenLoreConfig).not.toHaveBeenCalled();
+    });
+
+    it('reports the configured openspecPath when an existing custom config is reused', async () => {
+      mockOpenLoreConfigExists.mockResolvedValue(true);
+      mockReadOpenLoreConfig.mockResolvedValue({
+        ...DEFAULT_CONFIG,
+        openspecPath: './docs',
+      } as Awaited<ReturnType<typeof readOpenLoreConfig>>);
+
+      const result = await openloreInit({ rootPath: ROOT, configPath: 'config/custom.json' });
+
+      expect(mockReadOpenLoreConfig).toHaveBeenCalledWith(ROOT, 'config/custom.json');
+      expect(result.openspecPath).toBe('./docs');
     });
 
     it('force=true re-creates config even if it exists', async () => {
@@ -146,6 +182,37 @@ describe('openloreInit', () => {
       await expect(
         openloreInit({ rootPath: ROOT, openspecPath: './openspec' })
       ).resolves.toBeDefined();
+    });
+
+    // skipIf(win32): the premise is a directory symlink, and creating one on Windows needs
+    // elevated privileges or Developer Mode — so on a stock runner this cannot build the
+    // situation it is about, and would assert against a plain directory instead. The
+    // confinement it guards is platform-independent and is exercised on Linux.
+    it.skipIf(process.platform === 'win32')('rejects an openspec symlink that resolves outside the project', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'openlore-init-root-'));
+      const outside = await mkdtemp(join(tmpdir(), 'openlore-init-outside-'));
+      try {
+        await mkdir(root, { recursive: true });
+        await symlink(outside, join(root, 'openspec'), 'dir');
+
+        await expect(openloreInit({ rootPath: root })).rejects.toThrow(/escape|outside/i);
+        expect(mockWriteOpenLoreConfig).not.toHaveBeenCalled();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+        await rm(outside, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('errors', () => {
+    it('wraps unexpected boundary failures with a typed error and original cause', async () => {
+      const cause = new Error('detector unavailable');
+      mockDetectProjectType.mockRejectedValue(cause);
+
+      await expect(openloreInit({ rootPath: ROOT })).rejects.toMatchObject({
+        code: 'pipeline-failed',
+        cause,
+      });
     });
   });
 

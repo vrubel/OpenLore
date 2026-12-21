@@ -15,7 +15,12 @@ import type {
   Scenario,
 } from './spec-pipeline.js';
 import type { DependencyGraphResult } from '../analyzer/dependency-graph.js';
-import type { MappingArtifact } from './mapping-generator.js';
+import {
+  formatSpecAnchor,
+  requirementAnchorKey,
+  type VerifiedRequirementAnchors,
+} from './spec-link-index.js';
+import { normalizeDomainName } from './openspec-compat.js';
 import { t } from '../../utils/i18n.js';
 
 // ============================================================================
@@ -95,7 +100,7 @@ export class OpenSpecFormatGenerator {
    * Generate all spec files from pipeline result.
    * Pass mappingArtifact to annotate each Requirement with `> Implementation: file:line`.
    */
-  generateSpecs(result: PipelineResult, mappingArtifact?: MappingArtifact): GeneratedSpec[] {
+  generateSpecs(result: PipelineResult, anchors?: VerifiedRequirementAnchors): GeneratedSpec[] {
     const specs: GeneratedSpec[] = [];
     const domains = this.groupByDomain(result);
 
@@ -104,7 +109,7 @@ export class OpenSpecFormatGenerator {
 
     // 2. Domain specs
     for (const domain of domains) {
-      specs.push(this.generateDomainSpec(domain, result.survey, mappingArtifact));
+      specs.push(this.generateDomainSpec(domain, result.survey, anchors));
     }
 
     // 3. Architecture spec
@@ -351,7 +356,7 @@ export class OpenSpecFormatGenerator {
   /**
    * Generate a domain spec
    */
-  private generateDomainSpec(domain: DomainGroup, _survey: ProjectSurveyResult, mappingArtifact?: MappingArtifact): GeneratedSpec {
+  private generateDomainSpec(domain: DomainGroup, _survey: ProjectSurveyResult, anchors?: VerifiedRequirementAnchors): GeneratedSpec {
     const lines: string[] = [];
     const now = new Date();
     const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -453,10 +458,10 @@ export class OpenSpecFormatGenerator {
         const reqName = this.formatRequirementName(operation.name);
         lines.push(`### Requirement: ${reqName}`);
         lines.push('');
-        this.emitImplementationHint(lines, reqName, domain.name, mappingArtifact);
         const opDesc = (operation.description ?? '').replace(/^\s*(shall|must|should|may)\s+/i, '');
         lines.push(t('spec.theSystemShall', { desc: opDesc.toLowerCase() }));
         lines.push('');
+        this.emitImplementationHint(lines, reqName, domain.name, anchors);
 
         // Operation scenarios
         for (const scenario of (operation.scenarios ?? [])) {
@@ -506,10 +511,10 @@ export class OpenSpecFormatGenerator {
           );
           lines.push(`### Requirement: ${reqName}`);
           lines.push('');
-          this.emitImplementationHint(lines, reqName, domain.name, mappingArtifact);
           const epPurpose = (endpoint.purpose ?? 'handle this endpoint').replace(/^\s*(shall|must|should|may)\s+/i, '');
           lines.push(t('spec.theSystemShall', { desc: epPurpose.toLowerCase() }));
           lines.push('');
+          this.emitImplementationHint(lines, reqName, domain.name, anchors);
           lines.push(`#### Scenario: ${reqName}Success`);
           lines.push(t('spec.endpointSuccessGiven'));
           lines.push(t('spec.endpointSuccessWhen', { method: endpoint.method, path: endpoint.path }));
@@ -520,9 +525,9 @@ export class OpenSpecFormatGenerator {
         const reqName = this.formatRequirementName(`${domain.name}Overview`);
         lines.push(`### Requirement: ${reqName}`);
         lines.push('');
-        this.emitImplementationHint(lines, reqName, domain.name, mappingArtifact);
         lines.push(t('spec.domainOverviewShall', { domain: domain.name }));
         lines.push('');
+        this.emitImplementationHint(lines, reqName, domain.name, anchors);
         lines.push(`#### Scenario: ${reqName}Works`);
         lines.push(t('spec.domainWorksGiven'));
         lines.push(t('spec.domainWorksWhen'));
@@ -560,10 +565,17 @@ export class OpenSpecFormatGenerator {
       lines.push(...depSection);
     }
 
+    // `domain.name` derives from the Stage-3 LLM `domain` field, which is fed raw
+    // repository content — an untrusted value. Route it through the same
+    // `normalizeDomainName` the writer already applies elsewhere (stale-dir cleanup,
+    // config metadata) so a traversal value like `../../../tmp/x` becomes a plain
+    // in-root directory segment and cannot redirect the write outside the project
+    // (GHSA-5j8x-q7q6-58j5). `.toLowerCase()` alone did not strip `/` or `..`.
+    const domainDir = normalizeDomainName(domain.name);
     return {
-      path: `openspec/specs/${domain.name.toLowerCase()}/spec.md`,
+      path: `openspec/specs/${domainDir}/spec.md`,
       content: lines.join('\n'),
-      domain: domain.name.toLowerCase(),
+      domain: domainDir,
       type: 'domain',
     };
   }
@@ -822,27 +834,28 @@ export class OpenSpecFormatGenerator {
   }
 
   /**
-   * Emit `> Implementation: \`file:line\`` after a Requirement header when a
-   * high-confidence mapping entry exists.  Mutates `lines` in-place.
+   * Emit the requirement-scoped implementation anchor the deterministic link
+   * index reads back: `- **Implementation**: \`name::path\`.
+   *
+   * Written BELOW the requirement's normative text, so a parser that recovers the description from
+   * the lines after the heading reads the `SHALL` sentence, not the anchor
+   * (change: ground-generated-specs-in-the-graph).
+   *
+   * Only anchors already VERIFIED against the graph are written — a proposal that
+   * resolved to zero or several symbols is absent from the map, and the
+   * requirement is written with no anchor rather than with a guess. Nothing here
+   * carries a confidence tier, because a written anchor is either exact or absent
+   * (change `harden-spec-workflow-lifecycle`).
    */
   private emitImplementationHint(
     lines: string[],
     reqName: string,
     domainName: string,
-    mappingArtifact?: MappingArtifact,
+    anchors?: VerifiedRequirementAnchors,
   ): void {
-    if (!mappingArtifact) return;
-    const normReq = reqName.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const match = mappingArtifact.mappings.find(m => {
-      const normM = m.requirement.toLowerCase().replace(/[^a-z0-9]/g, '');
-      return normM === normReq && m.domain.toLowerCase() === domainName.toLowerCase();
-    });
-    if (!match || match.functions.length === 0) return;
-    const best = [...match.functions].sort((a, b) => {
-      const order = { llm: 0, semantic: 1, heuristic: 2 };
-      return (order[a.confidence] ?? 3) - (order[b.confidence] ?? 3);
-    })[0];
-    lines.push(t('spec.implementationHint', { name: best.name, file: best.file, confidence: best.confidence }));
+    const anchor = anchors?.get(requirementAnchorKey(domainName, reqName));
+    if (!anchor) return;
+    lines.push(`- **Implementation**: \`${formatSpecAnchor(anchor)}\``);
     lines.push('');
   }
 

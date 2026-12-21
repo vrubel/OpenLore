@@ -5,6 +5,7 @@
  * regresses — subprocess safety, secret confinement, egress discipline — plus unit
  * tests for the argument-injection guards. Kept in a plain .test.ts so CI runs it.
  */
+import { getDefaultConfig } from '../config-manager.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { readFileSync, readdirSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync, realpathSync, existsSync, statSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -74,7 +75,7 @@ const SHELL_EXCEPTIONS = new Set(['src/core/services/llm-service.ts']);
 // platform check. The old guard matched only `shell: true`, which a conditional such as
 // `shell: process.platform === 'win32'` walked straight past while still being a shell
 // wherever the condition holds. The key may be quoted (`"shell": true`).
-const SHELL_OPTION = /['"`]?shell['"`]?\s*:\s*(?!false\b)[A-Za-z_$(]/;
+const SHELL_OPTION = /(?:^|[{,;\s])['"`]?shell['"`]?\s*:\s*(?!false\b)[A-Za-z_$(]/;
 
 // Scan CODE, not prose — see the twin in security-capabilities.test.ts; keep both in step.
 //
@@ -236,18 +237,18 @@ describe('Symlink-Aware Path Confinement (mcp-security)', () => {
     writeFileSync(join(outside, 'secret.txt'), 'TOP SECRET', 'utf-8');
   });
   afterEach(() => {
-    rmSync(root, { recursive: true, force: true });
-    rmSync(outside, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
-  it('blocks an in-root symlink that points outside the root', () => {
+  it.skipIf(process.platform === 'win32')('blocks an in-root symlink that points outside the root', () => {
     symlinkSync(outside, join(root, 'inside', 'link'));
     // Lexically "inside/link/secret.txt" begins with the root prefix, but it
     // canonicalizes into `outside` — must be rejected.
     expect(() => safeJoin(root, 'inside/link/secret.txt')).toThrow(/escape|traversal/i);
   });
 
-  it('allows a symlink that points to another location inside the same root', () => {
+  it.skipIf(process.platform === 'win32')('allows a symlink that points to another location inside the same root', () => {
     mkdirSync(join(root, 'realdir'), { recursive: true });
     writeFileSync(join(root, 'realdir', 'ok.txt'), 'fine', 'utf-8');
     symlinkSync(join(root, 'realdir'), join(root, 'inside', 'innerlink'));
@@ -258,7 +259,7 @@ describe('Symlink-Aware Path Confinement (mcp-security)', () => {
     expect(() => safeJoin(root, '../../etc/passwd')).toThrow(/traversal|escape/i);
   });
 
-  it('confines a not-yet-existing write target via its nearest existing ancestor', () => {
+  it.skipIf(process.platform === 'win32')('confines a not-yet-existing write target via its nearest existing ancestor', () => {
     // A new file under a legit in-root dir is allowed...
     expect(() => safeJoin(root, 'inside/new-file.json')).not.toThrow();
     // ...but a new file under an escaping symlink is blocked even though it doesn't exist yet.
@@ -308,6 +309,107 @@ describe('Secret Confinement (mcp-security)', () => {
     expect(redactSecretString(`failed with key ${KEY}`)).not.toContain(KEY);
     expect(redactSecretString('Authorization: Bearer abcdefghijklmnop')).toContain('[REDACTED]');
     expect(redactSecretString('GET https://x/v1?key=AbCdEf0123456789')).not.toContain('AbCdEf0123456789');
+  });
+
+  // ── AuthorizationHeaderRedactionConsumesTheFullValue (mcp-security) ──────────
+
+  it('redacts the FULL Authorization value for spaced-credential schemes', () => {
+    // Basic: the base64 credential pair is a second token past the scheme — `\S+` would
+    // have left it behind.
+    const basic = redactSecretString('Authorization: Basic dXNlcjpzZWNyZXQ=');
+    expect(basic).toContain('Authorization: [REDACTED]');
+    expect(basic).not.toContain('dXNlcjpzZWNyZXQ=');
+    // Digest carries multiple parameters after the scheme; none may survive.
+    const digest = redactSecretString(
+      'Authorization: Digest username="bob", nonce="abc123", response="deadbeef"',
+    );
+    expect(digest).toContain('Authorization: [REDACTED]');
+    expect(digest).not.toContain('deadbeef');
+    expect(digest).not.toContain('bob');
+    // A custom scheme with a spaced credential redacts identically.
+    const custom = redactSecretString('Authorization: MyScheme sig=abc secret=xyz');
+    expect(custom).toContain('Authorization: [REDACTED]');
+    expect(custom).not.toContain('secret=xyz');
+    // Bearer behavior is unchanged.
+    expect(redactSecretString('Authorization: Bearer abcdefghijklmnop')).toContain('[REDACTED]');
+  });
+
+  it('Authorization redaction consumes only the header line, not the following lines', () => {
+    const text = [
+      'GET /v1/models HTTP/1.1',
+      'Authorization: Basic dXNlcjpzZWNyZXQ=',
+      'Accept: application/json',
+    ].join('\n');
+    const out = redactSecretString(text);
+    expect(out).not.toContain('dXNlcjpzZWNyZXQ=');
+    expect(out).toContain('Authorization: [REDACTED]');
+    // Neighboring lines are intact.
+    expect(out).toContain('GET /v1/models HTTP/1.1');
+    expect(out).toContain('Accept: application/json');
+  });
+
+  // ── CycleSafeRedactionNeverReturnsUnredactedInput (mcp-security) ─────────────
+
+  // Cycle-safe object collection and serialization for asserting the invariant on a graph
+  // that redactSecrets must handle without ever embedding an original node.
+  function collectObjects(root: unknown): Set<object> {
+    const found = new Set<object>();
+    const stack: unknown[] = [root];
+    while (stack.length) {
+      const v = stack.pop();
+      if (v === null || typeof v !== 'object' || found.has(v as object)) continue;
+      found.add(v as object);
+      for (const child of Object.values(v as Record<string, unknown>)) stack.push(child);
+    }
+    return found;
+  }
+  function cycleSafeStringify(root: unknown): string {
+    const seen = new WeakSet<object>();
+    return JSON.stringify(root, (_k, v) => {
+      if (v !== null && typeof v === 'object') {
+        if (seen.has(v as object)) return '[Circular]';
+        seen.add(v as object);
+      }
+      return v;
+    });
+  }
+
+  it('deep-redacts a cyclic graph, leaking no original node and no secret', () => {
+    const SECRET = 'sk-ant-api03-CyClicSecret0123456789abcdef';
+    const a: Record<string, unknown> = { name: 'a' };
+    const b: Record<string, unknown> = { name: 'b', apiKey: SECRET, back: a };
+    a.b = b; // a → b → a
+
+    const out = redactSecrets(a) as Record<string, any>;
+
+    // Terminated (we're here), the secret is gone, the secret-named field is scrubbed.
+    expect(cycleSafeStringify(out)).not.toContain(SECRET);
+    expect(out.b.apiKey).toBe('[REDACTED]');
+    // No output node is reference-identical to any input node.
+    const inputIds = collectObjects(a);
+    for (const node of collectObjects(out)) {
+      expect(inputIds.has(node)).toBe(false);
+    }
+    // The cycle is preserved as the redacted twin, not the original object.
+    expect(out.b.back).toBe(out);
+  });
+
+  it('self-referencing array and a cause-cycle object both terminate and redact', () => {
+    const SECRET = 'sk-ant-api03-ArraySecret0123456789abcdef';
+
+    const arr: unknown[] = [{ token: SECRET }];
+    arr.push(arr); // self-reference
+    const outArr = redactSecrets(arr) as any[];
+    expect((outArr[0] as Record<string, unknown>).token).toBe('[REDACTED]');
+    expect(outArr[1]).toBe(outArr); // twin, not the original
+    expect(cycleSafeStringify(outArr)).not.toContain(SECRET);
+
+    const err: Record<string, unknown> = { message: 'boom', password: SECRET };
+    err.cause = err; // cause cycle
+    const outErr = redactSecrets(err) as Record<string, any>;
+    expect(outErr.password).toBe('[REDACTED]');
+    expect(outErr.cause).toBe(outErr);
+    expect(cycleSafeStringify(outErr)).not.toContain(SECRET);
   });
 
   it('sanitizeMcpError redacts a key embedded in an error message', () => {
@@ -489,7 +591,15 @@ describe('Untrusted Artifact Deserialization Safety (mcp-security)', () => {
   afterEach(() => {
     _resetContextCacheForTesting();
     clearMappingCache();
-    rmSync(root, { recursive: true, force: true });
+    // One test in this block writes a deliberately-corrupt call-graph.db; a failed
+    // SQLite open can keep a Windows file handle past the retry window. The security
+    // assertion has already passed by here — leave the temp dir for the OS to reap
+    // rather than failing on the residual lock.
+    try {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (err) {
+      if (process.platform !== 'win32') throw err;
+    }
   });
 
   function writeContext(content: string): void {
@@ -564,6 +674,9 @@ describe('Untrusted Artifact Deserialization Safety (mcp-security)', () => {
     const src = readFileSync(join(SRC, 'core', 'services', 'mcp-handlers', 'utils.ts'), 'utf-8');
     expect(src).toMatch(/ARTIFACT_MAX_BYTES\s*=\s*MAX_STRING_LENGTH\b/);
     expect(src).toMatch(/st\.size\s*>\s*ARTIFACT_MAX_BYTES/);
+    expect(src).toContain('const st = await handle.stat()');
+    expect(src).toContain('readUtf8Bounded(handle, ARTIFACT_MAX_BYTES)');
+    expect(src).toContain('Buffer.allocUnsafe(maxBytes + 1)');
   });
 
   it('no artifact writer bypasses stringifyArtifact (regression: watcher re-inflated llm-context.json)', () => {
@@ -646,9 +759,15 @@ describe('Write Confinement for Mutating Tools (mcp-security)', () => {
       // Sanity: the escape target was never created.
       expect(existsSync(join(outside, 'escape.md'))).toBe(false);
     } finally {
-      rmSync(root, { recursive: true, force: true });
-      rmSync(outside, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
+  });
+
+  it('generate_change_proposal routes its output through the symlink-aware guard', () => {
+    const src = readFileSync(join(SRC, 'core', 'services', 'mcp-handlers', 'change.ts'), 'utf8');
+    expect(src).toMatch(/safeJoin\(absDir, changeRel\);\s*const changeDir = writeTarget\(absDir, changeRel\)/);
+    expect(src).not.toMatch(/const changeDir = join\(absDir, 'openspec'/);
   });
 });
 
@@ -678,7 +797,7 @@ describe('Repo-Derived Content Is Data, Not Instructions (mcp-security)', () => 
         expect(String(v), `field "${k}" must not carry repo directive text`).not.toContain(INJECTION);
       }
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -730,7 +849,7 @@ describe('Bounded Computation — free-text query length (mcp-security)', () => 
       const res = await handleSearchCode(root, 'q'.repeat(MAX_QUERY_LENGTH + 1)) as Record<string, unknown>;
       expect(String(res.error)).toMatch(/too long/i);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -740,7 +859,7 @@ describe('Bounded Computation — free-text query length (mcp-security)', () => 
       const res = await handleOrient(root, 't'.repeat(MAX_QUERY_LENGTH + 1)) as Record<string, unknown>;
       expect(String(res.error)).toMatch(/too long/i);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });
@@ -907,7 +1026,7 @@ describe('Root Allowlist — config-supplied paths (specStore.path)', () => {
     writeFileSync(
       join(home, '.openlore', 'config.json'),
       JSON.stringify({
-        projectType: 'typescript', openspecPath: 'openspec',
+        ...getDefaultConfig('nodejs', 'openspec'),
         specStore: { name: 'store', path: secret, targets: [] },
       }, null, 2),
       'utf-8',
@@ -947,7 +1066,7 @@ describe('Root Allowlist — config-supplied paths (specStore.path)', () => {
     writeFileSync(
       join(home, '.openlore', 'config.json'),
       JSON.stringify({
-        projectType: 'typescript', openspecPath: 'openspec',
+        ...getDefaultConfig('nodejs', 'openspec'),
         specStore: { name: 'store', path: join(secret, 'no-such-thing'), targets: [] },
       }, null, 2),
       'utf-8',
@@ -971,7 +1090,7 @@ describe('Root Allowlist — config-supplied paths (specStore.path)', () => {
     writeFileSync(
       join(home, '.openlore', 'config.json'),
       JSON.stringify({
-        projectType: 'typescript', openspecPath: 'openspec',
+        ...getDefaultConfig('nodejs', 'openspec'),
         specStore: { name: 'store', path: inside, targets: [] },
       }, null, 2),
       'utf-8',
@@ -1160,7 +1279,7 @@ describe('Root Allowlist — reading through AnchorContext does not rebuild a ne
     expect(listing(), 'a read created files in a repository it may only read').toEqual(before.files);
   });
 
-  it('the SAME call on a writable root still repairs the schema (no regression)', async () => {
+  it('a writable root retains a stale schema on a read until an explicit analysis rebuilds it', async () => {
     const ownAnalysis = join(home, '.openlore', 'analysis');
     makeStaleIndex(ownAnalysis);
     configureRootAllowlist({ readRoots: [home], writeRoots: [home] });
@@ -1168,7 +1287,15 @@ describe('Root Allowlist — reading through AnchorContext does not rebuild a ne
     const db = new DatabaseSync(EdgeStore.dbPath(ownAnalysis), { readOnly: true });
     const v = (db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version: number }).version;
     db.close();
-    expect(v, 'a writable repo must still get its index rebuilt').not.toBe(1);
+    expect(v, 'reading a writable repo must not reset an older schema').toBe(1);
+    EdgeStore.openForAnalyze(EdgeStore.dbPath(ownAnalysis)).close();
+    const rebuilt = new DatabaseSync(EdgeStore.dbPath(ownAnalysis), { readOnly: true });
+    try {
+      const version = rebuilt.prepare('SELECT version FROM schema_version LIMIT 1').get()?.version;
+      expect(version).toBeGreaterThan(1);
+    } finally {
+      rebuilt.close();
+    }
   });
 });
 

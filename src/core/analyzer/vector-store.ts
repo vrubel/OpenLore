@@ -1,10 +1,14 @@
 /** Persisted backend selection for reads, environment selection for publication. */
-import { existsSync, mkdirSync, writeFileSync, readFileSync, createReadStream, createWriteStream, renameSync, openSync, readSync, closeSync, statSync, unlinkSync, rmSync } from 'node:fs';
-import { once } from 'node:events';
+import { existsSync, readFileSync, createReadStream, fstatSync, openSync, readSync, closeSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { connectIndexDb } from './lance-db.js';
+import {
+  assertDatabaseConfined, confinedMkdirSync, confinedOpen, confinedRenameSync, confinedRmSync,
+  confinedWriteFileSync, outputWriteRoot,
+} from '../../utils/path-confinement.js';
 import { assertPathAllowed } from '../services/mcp-handlers/root-allowlist.js';
 
 export interface VectorRecord extends Record<string, unknown> {
@@ -13,13 +17,17 @@ export interface VectorRecord extends Record<string, unknown> {
   vector: number[];
 }
 
+type DenseFilter = (row: Record<string, unknown>) => boolean;
+
 export interface VectorBackend {
   /** Полная перезапись хранилища (overwrite). */
   build(records: VectorRecord[]): Promise<void>;
   /** Все строки (id + поля payload + vector как number[]) — для BM25-корпуса и инкрементального кэша. */
   loadAll(): Promise<Record<string, unknown>[]>;
+  /** Optional batch reader for large local text tables. */
+  openReadTable?(): Promise<Pick<import('@lancedb/lancedb').Table, 'query' | 'countRows' | 'version'>>;
   /** Dense ANN: best-first, каждая строка несёт `_distance` (меньше = ближе). */
-  searchDense(queryVector: number[], limit: number): Promise<Record<string, unknown>[]>;
+  searchDense(queryVector: number[], limit: number, predicate?: string | null, accepts?: DenseFilter): Promise<Record<string, unknown>[]>;
   /** Построен ли индекс. Синхронно (маркер-папка). */
   exists(): boolean;
 }
@@ -33,7 +41,7 @@ const qdrantUrl = (): string | null => (process.env.QDRANT_URL ? process.env.QDR
  * ('@lancedb/lancedb')` падает 'Cannot find module apache-arrow' даже когда сам @lancedb на месте. Поэтому
  * LanceBackend выбираем ТОЛЬКО когда резолвится весь стек; иначе → FileBackend (BM25 без нативки и без arrow).
  */
-function hasLancedb(): boolean {
+export function hasLancedb(): boolean {
   try {
     const req = createRequire(import.meta.url);
     req.resolve('@lancedb/lancedb');
@@ -69,6 +77,7 @@ export interface IndexIdentity {
 interface Descriptor extends IndexIdentity {
   version: 1;
   generation: string;
+  keywordOnlyRows?: true;
   source_sha256: string;
   backend: BackendKind;
   count: number;
@@ -150,7 +159,19 @@ const legacyCollection = (db: string, table: IndexTable) =>
 const localTable = (d: Descriptor) => d.table + '_' + d.generation.replaceAll('-', '');
 const collection = (d: Descriptor) => 'openlore_' + localTable(d);
 
-function readSmall(path: string): string | null {
+// Keep the native table path for standalone indexes. A portable analysis, a
+// distributed store, and a slim installation publish immutable generations.
+// Once a descriptor exists the caller must never silently switch back to an
+// unrelated legacy table, even after a change in the environment.
+export function needsGeneration(db: string, table: IndexTable, basis: string | null): boolean {
+  return !!basis || !!qdrantUrl() || !hasLancedb() || usesStoredBackend(db, table);
+}
+
+export function usesStoredBackend(db: string, table: IndexTable): boolean {
+  return [descriptorPath(db, table), filePath(db, table), markerPath(db, table)].some(artifactPresent);
+}
+
+function readSmall(path: string, maxBytes = 8192): string | null {
   let fd: number;
   try {
     fd = openSync(assertPathAllowed(path, 'read'), 'r');
@@ -159,7 +180,7 @@ function readSmall(path: string): string | null {
     throw error;
   }
   try {
-    const data = Buffer.alloc(8193);
+    const data = Buffer.alloc(Math.min(maxBytes, fstatSync(fd).size) + 1);
     const n = readSync(fd, data, 0, data.length, 0);
     if (n === data.length) throw new IndexUnavailable('index-invalid', 'Search index metadata exceeds its size limit.');
     return data.toString('utf8', 0, n);
@@ -310,19 +331,23 @@ export async function openStoredVectorIndex(
 
 /** The analysis fingerprint is a separate anchor from each table's content basis. */
 export function publishedAnalysisFingerprint(outputDir: string): string | null {
-  const raw = readSmall(join(outputDir, 'fingerprint.json'));
+  const raw = readSmall(join(outputDir, 'fingerprint.json'), 1024 * 1024);
   if (raw === null) return null;
   const hash: unknown = JSON.parse(raw)?.hash;
   return typeof hash === 'string' && SHA256.test(hash) ? hash : null;
 }
 
+/** Canonical input for the descriptor digest, in ascending record-id order. */
+export function indexDigestRow(row: object): string {
+  const fields = Object.entries(row).filter(([key, value]) => key !== 'vector' && value !== undefined)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return JSON.stringify(fields) + '\n';
+}
+
 function sourceDigest(records: Record<string, unknown>[]): string {
   const source = createHash('sha256');
   for (const row of [...records].sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0)) {
-    const { vector: _vector, ...input } = row;
-    const fields = Object.entries(input).filter(([, value]) => value !== undefined)
-      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    source.update(JSON.stringify(fields) + '\n');
+    source.update(indexDigestRow(row));
   }
   return source.digest('hex');
 }
@@ -332,20 +357,29 @@ function discardLocalGeneration(db: string, descriptor: Descriptor): void {
   const table = localTable(descriptor);
   const path = descriptor.backend === 'file' ? filePath(db, table) : lancePath(db, table);
   try {
-    rmSync(path, { recursive: descriptor.backend === 'lance', force: true });
+    confinedRmSync(outputWriteRoot(db), path, { recursive: descriptor.backend === 'lance', force: true });
   } catch {
     // A stale local artifact is harmless after the descriptor has switched.
   }
 }
 
+/** A text table already flushed to disk in batches, before publication. */
+interface StagedTextTable { stagePath: string; count: number; sourceSha256: string }
+
 export async function publishVectorIndex(
-  db: string, table: IndexTable, records: VectorRecord[], model: string | null, analysisFingerprint: string | null,
+  db: string, table: IndexTable, input: VectorRecord[] | StagedTextTable, model: string | null, analysisFingerprint: string | null,
   emptyDimension = 0,
 ): Promise<void> {
   if (process.env.OPENLORE_PINNED_INDEX === '1') {
     throw new IndexUnavailable('index-invalid', 'A pinned index reader cannot publish search data.');
   }
   db = assertPathAllowed(db, 'write');
+  assertDatabaseConfined(db);
+  const staged = Array.isArray(input) ? null : input;
+  if (staged && (table !== 'text_lines' || staged.count < 1 || !SHA256.test(staged.sourceSha256))) {
+    throw new Error('Invalid staged text table');
+  }
+  let records = Array.isArray(input) ? input : [];
   // One record per id: Qdrant keeps one point per id, so the count and the source
   // digest must describe the set every backend stores. An exact repeat is stored
   // once; two different records with one id are a producer error, refused loudly
@@ -361,17 +395,25 @@ export async function publishVectorIndex(
   records = [...byId.values()];
   // A rename can temporarily remove the last function. Keep the vector schema
   // on the empty, local generation so the next addition uses the same model.
-  const dim = records.length ? records[0].vector?.length ?? 0 : emptyDimension;
+  const keywordOnlyRows = records.some(row => row.vector === null);
+  const dim = records.find(row => row.vector)?.vector.length ?? (keywordOnlyRows || !records.length ? emptyDimension : 0);
+  // Dense backends require a fixed width. No excluded text is passed to the embedder.
+  // Mark padding explicitly and remove it before cache reuse or dense ranking.
+  if (keywordOnlyRows && dim > 0) {
+    const padding = Array<number>(dim).fill(0);
+    records = records.map(row => ({ ...row, keywordOnly: row.vector === null, vector: row.vector ?? padding }));
+  }
   if (records.some(row => (row.vector?.length ?? 0) !== dim || row.vector?.some(value => !Number.isFinite(value)))) {
     throw new IndexUnavailable('embedding-mismatch', 'Cannot publish a search index with mixed or invalid vector dimensions.');
   }
-  const backend = selectBackendKind({
+  const backend = staged ? 'lance' : selectBackendKind({
     qdrantUrl: dim > 0 && records.length > 0 ? qdrantUrl() : null,
     hasLancedb: records.length > 0 && hasLancedb(),
   });
   const descriptor: Descriptor = {
-    version: 1, table, generation: randomUUID(), backend, count: records.length,
-    source_sha256: sourceDigest(records), model: dim > 0 ? model || null : null, dim,
+    version: 1, table, generation: randomUUID(), backend, count: staged?.count ?? records.length,
+    ...(keywordOnlyRows && dim > 0 ? { keywordOnlyRows: true } : {}),
+    source_sha256: staged?.sourceSha256 ?? sourceDigest(records), model: dim > 0 ? model || null : null, dim,
     analysis_fingerprint: analysisFingerprint, distance: dim > 0 ? 'Cosine' : null,
     // EmbeddingService truncates each input at 24,000 characters before either transport.
     embedding_input: dim > 0 ? 'text-24000-v1' : null,
@@ -385,7 +427,7 @@ export async function publishVectorIndex(
   }
   const target = descriptorPath(db, table);
   const tmp = target + '.' + descriptor.generation + '.tmp';
-  mkdirSync(db, { recursive: true });
+  confinedMkdirSync(outputWriteRoot(db), db, { recursive: true });
   let remote: QdrantBackend | null = null;
   try {
     if (backend === 'qdrant') {
@@ -394,11 +436,16 @@ export async function publishVectorIndex(
     } else {
       const storage = localTable(descriptor);
       const store = backend === 'file' ? new FileBackend(db, storage) : new LanceBackend(db, storage);
-      await store.build(records);
+      if (staged) {
+        assertDatabaseConfined(staged.stagePath);
+        confinedRenameSync(outputWriteRoot(dirname(db)), lancePath(staged.stagePath, table), lancePath(db, storage));
+      } else {
+        await store.build(records);
+      }
       await store.inspect(descriptor);
     }
-    writeFileSync(tmp, JSON.stringify(descriptor) + '\n', { flag: 'wx', flush: true });
-    renameSync(tmp, target);
+    confinedWriteFileSync(outputWriteRoot(db), tmp, JSON.stringify(descriptor) + '\n', { flag: 'wx', flush: true });
+    confinedRenameSync(outputWriteRoot(db), tmp, target);
   } catch (error) {
     discardLocalGeneration(db, descriptor);
     // This publication's own collection: its name is unique to the new generation,
@@ -408,9 +455,7 @@ export async function publishVectorIndex(
     if (remote) await remote.drop().catch(() => {});
     throw new IndexPublicationError(error);
   } finally {
-    try { unlinkSync(tmp); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    confinedRmSync(outputWriteRoot(db), tmp, { force: true });
   }
   if (previous) discardLocalGeneration(db, previous);
 }
@@ -430,12 +475,23 @@ function inspectRow(
   return dim;
 }
 
+function restoreKeywordRows(rows: Record<string, unknown>[], descriptor?: Descriptor | null): void {
+  if (!descriptor?.keywordOnlyRows) return;
+  for (const [i, row] of rows.entries()) {
+    // LanceDB returns Arrow proxies with a fixed schema.
+    const { keywordOnly, ...record } = row;
+    if (keywordOnly) record.vector = null;
+    rows[i] = record;
+  }
+}
+
 function checkRows(rows: Record<string, unknown>[], expected: Descriptor | undefined, kind: 'file' | 'lance'): void {
   if (!expected) return;
   if (rows.length !== expected.count) {
     throw new IndexUnavailable('index-invalid', 'The local search table is incomplete.', kind);
   }
   for (const row of rows) inspectRow(row, expected, kind);
+  restoreKeywordRows(rows, expected);
 }
 
 // ── LanceDB (standalone, поведение прежнее) ───────────────────────────────────────────────────────
@@ -447,22 +503,8 @@ function checkRows(rows: Record<string, unknown>[], expected: Descriptor | undef
 class LanceBackend implements VectorBackend {
   constructor(private dbPath: string, private tableName: string, private expected?: Descriptor) {}
 
-  /** Ленивая загрузка опционального lancedb. Нет пакета → громкая ошибка с указанием задать QDRANT_URL. */
-  private async lance(): Promise<typeof import('@lancedb/lancedb')> {
-    try {
-      return await import('@lancedb/lancedb');
-    } catch {
-      throw new Error(
-        'Семантический индекс запрошен, но локальный LanceDB (@lancedb/lancedb) не установлен. ' +
-        'Сборка PDLC идёт без него (single-installer, без 129-МБ нативного бинаря) — задайте QDRANT_URL ' +
-        '(внешний Qdrant) для семантического поиска, либо запускайте analyze без --embed (только BM25).',
-      );
-    }
-  }
-
   async build(records: VectorRecord[]): Promise<void> {
-    const { connect } = await this.lance();
-    const db = await connect(this.dbPath);
+    const db = await connectIndexDb(this.dbPath);
     // LanceDB не может вывести схему из пустого набора → createTable([]) бросает.
     // Пустой build = «индекс есть, строк нет» (напр. text-line по репозиторию без
     // индексируемых строк): сносим устаревшую таблицу, папка <dbPath> остаётся
@@ -471,31 +513,41 @@ class LanceBackend implements VectorBackend {
       try { await db.dropTable(this.tableName); } catch { /* таблицы не было */ }
       return;
     }
-    await db.createTable(this.tableName, records as unknown as Record<string, unknown>[], { mode: 'overwrite' });
+    const table = await db.createTable(this.tableName, records, { mode: 'overwrite' });
+    if (this.tableName.startsWith('functions_') && records[0]?.vector?.length) {
+      const { maybeBuildAnnIndex } = await import('./vector-index.js');
+      await maybeBuildAnnIndex(table, records.length);
+    }
+  }
+
+  async openReadTable() {
+    const db = await connectIndexDb(this.dbPath, 'read');
+    return db.openTable(this.tableName);
   }
 
   async loadAll(): Promise<Record<string, unknown>[]> {
-    const { connect } = await this.lance();
-    const db = await connect(this.dbPath);
-    const table = await db.openTable(this.tableName);
+    const table = await this.openReadTable();
     const rows = await table.query().toArray();
     for (const r of rows) if (r.vector) r.vector = Array.from(r.vector as ArrayLike<number>);
     checkRows(rows, this.expected, 'lance');
     return rows;
   }
 
-  async searchDense(queryVector: number[], limit: number): Promise<Record<string, unknown>[]> {
-    const { connect } = await this.lance();
-    const db = await connect(this.dbPath);
-    const table = await db.openTable(this.tableName);
-    return table.query().nearestTo(queryVector).limit(limit).toArray();
+  async searchDense(queryVector: number[], limit: number, predicate?: string | null): Promise<Record<string, unknown>[]> {
+    const table = await this.openReadTable();
+    const { ANN_EF_MIN, ANN_REFINE_FACTOR } = await import('./vector-index.js');
+    let query = table.query().nearestTo(queryVector).distanceType('cosine')
+      .ef(Math.max(ANN_EF_MIN, limit * ANN_REFINE_FACTOR)).refineFactor(ANN_REFINE_FACTOR);
+    if (this.expected?.keywordOnlyRows) {
+      predicate = predicate ? '(' + predicate + ') AND keywordOnly = false' : 'keywordOnly = false';
+    }
+    if (predicate) query = query.where(predicate);
+    return query.limit(limit).toArray();
   }
 
   async inspect(expected: { dim: number; count?: number } | null, signal?: AbortSignal): Promise<number> {
     signal?.throwIfAborted();
-    const { connect } = await this.lance();
-    const db = await connect(this.dbPath);
-    const table = await db.openTable(this.tableName);
+    const table = await this.openReadTable();
     if (expected?.count !== undefined && await table.countRows() !== expected.count) {
       throw new IndexUnavailable('index-invalid', 'The local LanceDB table has an unexpected record count.', 'lance');
     }
@@ -534,22 +586,29 @@ export class FileBackend implements VectorBackend {
    * одном шаге не собирается строка длиннее одной записи.
    */
   async build(records: VectorRecord[]): Promise<void> {
-    mkdirSync(this.dbPath, { recursive: true });   // папка vector-index/ → VectorIndex.exists() (проверка папки) истинно
+    const root = outputWriteRoot(this.dbPath);
+    confinedMkdirSync(root, this.dbPath, { recursive: true });   // папка vector-index/ → VectorIndex.exists() (проверка папки) истинно
     // tmp + rename: читатель никогда не видит наполовину переписанный корпус.
     const tmp = this.file + '.' + randomUUID() + '.tmp';
-    const out = createWriteStream(tmp, { encoding: 'utf8', flags: 'wx', flush: true });
+    const handle = await confinedOpen(root, tmp, 'wx');
     try {
-      for (const r of records) {
-        if (!out.write(JSON.stringify(r) + '\n')) await once(out, 'drain');
+      try {
+        let chunk = '';
+        for (const row of records) {
+          chunk += JSON.stringify(row) + '\n';
+          if (chunk.length >= 64 * 1024) {
+            await handle.writeFile(chunk);
+            chunk = '';
+          }
+        }
+        if (chunk) await handle.writeFile(chunk);
+        await handle.sync();
+      } finally {
+        await handle.close();
       }
-      out.end();
-      await once(out, 'close');
-      renameSync(tmp, this.file);
+      confinedRenameSync(root, tmp, this.file);
     } finally {
-      out.destroy();
-      try { unlinkSync(tmp); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
+      confinedRmSync(root, tmp, { force: true });
     }
   }
 
@@ -580,11 +639,13 @@ export class FileBackend implements VectorBackend {
     return rows;
   }
 
-  async searchDense(queryVector: number[], limit: number): Promise<Record<string, unknown>[]> {
+  async searchDense(
+    queryVector: number[], limit: number, _predicate?: string | null, accepts?: DenseFilter,
+  ): Promise<Record<string, unknown>[]> {
     const rows = await this.loadAll();
     const qn = Math.sqrt(queryVector.reduce((s, v) => s + v * v, 0)) || 1;
     // _distance = 1 − cosine (меньше = ближе, как у Lance/Qdrant); записи без вектора уходят в конец.
-    const scored = rows.map((r) => {
+    const scored = rows.filter(r => r.vector && (!accepts || accepts(r))).map((r) => {
       const v = (r.vector as number[]) || [];
       if (v.length === 0) return { r, _distance: 2 };
       let dot = 0, vv = 0;
@@ -763,7 +824,8 @@ class QdrantBackend implements VectorBackend {
         (this.proof && payload[PROOF_FIELD] !== this.proof)) {
       throw new IndexUnavailable('collection-binding-mismatch', 'Qdrant returned a record from an unexpected search generation.', 'qdrant');
     }
-    const { [PROOF_FIELD]: _proof, [RECORD_FIELD]: digest, ...row } = payload;
+    const { [RECORD_FIELD]: digest, ...row } = payload;
+    delete row[PROOF_FIELD];
     if (this.proof && digest !== sourceDigest([row])) {
       throw new IndexUnavailable('collection-binding-mismatch', 'Qdrant returned a search record with mismatched content.', 'qdrant');
     }
@@ -795,15 +857,27 @@ class QdrantBackend implements VectorBackend {
     if (this.descriptor && (out.length !== this.descriptor.count || sourceDigest(out) !== this.descriptor.source_sha256)) {
       throw new IndexUnavailable('collection-binding-mismatch', 'Qdrant returned an incomplete or mismatched search generation.', 'qdrant');
     }
+    restoreKeywordRows(out, this.descriptor);
     return out;
   }
 
-  async searchDense(queryVector: number[], limit: number): Promise<Record<string, unknown>[]> {
-    const results = await this.req('POST', '/points/search', { vector: queryVector, limit, with_payload: true });
-    if (!Array.isArray(results) || results.some(point => !Number.isFinite(point?.score))) {
-      throw new IndexUnavailable('index-invalid', 'Qdrant returned invalid search results.', 'qdrant');
+  async searchDense(
+    queryVector: number[], limit: number, _predicate?: string | null, accepts?: DenseFilter,
+  ): Promise<Record<string, unknown>[]> {
+    // A filtered result can lie outside the first window. Widen only while
+    // matches are missing, bounded by the collection verified on open.
+    const count = this.descriptor?.count ?? Number(this.pointsCount);
+    let window = limit;
+    for (;;) {
+      const results = await this.req('POST', '/points/search', { vector: queryVector, limit: window, with_payload: true });
+      if (!Array.isArray(results) || results.some(point => !Number.isFinite(point?.score))) {
+        throw new IndexUnavailable('index-invalid', 'Qdrant returned invalid search results.', 'qdrant');
+      }
+      const matches = results.map(point => ({ ...this.row(point), _distance: 1 - point.score }))
+        .filter((row: Record<string, unknown>) => !row.keywordOnly && (!accepts || accepts(row)));
+      if (matches.length >= limit || results.length < window || !(window < count) || !window) return matches.slice(0, limit);
+      window = Math.min(count, window * 2);
     }
-    return results.map(point => ({ ...this.row(point), _distance: 1 - point.score }));
   }
 
   exists(): boolean { return true; }

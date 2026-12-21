@@ -74,6 +74,36 @@ openlore drift --domains auth,user       # Check specific domains
 openlore drift --no-color                # Plain output for CI logs
 ```
 
+### Bootstrap the index from a shared bundle
+
+Turn per-run cold indexing into a validated import plus (at most) a rebuild: commit a `.olbundle`
+artifact and `openlore import` it at the top of the job. Because import validates against the checked-out
+commit, catches up a bounded clean-ancestor delta, and falls back to a rebuild when it cannot prove
+that path safe, so it is safe to run unconditionally.
+
+```bash
+if [ -f .openlore/index-bundle.olbundle ]; then
+  openlore import .openlore/index-bundle.olbundle   # validated import, or transparent rebuild
+else
+  openlore analyze
+fi
+```
+
+See [shareable-bundle.md](shareable-bundle.md#ci-bootstrap-recipe).
+
+### Shard a monorepo analysis
+
+After restoring or building one complete index, CI jobs may update only the packages they own:
+
+```bash
+openlore analyze --shard payments --shard shared-contracts
+```
+
+The command retains the whole graph and re-resolves cross-package callers. It does not publish a
+repository-wide freshness fingerprint or rebuild repository-wide artifacts from partial input.
+Inspect `.openlore/analysis/workspace-shards.json` for retained-shard freshness and any explicitly
+stale frontier. If no prior index exists, the command performs a disclosed full analysis instead.
+
 ### Deterministic vs. LLM-Enhanced
 
 | | Deterministic (Default) | LLM-Enhanced |
@@ -83,4 +113,3 @@ openlore drift --no-color                # Plain output for CI logs
 | **Commands** | `analyze`, `drift`, `init` | `generate`, `verify`, `drift --use-llm` |
 | **Reproducibility** | Identical every run | May vary |
 | **Best for** | CI, pre-commit hooks, quick checks | Initial generation, reducing false positives |
-

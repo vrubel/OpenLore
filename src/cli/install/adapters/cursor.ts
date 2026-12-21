@@ -4,7 +4,7 @@
  * and registers the OpenLore MCP server in `.cursor/mcp.json`.
  */
 
-import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { applyMarkdownBlock, uninstallMarkdownBlock, hasManagedBlock } from './markdown-block.js';
@@ -12,16 +12,32 @@ import { fingerprint } from '../block.js';
 import { mergeEntries, readMeta, removeManaged, isHandEdited } from '../json-managed.js';
 import { previewCreate, previewDiff } from '../diff.js';
 import type { Adapter, ApplyContext, ApplyResult, PlannedChange } from './types.js';
+import { LEAN_DEFAULT_PRESET } from '../../../constants.js';
+import { resolveOpenloreCommand } from '../../../utils/platform-command.js';
+import { confinedAtomicWriteFile, confinedMkdir, confinedUnlink, safeJoin } from '../../../utils/path-confinement.js';
+import { readRegularFile } from '../../../utils/regular-file.js';
 
 const RULES_FILE = '.cursorrules';
 const MDC_FILE = '.cursor/rules/openlore.mdc';
 const MCP_FILE = '.cursor/mcp.json';
 
-function mcpEntry(preset?: string): { command: string; args: string[] } {
-  return {
-    command: 'npx',
-    args: ['--yes', 'openlore', 'mcp', ...(preset ? ['--preset', preset] : [])],
-  };
+/**
+ * MCP server registration. Wires `openlore mcp --preset <name>`: the caller's
+ * preset when given, else the lean default surface (the benchmark-winning
+ * navigation core). The preset is always emitted explicitly so the wired surface
+ * is visible in the config and never relies on the bare-command default
+ * (change: default-to-lean-tool-surface).
+ */
+function mcpEntry(
+  preset: string | undefined,
+  platform: NodeJS.Platform,
+  runtime: ApplyContext['platformCommandRuntime'],
+): { command: string; args: string[] } {
+  return resolveOpenloreCommand(
+    ['mcp', '--preset', preset ?? LEAN_DEFAULT_PRESET],
+    platform,
+    runtime,
+  );
 }
 
 async function loadMdcTemplate(): Promise<string> {
@@ -53,35 +69,34 @@ export const cursorAdapter: Adapter = {
   name: 'cursor',
   isConnected: (root) => hasManagedBlock(root, RULES_FILE),
   async apply(ctx: ApplyContext): Promise<ApplyResult> {
+    const mdcPath = safeJoin(ctx.root, MDC_FILE);
+    const mcpPath = safeJoin(ctx.root, MCP_FILE);
     const rulesResult = await applyMarkdownBlock(ctx, {
       fileName: RULES_FILE,
       createIfMissing: true,
       blockBody: ctx.instructionTemplate,
     });
 
-    const mdcPath = join(ctx.root, MDC_FILE);
     const desired = await renderMdc(ctx.instructionTemplate);
-    let existing: string | null = null;
+    let existing: string | null;
     try {
       existing = await readFile(mdcPath, 'utf8');
     } catch {
       existing = null;
     }
 
-    if (existing === desired) {
-      rulesResult.changes.push({
-        path: mdcPath,
-        kind: 'noop',
-        summary: `${MDC_FILE}: already up to date`,
-      });
-      return rulesResult;
-    }
-
+    // The .mdc body is independent of --preset, so it is often unchanged on a
+    // re-install that only switches the tool preset. Earlier this short-circuited
+    // with `return`, which SKIPPED the .cursor/mcp.json registration below and
+    // froze the wired preset (a re-install with a new --preset was silently
+    // ignored). Record the .mdc outcome but always fall through to MCP wiring so a
+    // preset switch takes effect (change: default-to-lean-tool-surface).
+    const mdcUnchanged = existing === desired;
     const isOurs =
       existing === null ||
       /^openlore-fingerprint:/m.test(existing);
 
-    if (existing !== null && !isOurs && !ctx.force) {
+    if (!mdcUnchanged && existing !== null && !isOurs && !ctx.force) {
       rulesResult.changes.push({
         path: mdcPath,
         kind: 'noop',
@@ -92,27 +107,34 @@ export const cursorAdapter: Adapter = {
       return rulesResult;
     }
 
-    const change: PlannedChange = {
-      path: mdcPath,
-      kind: existing === null ? 'create' : 'update',
-      summary: existing === null ? `create ${MDC_FILE}` : `update ${MDC_FILE}`,
-      preview:
-        existing === null
-          ? previewCreate(mdcPath, desired)
-          : previewDiff(mdcPath, existing, desired),
-    };
-    if (!ctx.dryRun) {
-      await mkdir(dirname(mdcPath), { recursive: true });
-      await writeFile(mdcPath, desired, 'utf8');
+    if (mdcUnchanged) {
+      rulesResult.changes.push({
+        path: mdcPath,
+        kind: 'noop',
+        summary: `${MDC_FILE}: already up to date`,
+      });
+    } else {
+      const change: PlannedChange = {
+        path: mdcPath,
+        kind: existing === null ? 'create' : 'update',
+        summary: existing === null ? `create ${MDC_FILE}` : `update ${MDC_FILE}`,
+        preview:
+          existing === null
+            ? previewCreate(mdcPath, desired)
+            : previewDiff(mdcPath, existing, desired),
+      };
+      if (!ctx.dryRun) {
+        await confinedMkdir(ctx.root, dirname(mdcPath), { recursive: true });
+        await confinedAtomicWriteFile(ctx.root, mdcPath, desired, { preserveMode: true });
+      }
+      rulesResult.changes.push(change);
     }
-    rulesResult.changes.push(change);
 
     // MCP server registration via .cursor/mcp.json (standard Cursor path).
-    const mcpPath = join(ctx.root, MCP_FILE);
     let mcpExisting: Record<string, unknown> = {};
     let mcpHad = true;
     try {
-      const parsed = JSON.parse(await readFile(mcpPath, 'utf8'));
+      const parsed = JSON.parse(await readRegularFile(mcpPath));
       mcpExisting =
         parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           ? (parsed as Record<string, unknown>)
@@ -134,7 +156,7 @@ export const cursorAdapter: Adapter = {
       return rulesResult;
     }
     const { next: nextMcp, action: mcpAction } = mergeEntries(mcpExisting, [
-      { path: 'mcpServers.openlore', value: mcpEntry(ctx.preset) },
+      { path: 'mcpServers.openlore', value: mcpEntry(ctx.preset, ctx.platform, ctx.platformCommandRuntime) },
     ]);
     const beforeMcp = mcpHad ? JSON.stringify(mcpExisting, null, 2) + '\n' : '';
     const afterMcp = JSON.stringify(nextMcp, null, 2) + '\n';
@@ -153,19 +175,20 @@ export const cursorAdapter: Adapter = {
           : previewDiff(mcpPath, beforeMcp, afterMcp),
     });
     if (!ctx.dryRun && (mcpAction !== 'noop' || !mcpHad)) {
-      await mkdir(dirname(mcpPath), { recursive: true });
-      await writeFile(mcpPath, JSON.stringify(nextMcp, null, 2) + '\n', 'utf8');
+      await confinedMkdir(ctx.root, dirname(mcpPath), { recursive: true });
+      await confinedAtomicWriteFile(ctx.root, mcpPath, JSON.stringify(nextMcp, null, 2) + '\n', { preserveMode: true });
     }
     return rulesResult;
   },
 
   async uninstall(ctx: ApplyContext): Promise<ApplyResult> {
+    const mdcPath = safeJoin(ctx.root, MDC_FILE);
+    const mcpPath = safeJoin(ctx.root, MCP_FILE);
     const rules = await uninstallMarkdownBlock(ctx, RULES_FILE, true);
-    const mdcPath = join(ctx.root, MDC_FILE);
     try {
       const raw = await readFile(mdcPath, 'utf8');
       if (/^openlore-fingerprint:/m.test(raw)) {
-        if (!ctx.dryRun) await unlink(mdcPath);
+        if (!ctx.dryRun) await confinedUnlink(ctx.root, mdcPath);
         rules.changes.push({
           path: mdcPath,
           kind: 'delete',
@@ -177,21 +200,20 @@ export const cursorAdapter: Adapter = {
     }
 
     // Strip our MCP entry from .cursor/mcp.json.
-    const mcpPath = join(ctx.root, MCP_FILE);
     try {
-      const parsed = JSON.parse(await readFile(mcpPath, 'utf8')) as Record<string, unknown>;
+      const parsed = JSON.parse(await readRegularFile(mcpPath)) as Record<string, unknown>;
       const { next, removed } = removeManaged(parsed);
       if (removed) {
         const isEmpty = Object.keys(next).length === 0;
         if (isEmpty) {
-          if (!ctx.dryRun) await unlink(mcpPath);
+          if (!ctx.dryRun) await confinedUnlink(ctx.root, mcpPath);
           rules.changes.push({
             path: mcpPath,
             kind: 'delete',
             summary: `remove ${MCP_FILE} (was OpenLore-only)`,
           });
         } else {
-          if (!ctx.dryRun) await writeFile(mcpPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+          if (!ctx.dryRun) await confinedAtomicWriteFile(ctx.root, mcpPath, JSON.stringify(next, null, 2) + '\n', { preserveMode: true });
           rules.changes.push({
             path: mcpPath,
             kind: 'update',

@@ -5,35 +5,101 @@
  * trace_execution_path.
  */
 
-import { sep } from 'node:path';
-import { validateDirectory, readCachedContext } from './utils.js';
-import { resolveFederationScope, findCrossRepoConsumersBatch } from '../../federation/resolver.js';
+import { validateDirectory, readCachedContext, diagnoseIndexUnservable, notReadyResult, safeJoin } from './utils.js';
+import { resolveQualifiedSymbol } from './symbol-query.js';
+export { resolveQualifiedSymbol } from './symbol-query.js';
+import { readDependencyGraphOrPartial } from './artifact-cache.js';
+import { ImportExportParser, readsImportStatements } from '../../analyzer/import-parser.js';
+import { goModuleOfDir, isUnderGoModule, type GoFileFacts, type GoModule } from '../../analyzer/go-source.js';
+import { detectLanguage } from '../../analyzer/language-detection.js';
+import { readFileConfined } from '../../../utils/path-confinement.js';
+import { loadTraversalIndex } from './traversal.js';
+import { resolveFederationScope, findCrossRepoConsumersBatch, findCrossRepoClientCallers } from '../../federation/resolver.js';
+import { extractRoutesFromFile, normalizeUrl, type RouteDefinition, type RouteInventory } from '../../analyzer/http-route-parser.js';
 import type { CachedContext } from './utils.js';
-import { RISK_SCORE_FAN_IN_WEIGHT, RISK_SCORE_FAN_OUT_WEIGHT, RISK_SCORE_HUB_BONUS, RISK_SCORE_BLAST_RADIUS_WEIGHT, RISK_SCORE_LOW_THRESHOLD, RISK_SCORE_MEDIUM_THRESHOLD, GOD_FUNCTION_FAN_OUT_THRESHOLD, REFACTOR_SRP_FAN_OUT_THRESHOLD, LOW_RISK_MAX_FAN_IN, LOW_RISK_MAX_FAN_OUT, CRITICAL_HUBS_DEFAULT_MIN_FAN_IN, SUBGRAPH_DEFAULT_MAX_DEPTH, SUBGRAPH_MAX_DEPTH_LIMIT, CRITICALITY_FAN_IN_WEIGHT, CRITICALITY_FAN_OUT_WEIGHT, CRITICALITY_VIOLATION_BONUS, STABILITY_SCORE_CAN_REFACTOR, STABILITY_SCORE_STABILISE_FIRST, LOW_RISK_REFACTOR_CANDIDATES_DEFAULT_LIMIT, LEAF_FUNCTIONS_DEFAULT_LIMIT, HUB_HIGH_FAN_IN_THRESHOLD, HUB_HIGH_FAN_OUT_THRESHOLD, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH, TRACE_PATH_DEFAULT_MAX_DEPTH, TRACE_PATH_MAX_PATHS,  } from '../../../constants.js';
-import type { SerializedCallGraph, FunctionNode } from '../../analyzer/call-graph.js';
+import { basename, dirname, extname, posix, sep } from 'node:path';
+import {
+  RISK_SCORE_FAN_IN_WEIGHT,
+  RISK_SCORE_FAN_OUT_WEIGHT,
+  RISK_SCORE_HUB_BONUS,
+  RISK_SCORE_BLAST_RADIUS_WEIGHT,
+  RISK_SCORE_LOW_THRESHOLD,
+  RISK_SCORE_MEDIUM_THRESHOLD,
+  GOD_FUNCTION_FAN_OUT_THRESHOLD,
+  REFACTOR_SRP_FAN_OUT_THRESHOLD,
+  LOW_RISK_MAX_FAN_IN,
+  LOW_RISK_MAX_FAN_OUT,
+  CRITICAL_HUBS_DEFAULT_MIN_FAN_IN,
+  SUBGRAPH_DEFAULT_MAX_DEPTH,
+  SUBGRAPH_MAX_DEPTH_LIMIT,
+  CRITICALITY_FAN_IN_WEIGHT,
+  CRITICALITY_FAN_OUT_WEIGHT,
+  CRITICALITY_VIOLATION_BONUS,
+  STABILITY_SCORE_CAN_REFACTOR,
+  STABILITY_SCORE_STABILISE_FIRST,
+  LOW_RISK_REFACTOR_CANDIDATES_DEFAULT_LIMIT,
+  LEAF_FUNCTIONS_DEFAULT_LIMIT,
+  HUB_HIGH_FAN_IN_THRESHOLD,
+  HUB_HIGH_FAN_OUT_THRESHOLD,
+  SOURCE_SCAN_MAX_FILE_BYTES,
+  OPENLORE_ANALYSIS_SUBDIR,
+  ARTIFACT_ROUTE_INVENTORY,
+  ARTIFACT_DEPENDENCY_GRAPH,
+  TRACE_PATH_DEFAULT_MAX_DEPTH,
+  TRACE_PATH_MAX_PATHS,
+  TRACE_PATH_EXPANSION_BUDGET,
+} from '../../../constants.js';
+import type { SerializedCallGraph, FunctionNode, AmbiguousCallSite, CallEdge } from '../../analyzer/call-graph.js';
+import { EDGE_CONFIDENCE_VALUES, callerLabel, isModuleCaller } from '../../analyzer/call-graph-types.js';
 import { callDistance } from '../../analyzer/call-graph.js';
+import { recordPerfWork } from '../../analyzer/perf-counters.js';
 import type { DecisionNode } from '../../decisions/project.js';
+import { decisionContentProvenance } from '../served-content.js';
 import { isIacLanguage } from '../../analyzer/iac/types.js';
+import { isContractLanguage } from '../../analyzer/contract/types.js';
+import { isProjectedLanguage, isDeclarationEdgeKind } from '../../analyzer/projected-language.js';
 import { getFileGodFunctions, extractSubgraph } from '../../analyzer/subgraph-extractor.js';
 import { readOpenLoreConfig } from '../config-manager.js';
 import { openloreReadTarget } from '../write-target.js';
-import { IncompatibleDependencyPathError, parseDependencyGraph } from '../../analyzer/dependency-graph-io.js';
+import { IncompatibleDependencyPathError, hydrateDependencyGraph } from '../../analyzer/dependency-graph-io.js';
 import {
   assembleBoundary,
   buildPairEdgeIndex,
   computeStaleness,
   edgeBasis,
   edgeBasisForChains,
+  hopVia,
+  repairDisclosure,
   type BoundaryEdge,
 } from './confidence-boundary.js';
+import {
+  loadDynamicBoundaryReport,
+  dynamicBoundaryCrossing,
+} from './dynamic-boundary-disclosure.js';
+import { computeIndexStaleness, withIndexStaleness } from './index-staleness.js';
+import { findUnexplainedUses, describeUnexplainedUses } from '../unexplained-uses.js';
+import { unexplainedChainUses } from './reachability.js';
+import type { EdgeStore } from '../edge-store.js';
+import type { KnownUnknowableCrossing } from './confidence-boundary.js';
+import { notFoundMessage } from '../../analyzer/skipped-source.js';
 
 // ============================================================================
-// SHARED GRAPH HELPERS (also exported for chat-tools.ts)
+// SHARED GRAPH HELPERS
 // ============================================================================
 
 /**
  * Build forward (caller→callees) and backward (callee→callers) adjacency maps
  * from a serialised call graph, returning both maps and a node lookup.
+ *
+ * NOT ON THE SERVING PATH ANY MORE (change: optimize-reachability-precompute).
+ * Every reachability handler now traverses the precomputed structure
+ * (`analyzer/condensation.ts`, loaded once per artifact generation) instead of
+ * rebuilding these Maps of Sets per tool call. This function is retained as the
+ * REFERENCE IMPLEMENTATION the equivalence suite pins against: `condensation.test.ts`
+ * freezes a verbatim copy of it and asserts the index reproduces it edge-for-edge
+ * and order-for-order. `graph.test.ts` also asserts it agrees with the DB-backed
+ * {@link bfsFromDB} path. Change it only together with the index, or the two
+ * silently diverge.
  *
  * Inheritance propagation rides on the materialized, provenance-labeled override
  * edges (`kind: 'overrides'`, `confidence: 'synthesized'`) the CHA pass writes into
@@ -45,6 +111,7 @@ import {
  * only here (so it disagreed with the DB-backed reachability path).
  */
 export function buildAdjacency(cg: SerializedCallGraph, opts?: { directResolvedOnly?: boolean }) {
+  recordPerfWork('adjacencyBuilds');
   const nodeMap = new Map(cg.nodes.map(n => [n.id, n]));
   const forward  = new Map<string, Set<string>>(); // callerId → Set<calleeId>
   const backward = new Map<string, Set<string>>(); // calleeId → Set<callerId>
@@ -69,7 +136,13 @@ export function buildAdjacency(cg: SerializedCallGraph, opts?: { directResolvedO
   return { nodeMap, forward, backward };
 }
 
-/** BFS up to `maxDepth`. Returns a map of visited node-id → depth reached. */
+/**
+ * BFS up to `maxDepth`. Returns a map of visited node-id → depth reached.
+ *
+ * Like {@link buildAdjacency}, no longer on the serving path — kept as the frozen
+ * reference the traversal index's `bfsDepths` is pinned against
+ * (change: optimize-reachability-precompute).
+ */
 export function bfs(
   seeds: string[],
   adjacency: Map<string, Set<string>>,
@@ -101,7 +174,7 @@ export function bfsFromDB(
   direction: 'forward' | 'backward',
   maxDepth: number,
   es: CachedContext['edgeStore'],
-  opts?: { directResolvedOnly?: boolean }
+  opts?: { directResolvedOnly?: boolean; onShortestEdge?: (nodeId: string, edge: CallEdge, depth: number) => void }
 ): Map<string, number> {
   const visited = new Map<string, number>();
   for (const id of seeds) visited.set(id, 0);
@@ -118,16 +191,25 @@ export function bfsFromDB(
       : es!.getCallersForIds(frontier);
     // Strict mode: ignore synthesized dynamic-dispatch edges so the traversal rests
     // only on directly-resolved edges (spec: add-synthesized-dynamic-dispatch-edges).
+    const validEdges = Array.isArray(rawEdges) ? rawEdges.filter(e => e
+      && typeof e.callerId === 'string'
+      && typeof e.calleeId === 'string'
+      && CALL_EDGE_CONFIDENCES.has(e.confidence)) : [];
     const edges = opts?.directResolvedOnly
-      ? rawEdges.filter(e => e.confidence !== 'synthesized')
-      : rawEdges;
+      ? validEdges.filter(e => e.confidence !== 'synthesized')
+      : validEdges;
 
     const nextFrontier: string[] = [];
     for (const e of edges) {
       const nId = direction === 'forward' ? e.calleeId : e.callerId;
-      if (!visited.has(nId) && !nId.startsWith('external::')) {
+      if (nId.startsWith('external::')) continue;
+      const existingDepth = visited.get(nId);
+      if (existingDepth === undefined) {
         visited.set(nId, depth + 1);
         nextFrontier.push(nId);
+      }
+      if (existingDepth === undefined || existingDepth === depth + 1) {
+        opts?.onShortestEdge?.(nId, e, depth + 1);
       }
     }
     frontier = nextFrontier;
@@ -145,12 +227,39 @@ export interface WeightedReach {
   predecessor: string | null;
 }
 
+type WeightedAdjacency = {
+  forward: Map<string, Array<{ to: string; cost: number }>>;
+  backward: Map<string, Array<{ to: string; cost: number }>>;
+};
+
+/**
+ * Memoized per call-graph OBJECT, which is exactly per analysis version: the cached
+ * context holds one `callGraph` per artifact generation, and a new generation is a new
+ * object. Weighted adjacency is a pure function of that graph, so recomputing it per
+ * tool call — orient, blast_radius, find_path and analyze_impact each did — was an
+ * O(edges) rebuild of two full-graph maps that could only ever produce the same
+ * answer. Weak, so it is collected with the graph it describes.
+ * (spec: DerivedGraphStructuresAreMemoizedPerAnalysis, change: optimize-serving-hot-path-caches)
+ */
+const _weightedAdjacencyByGraph = new WeakMap<SerializedCallGraph, WeightedAdjacency>();
+
 /**
  * Build weighted forward/backward adjacency from `calls` edges, each weighted by
  * {@link callDistance}. External (Infinity-cost) edges are omitted so internal
  * scoping never routes through synthetic stdlib/HTTP leaves.
+ *
+ * The returned maps are SHARED across callers and must be treated as read-only.
  */
-export function buildWeightedAdjacency(cg: SerializedCallGraph) {
+export function buildWeightedAdjacency(cg: SerializedCallGraph): WeightedAdjacency {
+  const memo = _weightedAdjacencyByGraph.get(cg);
+  if (memo) return memo;
+  const built = computeWeightedAdjacency(cg);
+  _weightedAdjacencyByGraph.set(cg, built);
+  return built;
+}
+
+/** The uncached computation. Exported for the equivalence test, not for callers. */
+export function computeWeightedAdjacency(cg: SerializedCallGraph): WeightedAdjacency {
   const forward  = new Map<string, Array<{ to: string; cost: number }>>(); // callerId → callees
   const backward = new Map<string, Array<{ to: string; cost: number }>>(); // calleeId → callers
   for (const e of cg.edges) {
@@ -220,6 +329,66 @@ export function computeRiskScore(node: FunctionNode, blastRadius: number, isHub:
   return Math.min(100, Math.round(raw));
 }
 
+/**
+ * Uses of the seeds' names that the call graph does not explain, when the graph found no caller
+ * (change: fix-unproven-absence-verdicts). One crossing for the answer, and one sentence per seed
+ * that has uses. A search that could not finish is a crossing too, with every seed unassessed.
+ */
+async function unexplainedUsesForSeeds(
+  absDir: string,
+  store: EdgeStore,
+  seeds: readonly FunctionNode[],
+): Promise<{ crossing: KnownUnknowableCrossing | null; bySeed: Map<string, string> }> {
+  const targets = seeds.filter(s => !isProjectedLanguage(s.language)).map(s => ({
+    id: s.id, name: s.name, filePath: s.filePath, startIndex: s.startIndex, endIndex: s.endIndex,
+    explainedSites: store.getCallers(s.id)
+      .filter(e => e.line != null)
+      .map(e => ({ file: store.getNode(e.callerId)?.filePath ?? '', line: e.line as number }))
+      .filter(site => site.file !== ''),
+  }));
+  const bySeed = new Map<string, string>();
+  if (targets.length === 0) return { crossing: null, bySeed };
+  const scan = await findUnexplainedUses(absDir, targets);
+  if (!scan.complete) {
+    for (const t of targets) bySeed.set(t.id, `other uses of "${t.name}" could not be ruled out (${scan.reason})`);
+    return { crossing: { kind: 'unexplained-uses', count: 0, detail: `Uses outside the call graph could not be ruled out: ${scan.reason}.` }, bySeed };
+  }
+  let count = 0;
+  const details: string[] = [];
+  for (const t of targets) {
+    const found = scan.uses.get(t.id);
+    if (!found) continue;
+    count += found.count;
+    details.push(describeUnexplainedUses(t.name, found));
+    bySeed.set(t.id, `"${t.name}" appears ${found.count} time(s) in source it does not explain (for example ${found.examples.map(e => `${e.file}:${e.line}`).join(', ')})`);
+  }
+  return { crossing: count ? { kind: 'unexplained-uses', count, detail: details.join(' ') } : null, bySeed };
+}
+
+/**
+ * For a list that calls its symbols safe to change or unreachable: a note for each symbol whose
+ * name is used where the graph has no edge, or for every symbol when the search is incomplete.
+ * Null means the graph's view stands (change: fix-unproven-absence-verdicts).
+ */
+async function listUnexplainedUses(
+  absDir: string,
+  cg: SerializedCallGraph,
+  nodes: readonly FunctionNode[],
+): Promise<{ note: (n: FunctionNode) => string | null }> {
+  if (nodes.length === 0) return { note: () => null };
+  const result = await unexplainedChainUses(absDir, cg, nodes, { throughCallers: false });
+  if (!result.complete) {
+    const text = `Not assessed: uses outside the call graph could not be ruled out (${result.reason}). Check for other uses before changing or deleting it.`;
+    return { note: () => text };
+  }
+  return {
+    note: n => {
+      const found = result.bySubject.get(n.id);
+      return found ? `Not safe to assume: ${found.detail} Check those before changing or deleting it.` : null;
+    },
+  };
+}
+
 /** Derive a plain-language refactoring strategy from the risk profile. */
 export function recommendStrategy(
   riskScore: number,
@@ -278,7 +447,103 @@ export function recommendStrategy(
 
 export function nodeToSummary(n: FunctionNode | undefined) {
   if (!n) return { name: '', file: '', className: null, depth: 0 };
-  return { name: n.name, file: n.filePath, className: n.className ?? null, depth: 0 };
+  return { name: callerLabel(n), file: n.filePath, className: n.className ?? null, depth: 0 };
+}
+
+interface CallSiteEvidence {
+  callerId: string;
+  file: string;
+  line: number;
+  confidence: CallEdge['confidence'];
+  synthesizedBy?: CallEdge['synthesizedBy'];
+}
+
+interface CallSiteReceipt {
+  items: CallSiteEvidence[];
+  returned: number;
+  total?: number;
+  omitted?: number;
+  totalAtLeast?: number;
+  omittedAtLeast?: number;
+  limit: number;
+  truncated: boolean;
+}
+
+interface EdgeReceipt {
+  edges: CallEdge[];
+  truncated: boolean;
+}
+
+const CALL_SITE_EVIDENCE_LIMIT = 8;
+const IMPACT_EVIDENCE_ENTRY_LIMIT = 128;
+const CALL_EDGE_CONFIDENCES = EDGE_CONFIDENCE_VALUES;
+
+function byteCompare(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left), Buffer.from(right));
+}
+
+function collectEdgeReceipt(target: Map<string, EdgeReceipt>, nodeId: string, edge: CallEdge): void {
+  if (typeof edge.callerId !== 'string' || edge.callerId.length > 4_096
+    || typeof edge.calleeId !== 'string' || edge.calleeId.length > 4_096) return;
+  if (!CALL_EDGE_CONFIDENCES.has(edge.confidence)) return;
+  if (!Number.isSafeInteger(edge.line) || (edge.line ?? 0) < 1) return;
+  if (edge.synthesizedBy !== undefined
+    && (typeof edge.synthesizedBy !== 'string' || edge.synthesizedBy.length > 200)) return;
+  const receipt = target.get(nodeId) ?? { edges: [], truncated: false };
+  const key = `${edge.callerId}\0${edge.line}\0${edge.confidence}\0${edge.synthesizedBy ?? ''}`;
+  if (receipt.edges.some(current =>
+    `${current.callerId}\0${current.line}\0${current.confidence}\0${current.synthesizedBy ?? ''}` === key)) return;
+  receipt.edges.push(edge);
+  receipt.edges.sort((left, right) => byteCompare(left.callerId, right.callerId)
+    || left.line! - right.line!
+    || byteCompare(left.confidence, right.confidence)
+    || byteCompare(left.synthesizedBy ?? '', right.synthesizedBy ?? ''));
+  if (receipt.edges.length > CALL_SITE_EVIDENCE_LIMIT) {
+    receipt.edges.pop();
+    receipt.truncated = true;
+  }
+  target.set(nodeId, receipt);
+}
+
+function callSiteEvidence(
+  edges: CallEdge[],
+  callerNode: (id: string) => FunctionNode | null,
+  directResolvedOnly: boolean,
+  truncatedOverride = false,
+): CallSiteReceipt {
+  const deduped = new Map<string, CallSiteEvidence>();
+  for (const edge of edges) {
+    if (directResolvedOnly && edge.confidence === 'synthesized') continue;
+    if (typeof edge.callerId !== 'string' || !CALL_EDGE_CONFIDENCES.has(edge.confidence)) continue;
+    if (edge.synthesizedBy !== undefined && typeof edge.synthesizedBy !== 'string') continue;
+    if (!Number.isInteger(edge.line) || (edge.line ?? 0) < 1) continue;
+    const caller = callerNode(edge.callerId);
+    if (!caller || caller.isExternal || typeof caller.filePath !== 'string' || caller.filePath.length > 4_096) continue;
+    const evidence: CallSiteEvidence = {
+      callerId: edge.callerId,
+      file: caller.filePath,
+      line: edge.line!,
+      confidence: edge.confidence,
+      ...(edge.synthesizedBy ? { synthesizedBy: edge.synthesizedBy } : {}),
+    };
+    const key = `${evidence.callerId}\0${evidence.line}\0${evidence.confidence}\0${evidence.synthesizedBy ?? ''}`;
+    if (deduped.size < CALL_SITE_EVIDENCE_LIMIT) deduped.set(key, evidence);
+  }
+  const items = [...deduped.values()].sort((a, b) =>
+    byteCompare(a.file, b.file) || a.line - b.line || byteCompare(a.callerId, b.callerId)
+      || byteCompare(a.confidence, b.confidence)
+      || byteCompare(a.synthesizedBy ?? '', b.synthesizedBy ?? ''));
+  if (truncatedOverride) {
+    return {
+      items,
+      returned: items.length,
+      totalAtLeast: CALL_SITE_EVIDENCE_LIMIT + 1,
+      omittedAtLeast: Math.max(1, CALL_SITE_EVIDENCE_LIMIT + 1 - items.length),
+      limit: CALL_SITE_EVIDENCE_LIMIT,
+      truncated: true,
+    };
+  }
+  return { items, returned: items.length, total: items.length, omitted: 0, limit: CALL_SITE_EVIDENCE_LIMIT, truncated: false };
 }
 
 /**
@@ -293,6 +558,7 @@ export function decisionToNeighbor(d: DecisionNode) {
     status: d.status,
     rationale: d.rationale,
     consequences: d.consequences,
+    provenance: decisionContentProvenance(d),
     affectedDomains: d.affectedDomains,
     governs: d.affectedFiles,
     ...(d.supersedes ? { supersedes: d.supersedes } : {}),
@@ -302,6 +568,32 @@ export function decisionToNeighbor(d: DecisionNode) {
 /** A node is infrastructure if its language is one of the IaC ecosystems (spec-17). */
 export function isInfraNode(n: FunctionNode | undefined): boolean {
   return !!n && isIacLanguage(n.language);
+}
+
+/**
+ * Whether a node is a declared interface element (change: add-contract-node-projection). Like an
+ * infrastructure resource, it rides on the code graph's primitives but is NOT code: it must reach
+ * the agent as a typed cross-domain neighbour, never in a list of functions it could edit or test.
+ */
+export function isContractNode(n: FunctionNode | undefined): boolean {
+  return !!n && isContractLanguage(n.language);
+}
+
+/** Render a declared operation as a typed cross-domain neighbor. */
+export function contractToNeighbor(
+  n: FunctionNode,
+  direction: 'upstream' | 'downstream',
+  depth: number,
+) {
+  return {
+    nodeType: 'contract' as const,
+    name: n.name,
+    file: n.filePath,
+    format: n.language,
+    ...(n.startLine !== undefined ? { line: n.startLine } : {}),
+    direction,
+    depth,
+  };
 }
 
 /** Render an IaC resource node as a typed cross-domain neighbor (spec-17). */
@@ -331,8 +623,8 @@ export async function handleGetCallGraph(directory: string): Promise<unknown> {
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx) return { error: 'No analysis found. Run analyze_codebase first.' };
-  if (!ctx.callGraph) return { error: 'Call graph not available in cached analysis. Re-run analyze_codebase.' };
+  if (!ctx) return await diagnoseIndexUnservable(absDir);
+  if (!ctx.callGraph) return notReadyResult('Call graph not available in cached analysis. Re-run analyze_codebase.', 'graph-unavailable');
 
   const cg = ctx.callGraph;
   return {
@@ -347,6 +639,50 @@ export async function handleGetCallGraph(directory: string): Promise<unknown> {
     layerViolations: cg.layerViolations,
   };
 }
+
+/**
+ * Unresolved-ambiguous call sites touching a traversed id set (change:
+ * harden-call-resolution-ambiguity). A site whose CALLER is in-scope is an outbound call
+ * the resolver refused to bind (downstream is under-counted); a site listing a SEED among
+ * its candidates is a potential hidden upstream caller (upstream is under-counted).
+ * Disclosed so the answer reads as a sound lower bound.
+ *
+ * Shared by `analyze_impact` and `get_subgraph`: both traverse the same graph past the
+ * same unbound sites, and `ambiguousCallSites` is a registered disclosure channel, so a
+ * traversal that crosses one can no longer be reported as a complete answer (change:
+ * never-claim-complete-beside-a-refusal).
+ */
+function ambiguousCallSitesBlock(
+  ctx: { callGraph?: { ambiguousSites?: AmbiguousCallSite[] }; edgeStore?: { getNode(id: string): { name: string; filePath: string; isModule?: boolean } | null | undefined } | null },
+  involvedIds: ReadonlySet<string>,
+  seedIds: readonly string[],
+): Record<string, unknown> {
+  const inScope = (ctx.callGraph?.ambiguousSites ?? []).filter(
+    (s: AmbiguousCallSite) => involvedIds.has(s.callerId) || s.candidateIds.some(id => seedIds.includes(id)),
+  );
+  if (inScope.length === 0) return {};
+  return {
+    ambiguousCallSites: {
+      count: inScope.length,
+      note:
+        'Call sites the resolver refused to bind because >1 candidate was viable. A caller ' +
+        'in-scope means downstream is under-counted; a seed among the candidates means a ' +
+        'potential hidden upstream caller. This answer is a lower bound here.',
+      sample: inScope.slice(0, 10).map((s: AmbiguousCallSite) => ({
+        caller: (() => { const n = ctx.edgeStore?.getNode(s.callerId); return n ? callerLabel(n) : s.callerId; })(),
+        // A chained intra-object site's receiver is `this.<field>`, not the bare `this` the
+        // raw edge carries; rendering the bare token names a call the source does not have
+        // (change: shrink-receiver-resolution-boundary — same rule as error-propagation.ts).
+        callee: s.calleeObject
+          ? `${s.calleeObject}.${s.receiverField ? `${s.receiverField}.` : ''}${s.calleeName}`
+          : s.calleeName,
+        strategy: s.strategy,
+        candidates: s.candidateCount,
+      })),
+    },
+  };
+}
+
 
 /**
  * Extract a depth-limited subgraph centred on a named function.
@@ -364,11 +700,13 @@ export async function handleGetSubgraph(
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx) return { error: 'No analysis found. Run analyze_codebase first.' };
-  if (!ctx.edgeStore) return { error: 'Call graph index is empty or unavailable — run analyze_codebase to (re)build it (a version upgrade resets the graph index until the next analyze).' };
+  if (!ctx) return await diagnoseIndexUnservable(absDir);
+  if (!ctx.edgeStore) return notReadyResult('Call graph index is empty or unavailable — run analyze_codebase to (re)build it (a version upgrade resets the graph index until the next analyze).', 'graph-unavailable');
 
+  const store = ctx.edgeStore;
+  const qualified = resolveQualifiedSymbol(functionName, n => store.getInternalNodesByName(n), id => store.getNode(id));
   const lower = functionName.toLowerCase();
-  let seeds = ctx.edgeStore.searchNodes(lower);
+  let seeds = qualified ?? store.searchNodes(lower);
 
   // searchNodes is a fuzzy FTS match, so a unique symbol can come back alongside
   // incidental hits. Prefer exact name matches so a known symbol resolves to a
@@ -380,17 +718,17 @@ export async function handleGetSubgraph(
   if (seeds.length === 0) {
     try {
       const { VectorIndex } = await import('../../analyzer/vector-index.js');
-      const { EmbeddingService } = await import('../../analyzer/embedding-service.js');
+      const { resolveEmbedder } = await import('../../analyzer/embedder.js');
       const outputDir = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR);
 
       if (VectorIndex.exists(outputDir)) {
-        let embedSvc: InstanceType<typeof EmbeddingService> | null = null;
-        try { embedSvc = EmbeddingService.fromEnv(); } catch {
-          const cfg = await readOpenLoreConfig(absDir);
-          if (cfg?.embedding) embedSvc = EmbeddingService.fromConfig(cfg) ?? null;
-        }
+        const cfg = await readOpenLoreConfig(absDir);
+        const embedSvc = await resolveEmbedder(cfg, outputDir);
         if (embedSvc) {
-          const results = await VectorIndex.search(outputDir, functionName, embedSvc, { limit: 1 });
+          const results = await VectorIndex.search(outputDir, functionName, embedSvc, {
+            limit: 1,
+            vocabularyExpansion: cfg?.retrieval?.vocabularyExpansion !== false,
+          });
           if (results.length > 0) {
             const matched = ctx.edgeStore.getNode(results[0].record.id);
             if (matched) seeds = [matched];
@@ -400,7 +738,9 @@ export async function handleGetSubgraph(
     } catch { /* ignore fallback errors */ }
   }
 
-  if (seeds.length === 0) return { error: `No function matching "${functionName}" found in call graph.` };
+  if (seeds.length === 0) {
+    return { error: await notFoundMessage(absDir, [functionName], `No function matching "${functionName}" found in call graph.`) };
+  }
 
   const seedIds = seeds.map(s => s.id);
   const bfsOpts = { directResolvedOnly };
@@ -421,7 +761,7 @@ export async function handleGetSubgraph(
     .filter(n => !n.isExternal || n.externalKind !== 'stdlib' || seeds.some(s => s.id === n.id));
 
   const subNodes = visibleNodes.map(n => ({
-    name: n.isExternal ? `[external] ${n.name}` : n.name,
+    name: n.isExternal ? `[external] ${n.name}` : callerLabel(n),
     file: n.filePath,
     className: n.className,
     fanIn: n.fanIn, fanOut: n.fanOut, language: n.language,
@@ -437,7 +777,7 @@ export async function handleGetSubgraph(
         const callerN = resolveNode(e.callerId);
         const calleeN = resolveNode(e.calleeId);
         return {
-          caller: callerN?.name ?? e.callerId,
+          caller: callerN ? callerLabel(callerN) : e.callerId,
           callee: calleeN?.isExternal ? `[external] ${calleeN.name}` : (calleeN?.name ?? e.calleeId),
           callerFile: callerN?.filePath,
           calleeFile: calleeN?.filePath,
@@ -452,7 +792,7 @@ export async function handleGetSubgraph(
 
   // Governing decisions (spec-16): typed graph neighbors of the subgraph's files,
   // surfaced via the `affects`-edge join — not a post-hoc filter.
-  const subgraphFiles = [...new Set(visibleNodes.map(n => n.filePath))];
+  const subgraphFiles = [...new Set(visibleNodes.filter(n => !n.isExternal).map(n => n.filePath))];
   const governingDecisions = ctx.edgeStore.getDecisionsForFiles(subgraphFiles).map(decisionToNeighbor);
 
   if (format === 'mermaid') {
@@ -477,7 +817,11 @@ export async function handleGetSubgraph(
     const decisionNote = governingDecisions.length > 0
       ? ` · ${governingDecisions.length} governing decision${governingDecisions.length > 1 ? 's' : ''}`
       : '';
-    return `\`\`\`mermaid\n${diagram}\n\`\`\`\n\n` +
+    const indexStaleness = await computeIndexStaleness(absDir, null, ctx, subgraphFiles);
+    const freshnessPrefix = indexStaleness
+      ? `> [OpenLore index] ${indexStaleness.note}\n\n`
+      : '';
+    return freshnessPrefix + `\`\`\`mermaid\n${diagram}\n\`\`\`\n\n` +
       `_${subNodes.length} nodes · ${deduped.length} edges${decisionNote} · seeds: ${seeds.map(s => s.name).join(', ')}_`;
   }
 
@@ -488,17 +832,22 @@ export async function handleGetSubgraph(
     confidence: e.synthesized ? 'synthesized' : undefined,
     synthesizedBy: e.synthesizedBy,
   })));
-  const confidenceBoundary = assembleBoundary({ basis: subBasis, staleness: await computeStaleness(absDir) });
+  const confidenceBoundary = assembleBoundary({ basis: subBasis, staleness: await computeStaleness(absDir), integrity: ctx?.integrity, repair: repairDisclosure(absDir) });
 
-  return {
+  const result = {
     query: { functionName, direction, maxDepth },
     seeds: seeds.map(n => ({ name: n.name, file: n.filePath })),
     stats: { nodes: subNodes.length, edges: subEdges.length, governingDecisions: governingDecisions.length },
     nodes: subNodes,
     edges: subEdges,
     ...(governingDecisions.length > 0 ? { governingDecisions } : {}),
+    // Same unbound call sites `analyze_impact` discloses. A subgraph that came back with
+    // no edges because the resolver refused to bind them is not an empty neighbourhood,
+    // and must not read as a complete one.
+    ...ambiguousCallSitesBlock(ctx, visitedIds, seedIds),
     confidenceBoundary,
   };
+  return withIndexStaleness(absDir, result, ctx, subgraphFiles);
 }
 
 /**
@@ -521,16 +870,18 @@ export async function handleAnalyzeImpact(
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx)            return { error: 'No analysis found. Run analyze_codebase first.' };
-  if (!ctx.edgeStore)  return { error: 'Call graph index is empty or unavailable — run analyze_codebase to (re)build it (a version upgrade resets the graph index until the next analyze).' };
+  if (!ctx)            return await diagnoseIndexUnservable(absDir);
+  if (!ctx.edgeStore)  return notReadyResult('Call graph index is empty or unavailable — run analyze_codebase to (re)build it (a version upgrade resets the graph index until the next analyze).', 'graph-unavailable');
 
   // `symbol` is required by the MCP inputSchema, but dispatchTool enforces nothing,
   // so a non-conformant caller could reach here with it undefined — return a clean
   // error instead of crashing on `undefined.toLowerCase()`.
   if (typeof symbol !== 'string' || symbol.trim() === '') return { error: 'symbol is required.' };
 
+  const store = ctx.edgeStore;
+  const qualified = resolveQualifiedSymbol(symbol, n => store.getInternalNodesByName(n), id => store.getNode(id));
   const lower = symbol.toLowerCase();
-  let seeds = ctx.edgeStore.searchNodes(lower);
+  let seeds = qualified ?? store.searchNodes(lower);
 
   // searchNodes is a fuzzy FTS match, so a unique symbol can come back alongside
   // incidental hits. Prefer exact name matches so a known symbol resolves to a
@@ -542,17 +893,17 @@ export async function handleAnalyzeImpact(
   if (seeds.length === 0) {
     try {
       const { VectorIndex } = await import('../../analyzer/vector-index.js');
-      const { EmbeddingService } = await import('../../analyzer/embedding-service.js');
+      const { resolveEmbedder } = await import('../../analyzer/embedder.js');
       const outputDir = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR);
 
       if (VectorIndex.exists(outputDir)) {
-        let embedSvc: InstanceType<typeof EmbeddingService> | null = null;
-        try { embedSvc = EmbeddingService.fromEnv(); } catch {
-          const cfg = await readOpenLoreConfig(absDir);
-          if (cfg?.embedding) embedSvc = EmbeddingService.fromConfig(cfg) ?? null;
-        }
+        const cfg = await readOpenLoreConfig(absDir);
+        const embedSvc = await resolveEmbedder(cfg, outputDir);
         if (embedSvc) {
-          const results = await VectorIndex.search(outputDir, symbol, embedSvc, { limit: 1 });
+          const results = await VectorIndex.search(outputDir, symbol, embedSvc, {
+            limit: 1,
+            vocabularyExpansion: cfg?.retrieval?.vocabularyExpansion !== false,
+          });
           if (results.length > 0) {
             const matched = ctx.edgeStore.getNode(results[0].record.id);
             if (matched) seeds = [matched];
@@ -562,12 +913,22 @@ export async function handleAnalyzeImpact(
     } catch { /* ignore fallback errors */ }
   }
 
-  if (seeds.length === 0) return { error: `No function matching "${symbol}" found in call graph.` };
+  if (seeds.length === 0) {
+    return { error: await notFoundMessage(absDir, [symbol], `No function matching "${symbol}" found in call graph.`) };
+  }
 
   const seedIds     = seeds.map(n => n.id);
   const hubIds      = new Set(ctx.edgeStore.getHubs(500).map(n => n.id));
-  const bfsOpts = { directResolvedOnly };
-  const upstreamMap   = bfsFromDB(seedIds, 'backward', depth, ctx.edgeStore, bfsOpts);
+  const upstreamEvidence = new Map<string, EdgeReceipt>();
+  const downstreamEvidence = new Map<string, EdgeReceipt>();
+  const upstreamMap = bfsFromDB(seedIds, 'backward', depth, ctx.edgeStore, {
+    directResolvedOnly,
+    onShortestEdge: (nodeId, edge) => collectEdgeReceipt(upstreamEvidence, nodeId, edge),
+  });
+  const downstreamOpts = {
+    directResolvedOnly,
+    onShortestEdge: (nodeId: string, edge: CallEdge) => collectEdgeReceipt(downstreamEvidence, nodeId, edge),
+  };
 
   // Value-level opt-in (spec: add-intraprocedural-cfg-dataflow-overlay): narrow
   // the downstream forward slice to the calls whose arguments are data-dependent
@@ -594,18 +955,22 @@ export async function handleAnalyzeImpact(
         : valueParam
           ? `value "${valueParam}" is not a parameter or tracked local in this function's overlay; returning function-granularity result`
           : 'function exposes no parameters in the overlay; returning function-granularity result' };
-      downstreamMap = bfsFromDB(seedIds, 'forward', depth, ctx.edgeStore, bfsOpts);
+      downstreamMap = bfsFromDB(seedIds, 'forward', depth, ctx.edgeStore, downstreamOpts);
     } else {
       const { valueReachableLines } = await import('../../analyzer/cfg.js');
       const reached = valueReachableLines(cfg, valueParam);
       const directCallees = ctx.edgeStore.getCallees(seeds[0].id)
-        .filter(e => e.line != null && reached.has(e.line) && e.calleeId && !e.calleeId.startsWith('external::'));
+        .filter(e => (!directResolvedOnly || e.confidence !== 'synthesized')
+          && e.line != null && reached.has(e.line) && e.calleeId && !e.calleeId.startsWith('external::'));
+      for (const edge of directCallees) {
+        collectEdgeReceipt(downstreamEvidence, edge.calleeId, edge);
+      }
       const calleeIds = [...new Set(directCallees.map(e => e.calleeId))];
       // The data-dependent direct callees are depth-1; expand forward from them.
       downstreamMap = new Map<string, number>();
       for (const id of calleeIds) downstreamMap.set(id, 1);
       if (depth > 1 && calleeIds.length > 0) {
-        const expanded = bfsFromDB(calleeIds, 'forward', depth - 1, ctx.edgeStore, bfsOpts);
+        const expanded = bfsFromDB(calleeIds, 'forward', depth - 1, ctx.edgeStore, downstreamOpts);
         for (const [id, d] of expanded) if (!downstreamMap.has(id)) downstreamMap.set(id, d + 1);
       }
       valueLevelInfo = {
@@ -621,10 +986,10 @@ export async function handleAnalyzeImpact(
      // rather than failing analyze_impact.
      if (process.env.DEBUG) console.debug(`[value-level] analyze_impact fell back: ${(error as Error).message}`);
      valueLevelInfo = { applied: false, reason: 'value-level overlay unavailable (error); returning function-granularity result' };
-     downstreamMap = bfsFromDB(seedIds, 'forward', depth, ctx.edgeStore, bfsOpts);
+     downstreamMap = bfsFromDB(seedIds, 'forward', depth, ctx.edgeStore, downstreamOpts);
    }
   } else {
-    downstreamMap = bfsFromDB(seedIds, 'forward', depth, ctx.edgeStore, bfsOpts);
+    downstreamMap = bfsFromDB(seedIds, 'forward', depth, ctx.edgeStore, downstreamOpts);
   }
 
   const resolveNode = (id: string): FunctionNode | undefined =>
@@ -641,27 +1006,57 @@ export async function handleAnalyzeImpact(
   const upstreamResolved   = resolve(upstreamMap);
   const downstreamResolved = resolve(downstreamMap);
 
+  const resolvedById = new Map<string, FunctionNode>([
+    ...seeds.map(node => [node.id, node] as const),
+    ...upstreamResolved.map(({ node }) => [node.id, node] as const),
+    ...downstreamResolved.map(({ node }) => [node.id, node] as const),
+  ]);
+  const impactCallSites = (nodeId: string, direction: 'upstream' | 'downstream'): CallSiteReceipt => {
+    const receipt = (direction === 'upstream' ? upstreamEvidence : downstreamEvidence).get(nodeId)
+      ?? { edges: [], truncated: false };
+    return callSiteEvidence(receipt.edges, id => resolvedById.get(id) ?? null, directResolvedOnly, receipt.truncated);
+  };
+
   const upstreamNodes = upstreamResolved
-    .filter(x => !isInfraNode(x.node))
-    .map(x => ({ ...nodeToSummary(x.node), depth: x.depth }));
+    .filter(x => !isInfraNode(x.node) && !isContractNode(x.node))
+    .map(x => {
+      const { items, ...receipt } = impactCallSites(x.node.id, 'upstream');
+      return { ...nodeToSummary(x.node), depth: x.depth, ...(items.length > 0
+        ? { callSites: items, callSitesReceipt: receipt } : {}) };
+    });
   const downstreamNodes = downstreamResolved
-    .filter(x => !isInfraNode(x.node))
-    .map(x => ({ ...nodeToSummary(x.node), depth: x.depth }));
+    .filter(x => !isInfraNode(x.node) && !isContractNode(x.node))
+    .map(x => {
+      const { items, ...receipt } = impactCallSites(x.node.id, 'downstream');
+      return { ...nodeToSummary(x.node), depth: x.depth, ...(items.length > 0
+        ? { callSites: items, callSitesReceipt: receipt } : {}) };
+    });
 
   // Cross-domain (code↔infra) neighbors — additive, typed, ecosystem-tagged.
   const infraNeighbors = [
     ...upstreamResolved.filter(x => isInfraNode(x.node)).map(x => infraToNeighbor(x.node, 'upstream', x.depth)),
     ...downstreamResolved.filter(x => isInfraNode(x.node)).map(x => infraToNeighbor(x.node, 'downstream', x.depth)),
   ];
-  const crossDomain = infraNeighbors.length > 0
+  // Declared operations the seed serves or calls — the same lane, typed as contract.
+  const contractNeighbors = [
+    ...upstreamResolved.filter(x => isContractNode(x.node)).map(x => contractToNeighbor(x.node, 'upstream', x.depth)),
+    ...downstreamResolved.filter(x => isContractNode(x.node)).map(x => contractToNeighbor(x.node, 'downstream', x.depth)),
+  ];
+  const crossDomain = infraNeighbors.length > 0 || contractNeighbors.length > 0
     ? {
-        reachesInfrastructure: true,
-        ecosystems: [...new Set(infraNeighbors.map(n => n.ecosystem))].sort(),
-        infrastructure: infraNeighbors,
+        ...(infraNeighbors.length > 0 ? {
+          reachesInfrastructure: true as const,
+          ecosystems: [...new Set(infraNeighbors.map(n => n.ecosystem))].sort(),
+          infrastructure: infraNeighbors,
+        } : {}),
+        ...(contractNeighbors.length > 0 ? {
+          reachesContract: true as const,
+          operations: contractNeighbors,
+        } : {}),
       }
     : undefined;
 
-  const blastRadius = upstreamNodes.length + downstreamNodes.length + infraNeighbors.length;
+  const blastRadius = upstreamNodes.length + downstreamNodes.length + infraNeighbors.length + contractNeighbors.length;
 
   // Governing decisions (spec-16): decisions whose `affects` edges intersect the
   // seed plus its blast radius — the deterministic join that answers "what
@@ -671,6 +1066,7 @@ export async function handleAnalyzeImpact(
   for (const n of upstreamNodes) if (n.file) involvedFiles.add(n.file);
   for (const n of downstreamNodes) if (n.file) involvedFiles.add(n.file);
   for (const n of infraNeighbors) if (n.file) involvedFiles.add(n.file);
+  for (const n of contractNeighbors) if (n.file) involvedFiles.add(n.file);
   const governingDecisions = ctx.edgeStore.getDecisionsForFiles([...involvedFiles]).map(decisionToNeighbor);
 
   // Confidence boundary: the blast radius rests on the edges traversed within the
@@ -683,12 +1079,54 @@ export async function handleAnalyzeImpact(
       if (e.calleeId && involvedIds.has(e.calleeId)) impactEdges.push({ confidence: e.confidence, synthesizedBy: e.synthesizedBy });
     }
   }
-  const confidenceBoundary = assembleBoundary({ basis: edgeBasis(impactEdges), staleness: await computeStaleness(absDir) });
+  // Dynamic-boundary sites inside the traversed subgraph (change:
+  // disclose-dynamic-boundary-regions). The impact set is already a lower bound; this names the
+  // constructs that make it one, scoped to the files the traversal actually reached.
+  // `involvedFiles` is the seed plus every upstream/downstream/infra neighbour's file — exactly the
+  // subgraph this answer traversed, and already assembled above for the governing-decisions join.
+  const dynamicCrossing = dynamicBoundaryCrossing(
+    await loadDynamicBoundaryReport(absDir, undefined, { directResolvedOnly }),
+    involvedFiles,
+  );
+  // A seed or upstream symbol another language calls (change: add-ffi-boundary-edges): its callers
+  // outside the graph make the upstream count a lower bound.
+  const { loadFfiIndex, ffiCrossingForSet } = await import('./ffi-disclosure.js');
+  const upstreamSymbols = [...upstreamMap.keys()].map(id => ctx.edgeStore?.getNode(id)).filter((n): n is NonNullable<typeof n> => !!n);
+  const ffiCrossing = ffiCrossingForSet(await loadFfiIndex(absDir), [...seeds, ...upstreamSymbols], 'symbol(s) in this impact set');
+  // A second source when the graph finds no caller (change: fix-unproven-absence-verdicts): zero
+  // upstream is an absence, and the graph can miss a call. Uses of the name it does not explain,
+  // or a search that could not finish, make the answer incomplete and withdraw any advice that
+  // rests on there being no caller.
+  // Per seed: a name several symbols share can have one seed with callers and another with none.
+  const callerless = seeds.filter(s => ctx.edgeStore!.getCallers(s.id).length === 0);
+  const absence = callerless.length > 0 ? await unexplainedUsesForSeeds(absDir, ctx.edgeStore, callerless) : null;
+  const extraCrossings = [
+    ...(dynamicCrossing ? [dynamicCrossing] : []),
+    ...(ffiCrossing ? [ffiCrossing] : []),
+    ...(absence?.crossing ? [absence.crossing] : []),
+  ];
+  const confidenceBoundary = assembleBoundary({
+    basis: edgeBasis(impactEdges),
+    staleness: await computeStaleness(absDir),
+    integrity: ctx?.integrity,
+    repair: repairDisclosure(absDir),
+    ...(extraCrossings.length ? { extraCrossings } : {}),
+  });
+
+  // Unresolved-ambiguous call sites touching the impact set (change:
+  // harden-call-resolution-ambiguity). A site whose CALLER is in-scope is an outbound
+  // call the resolver refused to bind (downstream is under-counted); a site listing a
+  // SEED among its candidates is a potential hidden upstream caller (upstream is
+  // under-counted). Disclosed so the blast radius reads as a sound lower bound.
+  const ambiguousBlock = ambiguousCallSitesBlock(ctx, involvedIds, seedIds);
 
   const results = seeds.map(seed => {
     const isHub     = hubIds.has(seed.id);
     const riskScore = computeRiskScore(seed, blastRadius, isHub);
-    const strategy  = recommendStrategy(riskScore, seed.fanIn ?? 0, seed.fanOut ?? 0, isHub);
+    const unexplained = absence?.bySeed.get(seed.id);
+    const strategy  = unexplained
+      ? { approach: 'check the uses the call graph does not explain', rationale: `The call graph shows no caller, but ${unexplained}. Read those uses before changing the signature or removing it.` }
+      : recommendStrategy(riskScore, seed.fanIn ?? 0, seed.fanOut ?? 0, isHub);
     const criticalPathLeaves = downstreamNodes.filter(n => n.depth === depth).map(n => n.name);
 
     return {
@@ -702,9 +1140,11 @@ export async function handleAnalyzeImpact(
         upstream: upstreamNodes.length,
         downstream: downstreamNodes.length,
         ...(infraNeighbors.length > 0 ? { infrastructure: infraNeighbors.length } : {}),
+        ...(contractNeighbors.length > 0 ? { contract: contractNeighbors.length } : {}),
       },
       riskScore,
-      riskLevel: riskScore <= 20 ? 'low' : riskScore <= 45 ? 'medium' : riskScore <= 70 ? 'high' : 'critical',
+      // A level computed from zero callers would be invented when callers may exist.
+      riskLevel: unexplained ? 'unassessed' : riskScore <= 20 ? 'low' : riskScore <= 45 ? 'medium' : riskScore <= 70 ? 'high' : 'critical',
       upstreamChain:          upstreamNodes,
       downstreamCriticalPath: downstreamNodes,
       criticalPathLeaves,
@@ -715,6 +1155,61 @@ export async function handleAnalyzeImpact(
     };
   });
 
+  // A broad or ambiguous query can return thousands of affected entries. Keep
+  // the evidence envelope bounded across the serialized response, rather than
+  // applying only the per-entry cap and repeating a large receipt for every
+  // match. Selection is canonical and does not perturb the existing node order.
+  const evidenceEntries: Array<{
+    key: string;
+    resultIndex: number;
+    direction: 'upstreamChain' | 'downstreamCriticalPath';
+    nodeIndex: number;
+  }> = [];
+  for (let resultIndex = 0; resultIndex < results.length; resultIndex++) {
+    const result = results[resultIndex];
+    for (const direction of ['upstreamChain', 'downstreamCriticalPath'] as const) {
+      const nodes = result[direction];
+      for (let nodeIndex = 0; nodeIndex < nodes.length; nodeIndex++) {
+        const node = nodes[nodeIndex];
+        if (!node.callSites?.length) continue;
+        evidenceEntries.push({
+          key: `${seeds[resultIndex].id}\0${direction}\0${node.file}\0${node.name}\0${node.depth}\0${nodeIndex}`,
+          resultIndex,
+          direction,
+          nodeIndex,
+        });
+      }
+    }
+  }
+  evidenceEntries.sort((left, right) => byteCompare(left.key, right.key));
+  const retainedEvidence = new Set(evidenceEntries
+    .slice(0, IMPACT_EVIDENCE_ENTRY_LIMIT)
+    .map(entry => `${entry.resultIndex}\0${entry.direction}\0${entry.nodeIndex}`));
+  const omitCallSiteEvidence = (node: (typeof upstreamNodes)[number]) => {
+    const summary = { ...node };
+    delete summary.callSites;
+    delete summary.callSitesReceipt;
+    return summary;
+  };
+  const boundedResults = results.map((result, resultIndex) => ({
+    ...result,
+    upstreamChain: result.upstreamChain.map((node, nodeIndex) => {
+      if (retainedEvidence.has(`${resultIndex}\0upstreamChain\0${nodeIndex}`)) return node;
+      return omitCallSiteEvidence(node);
+    }),
+    downstreamCriticalPath: result.downstreamCriticalPath.map((node, nodeIndex) => {
+      if (retainedEvidence.has(`${resultIndex}\0downstreamCriticalPath\0${nodeIndex}`)) return node;
+      return omitCallSiteEvidence(node);
+    }),
+  }));
+  const callSiteEvidenceReceipt = evidenceEntries.length > 0 ? {
+    eligibleEntries: evidenceEntries.length,
+    returnedEntries: Math.min(evidenceEntries.length, IMPACT_EVIDENCE_ENTRY_LIMIT),
+    omittedEntries: Math.max(0, evidenceEntries.length - IMPACT_EVIDENCE_ENTRY_LIMIT),
+    limit: IMPACT_EVIDENCE_ENTRY_LIMIT,
+    truncated: evidenceEntries.length > IMPACT_EVIDENCE_ENTRY_LIMIT,
+  } : undefined;
+
   // Federation scope (opt-in): who across the fleet consumes this published
   // symbol? Loads scoped repo indexes lazily and names coverage; never a union
   // graph. (change: add-multi-repo-federation)
@@ -724,21 +1219,108 @@ export async function handleAnalyzeImpact(
     const seedNames = [...new Set(seeds.map(s => s.name))];
     const batch = await findCrossRepoConsumersBatch(fedScope, seedNames);
     const consumers = seedNames.flatMap(n => batch.bySymbol.get(n) ?? []);
+
+    // Cross-service: if a seed is a route handler, surface client call sites in OTHER
+    // repos that target its endpoint — the cross-repo blast radius of an API change.
+    // Name-based federation can't see these (the call references a URL, not the
+    // handler's symbol), so match on the handler's normalized route key instead.
+    const homeRoutes = await deriveSeedRoutes(seeds, absDir);
+    const crossSvc = homeRoutes.length > 0
+      ? await findCrossRepoClientCallers(fedScope, homeRoutes)
+      : undefined;
+
     federationBlock = {
       consumers: consumers.map(c => ({ repo: c.repo, caller: c.caller.name, file: c.caller.file, symbol: c.symbol })),
       consumerCount: consumers.length,
+      ...(crossSvc && crossSvc.callers.length > 0 ? {
+        crossServiceConsumers: crossSvc.callers.map(c => ({
+          repo: c.repo, caller: c.caller.name, file: c.caller.file, method: c.method, path: c.path,
+        })),
+        crossServiceConsumerCount: crossSvc.callers.length,
+      } : {}),
       reposConsulted: batch.coverage.reposConsulted.map(r => r.name),
       reposSkipped: batch.coverage.reposSkipped.map(r => ({ name: r.name, state: r.state, reason: r.reason })),
       ...(batch.truncated > 0 ? { truncated: batch.truncated } : {}),
-      caveats: batch.coverage.caveats,
+      ...(crossSvc && crossSvc.truncated > 0 ? { crossServiceTruncated: crossSvc.truncated } : {}),
+      caveats: [...batch.coverage.caveats, ...(crossSvc?.coverage.caveats ?? [])],
     };
   }
   const fedOut = federationBlock ? { federation: federationBlock } : {};
 
   if (seeds.length === 1) {
-    return { ...results[0], confidenceBoundary, ...fedOut };
+    const result = { ...boundedResults[0], ...(callSiteEvidenceReceipt ? { callSiteEvidenceReceipt } : {}), confidenceBoundary, ...ambiguousBlock, ...fedOut };
+    return withIndexStaleness(absDir, result, ctx);
   }
-  return { matches: results, confidenceBoundary, ...fedOut };
+  const result = { matches: boundedResults, ...(callSiteEvidenceReceipt ? { callSiteEvidenceReceipt } : {}), confidenceBoundary, ...ambiguousBlock, ...fedOut };
+  return withIndexStaleness(absDir, result, ctx);
+}
+
+/**
+ * Derive the route definition(s) each seed handler serves, so the federation bridge
+ * can match other repos' client call sites against them. Deduped on method+path; a
+ * seed that registers no route contributes nothing, so a non-handler analyze_impact
+ * does no extra work.
+ *
+ * Primary source: the home repo's persisted route inventory (`route-inventory.json`).
+ * It lists EVERY route (method, raw path, handler), so a handler whose route is
+ * registered in a DIFFERENT file than its definition — Django (`urls.py`→`views.py`),
+ * a dedicated Express routes file — is still found, matching the single-repo
+ * `http_endpoint` projection. Falls back to parsing each seed's own file when the
+ * inventory artifact is absent (an older index).
+ */
+async function deriveSeedRoutes(
+  seeds: Array<{ name: string; filePath: string }>,
+  absDir: string,
+): Promise<RouteDefinition[]> {
+  const seedNames = new Set(seeds.map(s => s.name));
+  const seen = new Set<string>();
+  const out: RouteDefinition[] = [];
+  const add = (method: string, rawPath: string, handler: string, file: string, framework: string): void => {
+    const normalizedPath = normalizeUrl(rawPath);
+    const key = `${method}\0${normalizedPath}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ file, method, path: rawPath, normalizedPath, handlerName: handler, framework, line: 0, contractSource: 'none' });
+  };
+
+  try {
+    const invPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_ROUTE_INVENTORY);
+    const { readFile } = await import('node:fs/promises');
+    const inv = JSON.parse(await readFile(invPath, 'utf-8')) as RouteInventory;
+    if (Array.isArray(inv?.routes)) {
+      for (const r of inv.routes) {
+        const simple = (r.handler ?? '').split('.').pop() ?? r.handler;
+        if (simple && seedNames.has(simple)) add(r.method, r.path, r.handler, r.file, r.framework);
+      }
+      return out; // the inventory is complete — no per-file fallback needed
+    }
+  } catch { /* no/unreadable inventory → fall back to per-seed-file extraction below */ }
+
+  const byFile = new Map<string, Set<string>>(); // file → seed handler names in it
+  for (const s of seeds) {
+    if (!byFile.has(s.filePath)) byFile.set(s.filePath, new Set());
+    byFile.get(s.filePath)!.add(s.name);
+  }
+  for (const [file, names] of byFile) {
+    // `file` is a call-graph node path — a value the analyzed repository controls via
+    // its committed `.openlore/analysis` artifacts (the index attestation is advisory).
+    // It must be confined, and the old `isAbsolute(file) ? file : resolve(...)` branch
+    // skipped confinement BY CONSTRUCTION. There is nothing to preserve: an absolute
+    // path recorded for an in-root file still resolves through safeJoin (which resolves
+    // an absolute `filePath` against the root and then checks containment), and one
+    // pointing outside the root is precisely the escape to refuse.
+    let abs: string;
+    try { abs = safeJoin(absDir, file); }
+    catch { continue; }
+    let routes;
+    try { routes = await extractRoutesFromFile(abs); }
+    catch { continue; }
+    for (const r of routes) {
+      const simple = r.handlerName.split('.').pop() ?? r.handlerName;
+      if (names.has(simple)) add(r.method, r.path, r.handlerName, r.file, r.framework);
+    }
+  }
+  return out;
 }
 
 /**
@@ -753,8 +1335,8 @@ export async function handleGetLowRiskRefactorCandidates(
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx)           return { error: 'No analysis found. Run analyze_codebase first.' };
-  if (!ctx.callGraph) return { error: 'Call graph not available. Re-run analyze_codebase.' };
+  if (!ctx)           return await diagnoseIndexUnservable(absDir);
+  if (!ctx.callGraph) return notReadyResult('Call graph not available. Re-run analyze_codebase.', 'graph-unavailable');
 
   const cg       = ctx.callGraph as SerializedCallGraph;
   const hubIds   = new Set(cg.hubFunctions.map(n => n.id));
@@ -763,7 +1345,8 @@ export async function handleGetLowRiskRefactorCandidates(
   let candidates = cg.nodes.filter(n => {
     const fanIn  = n.fanIn  ?? 0;
     const fanOut = n.fanOut ?? 0;
-    return !n.isExternal && !n.isTest && fanIn <= LOW_RISK_MAX_FAN_IN && fanOut <= LOW_RISK_MAX_FAN_OUT && !hubIds.has(n.id) && !entryIds.has(n.id);
+    // A projected declaration (an RPC, a schema, a resource) is not code to rename or rewrite.
+    return !n.isExternal && !n.isTest && !isModuleCaller(n) && !isProjectedLanguage(n.language) && fanIn <= LOW_RISK_MAX_FAN_IN && fanOut <= LOW_RISK_MAX_FAN_OUT && !hubIds.has(n.id) && !entryIds.has(n.id);
   });
 
   if (filePattern) candidates = candidates.filter(n => n.filePath.includes(filePattern));
@@ -774,11 +1357,14 @@ export async function handleGetLowRiskRefactorCandidates(
     return ra !== rb ? ra - rb : a.name.localeCompare(b.name);
   });
 
-  const top = candidates.slice(0, limit).map(n => ({
+  const shown = candidates.slice(0, limit);
+  // "Safe to rename" rests on the graph knowing every use (change: fix-unproven-absence-verdicts).
+  const uses = await listUnexplainedUses(absDir, cg, shown);
+  const top = shown.map(n => ({
     name: n.name, file: n.filePath, className: n.className ?? null, language: n.language,
     fanIn: n.fanIn ?? 0, fanOut: n.fanOut ?? 0,
     riskScore: computeRiskScore(n, 0, false),
-    rationale: 'Low fan-in, low fan-out, not a hub — safe to rename, extract, or rewrite.',
+    rationale: uses.note(n) ?? 'Low fan-in, low fan-out, not a hub — safe to rename, extract, or rewrite.',
   }));
 
   return {
@@ -800,12 +1386,14 @@ export async function handleGetLeafFunctions(
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx)           return { error: 'No analysis found. Run analyze_codebase first.' };
-  if (!ctx.callGraph) return { error: 'Call graph not available. Re-run analyze_codebase.' };
+  if (!ctx)           return await diagnoseIndexUnservable(absDir);
+  if (!ctx.callGraph) return notReadyResult('Call graph not available. Re-run analyze_codebase.', 'graph-unavailable');
 
   const cg = ctx.callGraph as SerializedCallGraph;
-  const hasOutgoing = new Set(cg.edges.filter(e => e.calleeId).map(e => e.callerId));
-  let leaves = cg.nodes.filter(n => !n.isExternal && !n.isTest && !hasOutgoing.has(n.id));
+  // A declaration binding (handler → the operation it serves) is not a call, so it does not make
+  // its caller a non-leaf; and a projected declaration is not a function at all.
+  const hasOutgoing = new Set(cg.edges.filter(e => e.calleeId && !isDeclarationEdgeKind(e.kind)).map(e => e.callerId));
+  let leaves = cg.nodes.filter(n => !n.isExternal && !n.isTest && !isModuleCaller(n) && !isProjectedLanguage(n.language) && !hasOutgoing.has(n.id));
 
   if (filePattern) leaves = leaves.filter(n => n.filePath.includes(filePattern));
 
@@ -815,12 +1403,15 @@ export async function handleGetLeafFunctions(
     return a.filePath.localeCompare(b.filePath) || a.name.localeCompare(b.name);
   });
 
-  const top = leaves.slice(0, limit).map(n => ({
+  const shown = leaves.slice(0, limit);
+  // "Unreachable" rests on the graph knowing every use (change: fix-unproven-absence-verdicts).
+  const uses = await listUnexplainedUses(absDir, cg, shown.filter(n => (n.fanIn ?? 0) === 0));
+  const top = shown.map(n => ({
     name: n.name, file: n.filePath, className: n.className ?? null, language: n.language,
     fanIn: n.fanIn ?? 0, fanOut: 0, blastRadius: 0,
     riskScore: computeRiskScore(n, 0, false),
     refactorAdvice: (n.fanIn ?? 0) === 0
-      ? 'Unreachable or dead code — safe to delete after confirmation.'
+      ? uses.note(n) ?? 'Unreachable or dead code — safe to delete after confirmation.'
       : 'Pure leaf: rewrite freely, then re-run tests for its callers.',
   }));
 
@@ -843,8 +1434,8 @@ export async function handleGetCriticalHubs(
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx)           return { error: 'No analysis found. Run analyze_codebase first.' };
-  if (!ctx.callGraph) return { error: 'Call graph not available. Re-run analyze_codebase.' };
+  if (!ctx)           return await diagnoseIndexUnservable(absDir);
+  if (!ctx.callGraph) return notReadyResult('Call graph not available. Re-run analyze_codebase.', 'graph-unavailable');
 
   const cg = ctx.callGraph as SerializedCallGraph;
   const nodeMap = new Map(cg.nodes.map(n => [n.id, n]));
@@ -855,7 +1446,7 @@ export async function handleGetCriticalHubs(
   );
 
   const hubs = cg.nodes
-    .filter(n => !n.isExternal && !n.isTest && (n.fanIn ?? 0) >= minFanIn)
+    .filter(n => !n.isExternal && !n.isTest && !isModuleCaller(n) && (n.fanIn ?? 0) >= minFanIn)
     .map(n => {
       const fanIn        = n.fanIn  ?? 0;
       const fanOut       = n.fanOut ?? 0;
@@ -896,7 +1487,7 @@ export async function handleGetCriticalHubs(
     .slice(0, limit);
 
   return {
-    totalHubs: cg.nodes.filter(n => !n.isExternal && !n.isTest && (n.fanIn ?? 0) >= minFanIn).length,
+    totalHubs: cg.nodes.filter(n => !n.isExternal && !n.isTest && !isModuleCaller(n) && (n.fanIn ?? 0) >= minFanIn).length,
     returned: hubs.length, minFanIn, hubs,
     guidance: 'Start with hubs that have the highest stabilityScore (easiest wins). Defer hubs with stabilityScore < 30 until their dependencies are cleaner.',
   };
@@ -913,15 +1504,15 @@ export async function handleGetGodFunctions(
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx)           return { error: 'No analysis found. Run analyze_codebase first.' };
-  if (!ctx.callGraph) return { error: 'Call graph not available. Re-run analyze_codebase.' };
+  if (!ctx)           return await diagnoseIndexUnservable(absDir);
+  if (!ctx.callGraph) return notReadyResult('Call graph not available. Re-run analyze_codebase.', 'graph-unavailable');
 
   const cg = ctx.callGraph as SerializedCallGraph;
   let candidates: FunctionNode[];
   if (filePath) {
     candidates = getFileGodFunctions(cg, filePath, fanOutThreshold);
   } else {
-    candidates = cg.nodes.filter(n => !n.isExternal && !n.isTest && n.fanOut >= fanOutThreshold);
+    candidates = cg.nodes.filter(n => !n.isExternal && !n.isTest && !isModuleCaller(n) && n.fanOut >= fanOutThreshold);
   }
 
   if (candidates.length === 0) {
@@ -937,6 +1528,57 @@ export async function handleGetGodFunctions(
     });
 
   return { threshold: fanOutThreshold, count: godFunctions.length, godFunctions };
+}
+
+interface FileDepEdge {
+  source: string;
+  target: string;
+  importedNames: string[];
+  isTypeOnly: boolean;
+  weight: number;
+  isCallEdge?: boolean;
+}
+interface FileDepNode {
+  id: string;
+  file: { path: string; absolutePath: string };
+  go?: GoFileFacts;
+}
+interface FileDepGraph { nodes: FileDepNode[]; edges: FileDepEdge[]; goModules?: GoModule[] }
+
+/** Why the lists for this file can miss a dependency, whatever they hold (issue #961). */
+function importsNotRead(path: string, node: FileDepNode, graph: FileDepGraph): string | undefined {
+  if (!readsImportStatements(path)) {
+    const language = detectLanguage(path);
+    const files = language === 'unknown' ? `${extname(path) || basename(path)} files` : `${language} files`;
+    const fromCalls = graph.edges.some(e => e.isCallEdge && (e.source === node.id || e.target === node.id));
+    return `OpenLore does not read the import statements of ${files}, so a list that is empty or short does not mean there is no import or importer.`
+      + (fromCalls ? ' The files listed come from resolved calls.' : '');
+  }
+  if (extname(path).toLowerCase() !== '.go') return undefined;
+  if (!graph.goModules) return 'This index was built before OpenLore read Go imports. Run "openlore analyze --reanalyze".';
+  if (!node.go) return 'This Go file could not be read when the index was built.';
+  const dir = posix.dirname(path);
+  return goModuleOfDir(graph.goModules, dir === '.' ? '' : dir)
+    ? undefined
+    : 'No go.mod in the indexed folder covers this file, so its imports cannot be matched to files.';
+}
+
+/**
+ * The imports a file declares when none reached a file of the graph, and the ones among them that
+ * name a path of this repository. Undefined when the file declares none or cannot be read.
+ */
+async function declaredImports(
+  absDir: string, path: string, graph: FileDepGraph,
+): Promise<{ declared: string[]; inRepository: string[] } | undefined> {
+  const content = await readFileConfined(absDir, path, SOURCE_SCAN_MAX_FILE_BYTES).catch(() => undefined);
+  if (content === undefined) return undefined;
+  const analysis = new ImportExportParser().parseContent(path, content);
+  if (analysis.imports.length === 0) return undefined;
+  const inRepository = analysis.imports.filter(imp => analysis.go
+    ? graph.goModules?.some(m => isUnderGoModule(imp.source, m))
+    : imp.isRelative);
+  const sources = (list: typeof analysis.imports): string[] => [...new Set(list.map(imp => imp.source))];
+  return { declared: sources(analysis.imports), inRepository: sources(inRepository) };
 }
 
 /**
@@ -961,15 +1603,30 @@ export async function handleGetFileDependencies(
   // ordinary "no dependency graph found" and say nothing.
   const depGraphPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH);
 
-  let graph: ReturnType<typeof parseDependencyGraph>;
+  // One parse per version of the artifact, not one per call: returning a single file's
+  // edges used to cost a full parse of a repo-sized dependency graph every invocation.
+  // Shares `readDependencyGraphCached` with orient's architecture-rule scan, so the
+  // artifact is parsed, validated and retained once for both.
+  // (change: optimize-serving-hot-path-caches)
+  // Falls back to a live partial first-run index, so this tool answers from the flushed graph
+  // during a first build instead of a dead end (change: refine-first-run-partial-serving).
+  let graph: FileDepGraph | null;
   try {
-    const { readFile } = await import('node:fs/promises');
-    const raw = await readFile(depGraphPath, 'utf-8');
-    graph = parseDependencyGraph(raw, absDir);
+    const stored = await readDependencyGraphOrPartial<import('../../analyzer/dependency-graph.js').DependencyGraphResult>(
+      dirname(depGraphPath), basename(depGraphPath),
+    );
+    graph = hydrateDependencyGraph(stored, absDir);
   } catch (err) {
     if (err instanceof IncompatibleDependencyPathError) return { error: err.message };
-    return { error: 'No dependency graph found. Run "openlore analyze" first.' };
+    graph = null;
   }
+  if (!graph) {
+    return notReadyResult('No dependency graph found. Run "openlore analyze" first.', 'index-absent');
+  }
+  // The id→path index is rebuilt per call rather than cached alongside the graph: it is
+  // an O(nodes) walk of an already-parsed array, and caching it under a second
+  // derivation key would retain a SECOND copy of a repo-sized artifact.
+  const nodeIdToPath = new Map(graph.nodes.map(n => [n.id, n.file?.path ?? n.id]));
 
   // Prefer an exact path. On POSIX, a\b and a/b are distinct filenames.
   // Accept Windows-style input as a fallback for clients on another OS.
@@ -984,8 +1641,6 @@ export async function handleGetFileDependencies(
   if (!node) {
     return { error: `File not found in dependency graph: ${filePath}`, hint: 'Use a relative path from the project root, e.g. "src/core/analyzer/vector-index.ts"' };
   }
-
-  const nodeIdToPath = new Map(graph.nodes.map(n => [n.id, n.file?.path ?? n.id]));
 
   const imports = (direction === 'imports' || direction === 'both')
     ? graph.edges
@@ -1007,13 +1662,40 @@ export async function handleGetFileDependencies(
         }))
     : undefined;
 
+  // An empty list says why it is empty (issue #961): "no imports", "only packages", and "not read"
+  // must not look the same.
+  const path = node.file?.path ?? filePath;
+  let importsNotAssessed = importsNotRead(path, node, graph);
+  let declared: string[] | undefined;
+  if (!importsNotAssessed && imports?.length === 0) {
+    const found = await declaredImports(absDir, path, graph);
+    declared = found?.declared;
+    if (found && found.inRepository.length > 0) {
+      importsNotAssessed = `${found.inRepository.length} import(s) name a path of this repository but no file of the index: ${found.inRepository.slice(0, 5).join(', ')}${found.inRepository.length > 5 ? ', …' : ''}.`;
+    }
+  }
+  // A Go import is of a package. A file that declares only methods has importers of its package and
+  // none of its own names, so an empty `importedBy` names them.
+  let packageImportedBy: string[] | undefined;
+  if (importedBy?.length === 0 && node.go) {
+    const siblings = new Set(graph.nodes
+      .filter(n => n.id !== node.id && n.go?.package === node.go?.package && posix.dirname(n.file?.path ?? '') === posix.dirname(path))
+      .map(n => n.id));
+    packageImportedBy = [...new Set(graph.edges
+      .filter(e => siblings.has(e.target) && !siblings.has(e.source) && e.source !== node.id && !e.isCallEdge)
+      .map(e => nodeIdToPath.get(e.source) ?? e.source))].sort();
+  }
+
   return {
-    filePath: node.file.path,
+    filePath: node.file?.path,
     direction,
     importsCount: imports?.length ?? null,
     importedByCount: importedBy?.length ?? null,
     imports,
     importedBy,
+    ...(declared ? { declaredImports: declared } : {}),
+    ...(packageImportedBy?.length ? { packageImportedBy } : {}),
+    ...(importsNotAssessed ? { importsNotAssessed } : {}),
   };
 }
 
@@ -1041,19 +1723,33 @@ export async function handleTraceExecutionPath(
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx)           return { error: 'No analysis found. Run analyze_codebase first.' };
-  if (!ctx.callGraph) return { error: 'Call graph not available. Re-run analyze_codebase.' };
+  if (!ctx)           return await diagnoseIndexUnservable(absDir);
+  if (!ctx.callGraph) return notReadyResult('Call graph not available. Re-run analyze_codebase.', 'graph-unavailable');
 
   const cg = ctx.callGraph as SerializedCallGraph;
-  const { nodeMap, forward } = buildAdjacency(cg, { directResolvedOnly });
+  // The one traversal structure for this artifact generation; the DFS below walks
+  // it instead of a per-call adjacency rebuild (change: optimize-reachability-precompute).
+  // `neighborIds` preserves the edge-insertion order the old `Set` yielded, so the
+  // first `maxPaths` paths enumerated — and hence the payload — are unchanged.
+  const nodeMap = new Map(cg.nodes.map(n => [n.id, n]));
+  const traversal = await loadTraversalIndex(absDir, cg);
+  const edgeFilter = { directResolvedOnly };
 
   const entryLower  = entryFunction.toLowerCase();
   const targetLower = targetFunction.toLowerCase();
-  const entryMatches  = cg.nodes.filter(n => !n.isTest && n.name.toLowerCase().includes(entryLower));
-  const targetMatches = cg.nodes.filter(n => !n.isTest && n.name.toLowerCase().includes(targetLower));
+  const byName = (name: string) => cg.nodes.filter(n => !n.isTest && n.name === name);
+  const byId = (id: string) => nodeMap.get(id);
+  const entryMatches  = resolveQualifiedSymbol(entryFunction, byName, byId)
+    ?? cg.nodes.filter(n => !n.isTest && n.name.toLowerCase().includes(entryLower));
+  const targetMatches = resolveQualifiedSymbol(targetFunction, byName, byId)
+    ?? cg.nodes.filter(n => !n.isTest && n.name.toLowerCase().includes(targetLower));
 
-  if (entryMatches.length === 0)  return { error: `No function matching "${entryFunction}" found in call graph.` };
-  if (targetMatches.length === 0) return { error: `No function matching "${targetFunction}" found in call graph.` };
+  if (entryMatches.length === 0) {
+    return { error: await notFoundMessage(absDir, [entryFunction], `No function matching "${entryFunction}" found in call graph.`) };
+  }
+  if (targetMatches.length === 0) {
+    return { error: await notFoundMessage(absDir, [targetFunction], `No function matching "${targetFunction}" found in call graph.`) };
+  }
 
   // Prefer EXACT name matches when any exist (same as find_path). Otherwise a query
   // like "area" also resolves "totalArea", and the DFS — which stops at the first
@@ -1093,7 +1789,8 @@ export async function handleTraceExecutionPath(
       const reached = valueReachableLines(fnCfg, valueParam);
       const allowed = new Set<string>();
       for (const e of ctx.edgeStore.getCallees(entry.id)) {
-        if (e.line != null && reached.has(e.line) && e.calleeId) allowed.add(e.calleeId);
+        if ((!directResolvedOnly || e.confidence !== 'synthesized')
+          && e.line != null && reached.has(e.line) && e.calleeId) allowed.add(e.calleeId);
       }
       allowedFirstHop.set(entry.id, allowed);
     }
@@ -1112,9 +1809,37 @@ export async function handleTraceExecutionPath(
 
   const targetIds = new Set(targetNodes.map(n => n.id));
   const allPaths: string[][] = [];
+  // Enumerate ONE past the cap: finding maxPaths+1 is the only way to distinguish
+  // "exactly maxPaths exist" from "more exist and were dropped". Reporting truncation
+  // on the first is an honesty feature over-claiming, which is its own defect.
+  const enumerationCap = maxPaths + 1;
+
+  // Hops from each node to the nearest target (one backward BFS). The DFS skips a
+  // neighbor that cannot reach a target within the remaining depth. Without this, an
+  // out-of-reach target made the DFS enumerate every simple path up to maxDepth —
+  // synchronously, so it blocked the whole MCP server (tool timeout, stdin EOF and
+  // SIGTERM included) for tens of minutes on a 2,000-function graph.
+  const distToTarget = new Map<string, number>();
+  const queue = [...targetIds];
+  for (const id of queue) distToTarget.set(id, 0);
+  for (let head = 0; head < queue.length; head++) {
+    const id = queue[head];
+    const next = distToTarget.get(id)! + 1;
+    if (next > maxDepth) continue;
+    for (const callerId of traversal.neighborIds(id, 'backward', edgeFilter)) {
+      if (distToTarget.has(callerId)) continue;
+      distToTarget.set(callerId, next);
+      queue.push(callerId);
+    }
+  }
+  // The distance bound ignores the simple-path rule, so a pathological graph can still
+  // branch widely; a fixed expansion budget keeps the call bounded and is disclosed.
+  let expansionsLeft = TRACE_PATH_EXPANSION_BUDGET;
+  let budgetExhausted = false;
 
   function dfs(currentId: string, path: string[], visited: Set<string>): void {
-    if (allPaths.length >= maxPaths) return;
+    if (allPaths.length >= enumerationCap || budgetExhausted) return;
+    if (--expansionsLeft < 0) { budgetExhausted = true; return; }
     if (targetIds.has(currentId) && path.length > 1) {
       allPaths.push([...path]);
       return; // don't traverse past the target
@@ -1122,8 +1847,10 @@ export async function handleTraceExecutionPath(
     if (path.length > maxDepth) return;
     // At the first hop from an entry, honor the value-level data-dependence filter.
     const firstHopFilter = path.length === 1 && allowedFirstHop?.has(path[0]) ? allowedFirstHop.get(path[0]) : undefined;
-    for (const neighborId of forward.get(currentId) ?? []) {
+    for (const neighborId of traversal.neighborIds(currentId, 'forward', edgeFilter)) {
       if (firstHopFilter && !firstHopFilter.has(neighborId)) continue;
+      const remaining = distToTarget.get(neighborId);
+      if (remaining === undefined || remaining > maxDepth - path.length) continue;
       if (!visited.has(neighborId)) {
         visited.add(neighborId);
         path.push(neighborId);
@@ -1135,8 +1862,17 @@ export async function handleTraceExecutionPath(
   }
 
   for (const entry of entryNodes) {
-    if (allPaths.length >= maxPaths) break;
+    if (allPaths.length >= enumerationCap) break;
     dfs(entry.id, [entry.id], new Set([entry.id]));
+  }
+  const truncated = allPaths.length > maxPaths;
+  // Sort BEFORE dropping the surplus. Enumeration is depth-first, so the extra path
+  // is simply the last one found — and it can be the SHORTEST. Trimming by
+  // enumeration order and then sorting would discard a better answer that had
+  // already been computed, and report a longer chain as `shortestPathFound`.
+  if (truncated) {
+    allPaths.sort((a, b) => a.length - b.length);
+    allPaths.length = maxPaths;
   }
 
   // Confidence boundary: the returned paths ARE the answer; their edges are the
@@ -1150,37 +1886,80 @@ export async function handleTraceExecutionPath(
       entryFunction,
       targetFunction,
       pathsFound: 0,
-      message: `No execution path found from "${entryFunction}" to "${targetFunction}" within depth ${maxDepth}.`,
+      message: budgetExhausted
+        ? `No execution path found from "${entryFunction}" to "${targetFunction}" before the search budget ran out; one may still exist within depth ${maxDepth}.`
+        : `No execution path found from "${entryFunction}" to "${targetFunction}" within depth ${maxDepth}.`,
+      ...(budgetExhausted ? { searchBudgetExhausted: true } : {}),
       hint: 'Try increasing maxDepth, or check whether both functions are in the same connected component of the call graph.',
       ...(valueLevelInfo ? { valueLevel: valueLevelInfo } : {}),
-      confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains([], pairIndex), staleness: traceStaleness }),
+      confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains([], pairIndex), staleness: traceStaleness, integrity: ctx?.integrity, repair: repairDisclosure(absDir) }),
     };
   }
 
   allPaths.sort((a, b) => a.length - b.length);
 
+  const returnedPairs = new Set<string>();
+  for (const path of allPaths) {
+    for (let index = 0; index + 1 < path.length; index++) {
+      returnedPairs.add(`${path[index]}\0${path[index + 1]}`);
+    }
+  }
+  const edgesByPair = new Map<string, EdgeReceipt>();
+  for (const edge of cg.edges) {
+    if (!edge.calleeId) continue;
+    if (directResolvedOnly && edge.confidence === 'synthesized') continue;
+    const key = `${edge.callerId}\0${edge.calleeId}`;
+    if (returnedPairs.has(key)) collectEdgeReceipt(edgesByPair, key, edge);
+  }
+
   const paths = allPaths.map(pathIds => {
-    const steps = pathIds.map(id => {
+    const steps = pathIds.map((id, index) => {
       const node = nodeMap.get(id);
-      return node
-        ? { name: node.name, file: node.filePath, className: node.className ?? null }
-        : { name: id, file: '', className: null };
+      const nextId = pathIds[index + 1];
+      const edgeReceipt = nextId ? edgesByPair.get(`${id}\0${nextId}`) : undefined;
+      const callsNext = edgeReceipt
+        ? callSiteEvidence(edgeReceipt.edges, callerId => nodeMap.get(callerId) ?? null, directResolvedOnly, edgeReceipt.truncated)
+        : undefined;
+      // The step a synthesized edge reaches names its rule, so a message or event hop never reads as
+      // a call (change: label-synthesized-hops).
+      const via = index > 0 ? hopVia(pairIndex.get(pathIds[index - 1] + '\x00' + id)) : undefined;
+      const base = {
+        ...(node
+          ? { name: node.name, file: node.filePath, className: node.className ?? null }
+          : { name: id, file: '', className: null }),
+        ...(via ? { via } : {}),
+      };
+      if (!callsNext || callsNext.items.length === 0) return base;
+      const { items, ...receipt } = callsNext;
+      return { ...base, callsNext: items, callsNextReceipt: receipt };
     });
     return {
       hops: pathIds.length - 1,
-      chain: steps.map(s => s.name).join(' → '),
+      chain: steps.map(s => ('via' in s && s.via ? `${s.name} [via ${s.via}]` : s.name)).join(' → '),
       steps,
     };
   });
 
-  return {
+  const result = {
     entryFunction:  entryNodes[0].name,
     targetFunction: targetNodes[0].name,
     pathsFound: paths.length,
     maxDepth,
-    shortestPath: paths[0].chain,
+    maxPaths,
+    // Name the claim honestly: with enumeration truncated this is the shortest path
+    // FOUND, and a shorter one may exist among those never enumerated.
+    ...(truncated
+      ? {
+          truncated: {
+            reason: `path enumeration stopped at maxPaths=${maxPaths}; more paths may exist and a shorter one may not have been enumerated`,
+          },
+          shortestPathFound: paths[0].chain,
+        }
+      : { shortestPath: paths[0].chain }),
     paths,
+    ...(budgetExhausted ? { searchBudgetExhausted: true } : {}),
     ...(valueLevelInfo ? { valueLevel: valueLevelInfo } : {}),
-    confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains(allPaths, pairIndex), staleness: traceStaleness }),
+    confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains(allPaths, pairIndex), staleness: traceStaleness, integrity: ctx?.integrity, repair: repairDisclosure(absDir) }),
   };
+  return withIndexStaleness(absDir, result, ctx);
 }

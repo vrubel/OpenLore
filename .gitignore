@@ -18,6 +18,8 @@ Thumbs.db
 !.claude/commands
 .openlore/
 .mcp.json
+# The Claude Code plugin's MCP config ships with the plugin.
+!plugin/.mcp.json
 .cursor/
 
 # --------------------
@@ -60,12 +62,11 @@ env/
 # --------------------
 # Node/JS Specific
 # --------------------
-# No trailing slash, deliberately. With `node_modules/` git ignores the DIRECTORY and
-# nothing else — a `node_modules` SYMLINK is a file, so it was not covered, and one
-# pointing at /home/<someone>/Projects/openlore-review/node_modules was committed and
-# shipped in the v2.1.3-ru15 and -ru16 tags. A fresh clone self-heals on `npm ci`, but
-# on a machine where that absolute path exists the install walks into someone else's
-# tree. The pattern below matches the symlink too.
+# No trailing slash: `node_modules/` matches only a DIRECTORY, so a SYMLINK named
+# node_modules — which is how a developer shares one install across git worktrees — was not
+# ignored, and got committed as an absolute path pointing at that developer's machine. Any
+# clone that then ran `npm ci` had the directory it pointed at emptied first
+# (`npm warn reify Removing non-directory …`). Keep this pattern slash-free.
 node_modules
 .pnpm-store/
 /jspm_packages/
@@ -196,6 +197,10 @@ test-results/
 result
 docker/
 docker-compose.yml
+# IaC test fixtures are deliberately named docker/ and docker-compose.yml
+# (add-docker-container-graph); they must be tracked despite the broad ignores above.
+!src/core/analyzer/iac/fixtures/docker/
+!src/core/analyzer/iac/fixtures/docker/**
 # (ARCHITECTURE.md now lands in .openlore/analysis/ — covered by .openlore/ above — Spec 26 B3)
 # openspec: the blanket `openspec/` silently ignored the ADR files written by
 # `openlore decisions --sync` (dogfooding, spec 15). Keep ignoring untracked

@@ -13,9 +13,13 @@
  * declares no perimeter, that is a pass-through and nothing changes.
  */
 
-import { writeFile, mkdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join, basename, isAbsolute } from 'node:path';
 import { reassertWriteDir, writeUnderApprovedDir } from '../services/write-target.js';
+import { createHash } from 'node:crypto';
+import { atomicWriteFile } from '../decisions/atomic-store.js';
+import { writeJsonAtomicStreaming } from './json-stream.js';
+import { withAnalysisLock } from '../runtime/advisory-lock.js';
 import {
   TOKENS_PER_CHAR_DEFAULT,
   PHASE2_FILE_CONTENT_MAX_CHARS,
@@ -29,8 +33,30 @@ import {
   ARTIFACT_ROUTE_INVENTORY,
   ARTIFACT_UI_INVENTORY,
   ARTIFACT_CALL_GRAPH_DB,
-  OPENLORE_CONFIG_REL_PATH,
+  ARTIFACT_STYLE_FINGERPRINT,
+  ARTIFACT_PARSE_HEALTH,
+  ARTIFACT_SKIPPED_SOURCE,
+  ARTIFACT_LOG_TEMPLATES,
+  ARTIFACT_FFI_BINDINGS,
+  ARTIFACT_DYNAMIC_BOUNDARY,
+  MAX_HTML_INLINE_SCRIPT_CHARS,
+  SOURCE_SCAN_MAX_FILE_BYTES,
+  OPENSPEC_DIR,
 } from '../../constants.js';
+import { graphDigest, writeTraversalIndexArtifact } from './condensation.js';
+import { CfgSpill, sweepLeakedCfgSpills } from './cfg-spill.js';
+import { buildStyleFingerprint, type StyleFingerprint } from './style-fingerprint.js';
+import { buildParseHealthReport, isLossyUtf8, type ParseHealthReport, type FileParseHealth } from './parse-health.js';
+import { buildSkippedSourceReport, type SkippedSourceReport } from './skipped-source.js';
+import { buildDynamicBoundaryReport, type DynamicBoundaryReport } from './dynamic-boundary.js';
+import { buildLogTemplateReport, type LogTemplateReport } from './log-template-extractor.js';
+import { buildFfiReport, type FfiReport } from './ffi-bindings.js';
+import {
+  resolveMemoryStrategy,
+  withCfgOverlayShed,
+  SHED_DEEP_ANALYSIS_FILE_CAP,
+  type MemoryDegradation,
+} from './memory-strategy.js';
 import type { ScoredFile, ProjectType } from '../../types/index.js';
 import type { RepositoryMap } from './repository-mapper.js';
 import type { DependencyGraphResult } from './dependency-graph.js';
@@ -41,6 +67,23 @@ import type { RouteInventory } from './http-route-parser.js';
 import type { MiddlewareEntry } from './middleware-extractor.js';
 import type { EnvVar } from './env-extractor.js';
 import { t } from '../../utils/i18n.js';
+import type { DatastoreAccessIndex } from './datastore-access.js';
+import { classifyDomainFile } from './domain-naming.js';
+import {
+  reconcileRepositoryDomains,
+  type DomainCandidateDecision,
+  type DomainDecisionSummary,
+  type DomainEvidenceRole,
+  type DomainReconciliationResult,
+} from './domain-reconciliation.js';
+
+function escapeMarkdownInline(value: string): string {
+  return value
+    // eslint-disable-next-line no-control-regex -- escape repository-controlled line/control bytes
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, character =>
+      `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`)
+    .replace(/([\\`*_[\]<>#])/g, '\\$1');
+}
 
 // Canonical cross-language test-file predicate. Re-exported here for the many
 // existing importers (e.g. spec-pipeline); the call-graph builder imports the
@@ -49,31 +92,39 @@ export { isTestFile } from './test-file.js';
 import { isTestFile } from './test-file.js';
 import { stringifyArtifact } from './artifact-json.js';
 
+import { describePass1Cache, type BufferedPass1FactCache } from './pass1-fact-cache.js';
+import { confinedMkdir, confinedRm, outputWriteRoot } from '../../utils/path-confinement.js';
+
 /**
- * Element counts that drive the size of llm-context.json, for the error raised
- * when it no longer fits into a single JSON string. The call graph dominates the
- * artifact (measured on a 593-file repository: 6 088 439 of 7 052 971 chars,
- * 86%), so naming its counts points straight at what has to be narrowed.
+ * Deterministically shuffle `items`, seeded from a hash of the sorted string keys.
  *
- * Every array of the serialised graph is counted, not just nodes/edges:
- * `hubFunctions` and `entryPoints` hold full FunctionNode copies rather than
- * ids, so they carry real weight and would otherwise be invisible in the report.
+ * Artifact bytes must be a pure function of the input (decision c6d1ad07): the
+ * phase-3 validation sample embedded in llm-context.json needs the "spread across
+ * leaves" intent WITHOUT the non-determinism of `Math.random()`. The seed is
+ * DERIVED from the candidate set (not a chosen constant), so identical input trees
+ * shuffle identically on every machine, and a different candidate set reshuffles.
+ * mulberry32 is a small, well-distributed PRNG; the Fisher-Yates itself is unchanged.
  */
-function describeContextScale(ctx: LLMContext): string {
-  const parts = [`${ctx.signatures?.length ?? 0} file signature(s)`];
-  const cg = ctx.callGraph;
-  if (cg) {
-    const counts: Array<[string, unknown]> = [
-      ['node', cg.nodes], ['edge', cg.edges], ['class', cg.classes],
-      ['inheritance edge', cg.inheritanceEdges], ['hub', cg.hubFunctions],
-      ['entry point', cg.entryPoints], ['layer violation', cg.layerViolations],
-    ];
-    const shown = counts
-      .filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
-      .map(([label, arr]) => `${(arr as unknown[]).length} ${label}(s)`);
-    if (shown.length > 0) parts.push(`call graph ${shown.join(' / ')}`);
+function seededShuffle<T>(items: readonly T[], keyOf: (item: T) => string): T[] {
+  const seedHex = createHash('sha1')
+    .update([...items].map(keyOf).sort().join('\n'))
+    .digest('hex')
+    .slice(0, 8);
+  let state = parseInt(seedHex, 16) >>> 0;
+  // mulberry32
+  const next = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const shuffled = [...items];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(next() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
   }
-  return parts.join(', ');
+  return shuffled;
 }
 
 // ============================================================================
@@ -166,6 +217,10 @@ export interface DetectedDomain {
   files: string[];
   entities: string[];
   keyFile: string | null;
+  /** Production files that established this domain. */
+  definingFiles?: string[];
+  /** Behavioral evidence attached only after domain reconciliation. */
+  supportingFiles?: string[];
 }
 
 /**
@@ -210,6 +265,14 @@ export interface RepoStructure {
     layers: ArchitectureLayer[];
   };
   domains: DetectedDomain[];
+  /** Bounded, deterministic audit trail for raw domain-candidate dispositions. */
+  domainDecisions?: DomainCandidateDecision[];
+  /** Explicit receipt when the bounded candidate-decision audit trail is truncated. */
+  domainDecisionSummary?: DomainDecisionSummary;
+  /** Analyzed source files not represented by any detected domain. */
+  undomained?: string[];
+  /** Role-aware disclosure for analyzed files outside final domains. */
+  undomainedEvidence?: DomainEvidenceRole[];
   entryPoints: EntryPointInfo[];
   dataFlow: DataFlowInfo;
   keyFiles: KeyFiles;
@@ -232,6 +295,10 @@ export interface RepoStructure {
     edgeCount: number;
     cycleCount: number;
     clusterCount: number;
+    /** Raw directory + graph candidates observed before reconciliation. */
+    rawDomainCandidateCount?: number;
+    /** Generation-ready domains after reconciliation. */
+    finalDomainCount?: number;
   };
 }
 
@@ -261,6 +328,26 @@ export interface LLMContext {
   /** Static call graph: function→function relationships across all TS/Python files */
   callGraph?: import('./call-graph.js').SerializedCallGraph;
   /**
+   * Digest over exactly the call-graph facts the precomputed traversal structure
+   * depends on (change: shrink-traversal-index-invalidation-scope). Written here so
+   * a reader recovers the persisted structure's invalidation key from the parsed
+   * context — no hashing of the artifact on the read path — and so an incremental
+   * flush that leaves the graph untouched carries it through unchanged, keeping the
+   * structure valid. Absent when there is no `callGraph`.
+   */
+  graphDigest?: string;
+  /** Reconciled ownership domains shared by standalone and agent-hosted consumers. */
+  domains?: DetectedDomain[];
+  /**
+   * Present ONLY on a partial first-run index (change: refine-first-run-partial-serving),
+   * which lives in its own runtime directory and is never an analysis artifact. Its
+   * presence on a parsed context is the single signal that says "this answer was computed
+   * from an index that is still being built" — the completeness receipt every consumer
+   * discloses, and the reason negative conclusions are withheld. A published analysis
+   * never carries it.
+   */
+  partial?: import('../runtime/partial-index.js').PartialIndexStamp;
+  /**
    * Per-function CFG + reaching-definitions overlay (spec:
    * add-intraprocedural-cfg-dataflow-overlay). Transient: written to the SQLite
    * store but STRIPPED before llm-context.json is persisted, so it never enters
@@ -277,6 +364,77 @@ export interface AnalysisArtifacts {
   summaryMarkdown: string;
   dependencyDiagram: string;
   llmContext: LLMContext;
+  /**
+   * Descriptive per-language idiom profile (change: add-codebase-style-fingerprint), computed in
+   * the call-graph AST walk and rolled up to repo/region/file. Absent when no supported language
+   * is present (fail-soft). Persisted as its own `style-fingerprint.json` to keep the hot
+   * llm-context.json lean.
+   */
+  styleFingerprint?: StyleFingerprint;
+  /**
+   * Per-file parse health (change: add-parse-health-boundary-disclosure): the files where
+   * extraction silently under-produced (tree-sitter ERROR/MISSING regions, a swallowed parse
+   * failure, or a lossy encoding decode), rolled up per language. Absent on a clean repo (no
+   * artifact written), so a healthy repo pays zero. Persisted as its own `parse-health.json`.
+   */
+  parseHealth?: ParseHealthReport;
+  /**
+   * Dispatch the call-graph resolver cannot follow — reflection, computed members, `eval`, DI
+   * resolution — recorded per file and rolled up (change: disclose-dynamic-boundary-regions).
+   * Absent when the repository records no site, so a repo with no dynamic dispatch pays zero.
+   * Persisted as its own `dynamic-boundary.json`.
+   */
+  dynamicBoundary?: DynamicBoundaryReport;
+  /**
+   * Log and error message templates by file (change: add-log-anchor-conclusions). Absent when no
+   * file of a template language was walked. Persisted as its own `log-templates.json`.
+   */
+  logTemplates?: LogTemplateReport;
+  /** Cross-language bindings and computed foreign names (change: add-ffi-boundary-edges). Absent when none. */
+  ffiBindings?: FfiReport;
+  /**
+   * The source files git tracks that the walk did NOT index, each with its skip reason, plus the
+   * reason git's file list was unavailable when it was (change: index-committed-build-sources).
+   * Absent only when there is nothing at all to disclose — no skip, no count, no opened folder,
+   * no cap, and a readable list (see `buildSkippedSourceReport`). Persisted as its own
+   * `skipped-source.json`.
+   */
+  skippedSource?: SkippedSourceReport;
+  /**
+   * A one-line note about the Pass-1 extraction lane, present ONLY when something degraded
+   * (change: optimize-parallel-extraction-pool) — a worker failed, or the worker pool could
+   * not be used at all. It describes HOW the facts were computed, never WHAT they are.
+   * Returned rather than logged
+   * because `build()` also runs inside `openlore mcp`, whose stdout is the JSON-RPC channel;
+   * only the CLI renders it.
+   */
+  extractionLaneNote?: string;
+  /**
+   * A one-line note naming how many files reused memoized Pass-1 facts, how many were
+   * re-extracted, and — when nothing was reused — why (change: optimize-hash-keyed-analyze).
+   * Set whenever a memo was consulted; unlike the lane note this is not a degradation report
+   * but the standing disclosure that keeps the reused lane from being silent.
+   *
+   * RETURNED, never logged, for the same stdout reason as {@link extractionLaneNote}: this
+   * code path also runs inside the stdio MCP server. Today only the CLI epilogue renders it,
+   * so an embedded caller that wants the disclosure must read it from here — exactly as with
+   * {@link extractionLaneNote}.
+   */
+  pass1CacheNote?: string;
+  /**
+   * What the graceful-degradation ladder shed under memory pressure, if anything (change:
+   * make-analyze-scale-to-any-repo). Undefined at full fidelity. Also recorded inside
+   * {@link parseHealth} for persistence; surfaced here too so a caller renders the one-line CLI
+   * disclosure without re-reading the artifact — the same pattern as {@link extractionLaneNote}.
+   */
+  memoryDegradation?: MemoryDegradation;
+}
+
+/** Pass-1 memo rows to persist, plus the live path set the memo is pruned against. */
+interface Pass1MemoWrite {
+  stamp: string;
+  rows: Array<{ filePath: string; contentHash: string; facts: string }>;
+  analyzedPaths: string[];
 }
 
 /**
@@ -288,6 +446,8 @@ export interface EnrichmentData {
   routeInventory?: RouteInventory;
   middleware?: MiddlewareEntry[];
   envVars?: EnvVar[];
+  /** Which code reads and writes each table; written to its own artifact, not into repo-structure. */
+  datastoreAccess?: DatastoreAccessIndex;
 }
 
 /**
@@ -304,6 +464,24 @@ export interface ArtifactGeneratorOptions {
   maxValidationFiles?: number;
   /** Approximate tokens per character for estimation */
   tokensPerChar?: number;
+  /**
+   * Re-extract every file instead of reusing memoized Pass-1 facts, then repopulate the memo
+   * (change: optimize-hash-keyed-analyze). The reference output the reused lane is verified
+   * against.
+   *
+   * Deliberately NOT called `force`. "Force" already means "do not skip this run" to every
+   * caller that has one, and most of those callers — a daemon rebuilding after an edit batch,
+   * a watcher healing a stale store — want exactly the re-analysis and none of the re-parsing.
+   * Conflating the two would have removed the benefit from precisely the incremental workload
+   * this exists for. `analyze --force` on the command line sets both, because a human typing
+   * it is asking to trust nothing.
+   */
+  reExtract?: boolean;
+  /**
+   * The spec root (`openspecPath`), repository-relative and POSIX-separated, that suggested spec
+   * paths are written under. Default `openspec`; `.` puts `specs/` at the repository root.
+   */
+  specRoot?: string;
 }
 
 /**
@@ -357,6 +535,37 @@ export function repoStructureToRepoMap(rs: RepoStructure): RepositoryMap {
  */
 export class AnalysisArtifactGenerator {
   private options: Required<ArtifactGeneratorOptions>;
+  /** Style fingerprint computed during the last generateLLMContext (call-graph walk). */
+  private _styleFingerprint?: StyleFingerprint;
+  /** Parse-health report computed during the last generateLLMContext (call-graph walk). */
+  private _parseHealth?: ParseHealthReport;
+  /** Dynamic-boundary report computed during the last generateLLMContext (call-graph walk). */
+  private _dynamicBoundary?: DynamicBoundaryReport;
+  private _logTemplates?: LogTemplateReport;
+  private _ffiBindings?: FfiReport;
+  /**
+   * What the graceful-degradation ladder shed on the last build under memory pressure, if anything
+   * (change: make-analyze-scale-to-any-repo). Undefined at full fidelity. Also folded into
+   * `_parseHealth` for persistence; kept here so callers can render the one-line CLI disclosure
+   * without re-reading the artifact.
+   */
+  private _memoryDegradation?: MemoryDegradation;
+  /** Pass-1 extraction-lane degradation note from the last generateLLMContext, if any. */
+  private _extractionLaneNote?: string;
+  /**
+   * Pass-1 memo rows produced by the last generateLLMContext, plus the paths that were
+   * analyzed (so rows for deleted files can be pruned). Persisted by generateAndSave through
+   * the same store handle that rebuilds the graph (change: optimize-hash-keyed-analyze).
+   */
+  private _pass1Memo?: Pass1MemoWrite;
+  /** SHA-256 of the bytes each analyzed file was read as; written beside the graph. */
+  private _fileHashes?: Map<string, string>;
+  /** Fresh fact digests from this build's Pass 1, and the paths it analyzed (add-incremental-early-cutoff). */
+  private _factDigests?: { fresh: Map<string, string | undefined>; analyzedPaths: string[] };
+  /** Off-heap overlay hand-off for this build; drained into `cfg_overlay` after `clearAll()`. */
+  private _cfgSpill: CfgSpill | undefined;
+  /** Files reused vs. re-extracted on the last build — surfaced by the analyze summary. */
+  private _pass1CacheNote?: string;
 
   constructor(options: ArtifactGeneratorOptions) {
     this.options = {
@@ -365,7 +574,22 @@ export class AnalysisArtifactGenerator {
       maxDeepAnalysisFiles: options.maxDeepAnalysisFiles ?? 20,
       maxValidationFiles: options.maxValidationFiles ?? 5,
       tokensPerChar: options.tokensPerChar ?? TOKENS_PER_CHAR_DEFAULT,
+      reExtract: options.reExtract ?? false,
+      specRoot: options.specRoot ?? OPENSPEC_DIR,
     };
+  }
+
+  /**
+   * Files an enrichment scan refused for their size, reported by the scan that enforced the cap.
+   * Recorded here so they reach `parse-health.json` — the one artifact every health surface reads
+   * — instead of only a transient progress warning (change:
+   * fix-retrieval-coverage-over-unread-content).
+   */
+  private _enrichmentSizeCapped = new Map<string, string>();
+
+  /** Called by the analysis pipeline before {@link generate}, once the enrichment scans are done. */
+  recordEnrichmentSizeCaps(paths: Iterable<[string, string]>): void {
+    this._enrichmentSizeCapped = new Map(paths);
   }
 
   /**
@@ -376,17 +600,55 @@ export class AnalysisArtifactGenerator {
     depGraph: DependencyGraphResult,
     enrichment?: EnrichmentData
   ): Promise<AnalysisArtifacts> {
-    // Generate each artifact
+    // Preserve the pre-call-graph dependency artifacts before generateLLMContext injects
+    // synthesized cross-file call edges into depGraph for traversal consumers.
     const repoStructure = this.generateRepoStructure(repoMap, depGraph, enrichment);
-    const summaryMarkdown = this.generateSummaryMarkdown(repoMap, depGraph, repoStructure);
     const dependencyDiagram = this.generateDependencyDiagram(depGraph);
+    let summaryMarkdown = this.generateSummaryMarkdown(repoMap, depGraph, repoStructure);
     const llmContext = await this.generateLLMContext(repoMap, depGraph);
+    llmContext.domains = repoStructure.domains;
+    const domainFiles = new Set(repoStructure.domains.flatMap(domain => domain.files));
+    const undomained = [...new Set(
+      repoMap.allFiles.map(file => file.path).filter(path => !domainFiles.has(path)),
+    )].sort();
+    const scoredByPath = new Map(repoMap.allFiles.map(file => [file.path, file]));
+    const evidenceByPath = new Map((repoStructure.undomainedEvidence ?? []).map(item => [item.path, item]));
+    for (const path of undomained) {
+      const scored = scoredByPath.get(path);
+      if (scored) evidenceByPath.set(path, { path, ...classifyDomainFile(scored) });
+    }
+    repoStructure.undomained = undomained;
+    repoStructure.undomainedEvidence = [...evidenceByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
+    if (repoStructure.undomained.length > 0) {
+      const byRole = (role: DomainEvidenceRole['role']) => repoStructure.undomainedEvidence!
+        .filter(item => item.role === role).map(item => item.path);
+      const renderPaths = (paths: string[]) => {
+        const visible = paths.slice(0, 20).map(escapeMarkdownInline).join(', ');
+        return paths.length > 20 ? `${visible}, … (${paths.length - 20} more)` : visible;
+      };
+      const roleLines = (['defining', 'supporting', 'excluded'] as const)
+        .map(role => ({ role, paths: byRole(role) }))
+        .filter(item => item.paths.length > 0)
+        .map(item => `- **${item.role}** (${item.paths.length}): ${renderPaths(item.paths)}`);
+      const disclosure = `\n**Undomained analyzed evidence by role**:\n${roleLines.join('\n')}\n`;
+      const marker = '\n' + t('summary.dependencyInsights');
+      summaryMarkdown = summaryMarkdown.replace(marker, () => disclosure + marker);
+    }
 
     return {
       repoStructure,
       summaryMarkdown,
       dependencyDiagram,
       llmContext,
+      styleFingerprint: this._styleFingerprint,
+      parseHealth: this._parseHealth,
+      skippedSource: buildSkippedSourceReport(repoMap.summary),
+      dynamicBoundary: this._dynamicBoundary,
+      logTemplates: this._logTemplates,
+      ffiBindings: this._ffiBindings,
+      extractionLaneNote: this._extractionLaneNote,
+      pass1CacheNote: this._pass1CacheNote,
+      memoryDegradation: this._memoryDegradation,
     };
   }
 
@@ -396,106 +658,291 @@ export class AnalysisArtifactGenerator {
   async generateAndSave(
     repoMap: RepositoryMap,
     depGraph: DependencyGraphResult,
-    enrichment?: EnrichmentData
+    enrichment?: EnrichmentData,
+    persistence: { precomputed?: AnalysisArtifacts; acquireLock?: boolean } = {},
   ): Promise<AnalysisArtifacts> {
-    const artifacts = await this.generate(repoMap, depGraph, enrichment);
+    const artifacts = persistence.precomputed ?? await this.generate(repoMap, depGraph, enrichment);
 
     // Ensure output directory exists
-    await mkdir(reassertWriteDir(this.options.outputDir), { recursive: true });
+    await confinedMkdir(outputWriteRoot(this.options.outputDir), reassertWriteDir(this.options.outputDir), { recursive: true });
 
-    // Write the graph store FIRST and let it fail loudly. It is no longer
-    // an additive duplicate of what llm-context.json carries — it is the ONLY
-    // home of the call graph, so a swallowed failure here would leave an analysis
-    // whose graph tools all answer "no call graph" with nothing said about why.
-    if (artifacts.llmContext.callGraph) {
-      const dbPath = writeUnderApprovedDir(this.options.outputDir, ARTIFACT_CALL_GRAPH_DB);
-      try {
-        await writeEdgesToSQLite(artifacts.llmContext.callGraph, dbPath, this.options.rootDir, artifacts.llmContext.cfgs);
-      } catch (err) {
-        throw new Error(
-          `Failed to write the call graph to ${ARTIFACT_CALL_GRAPH_DB} (${dbPath}). The call graph ` +
-          `lives ONLY in this database — without it every graph tool (analyze_impact, ` +
-          `trace_execution_path, get_subgraph, blast radius, test impact) is unavailable. ` +
-          `Cause: ${err instanceof Error ? err.message : String(err)}`,
-          { cause: err },
+    // The artifact-write critical section runs under the analysis lock so a concurrent
+    // writer of the same directory — a watcher's persist, or the watcher's own self-heal
+    // `analyze --force` — cannot interleave its set with ours (change:
+    // harden-artifact-write-atomicity). Each individual write is already atomic (temp +
+    // rename via atomicWriteFile); the lock adds set-level serialization on top.
+    const persist = async (): Promise<void> => {
+      // The call graph and CFG overlay are stored in the graph database and must
+      // never enter the resident llm-context.json or the hot cache (spec:
+      // add-intraprocedural-cfg-dataflow-overlay).
+      // Stamp the context with the graph digest BEFORE streaming it, so the value the
+      // traversal structure is keyed to travels inside the artifact the reader already
+      // parses (change: shrink-traversal-index-invalidation-scope). Computed over the
+      // graph, not the artifact bytes, so a later signature-only flush that rewrites the
+      // context carries it through unchanged and the structure stays valid.
+      const cg = artifacts.llmContext.callGraph;
+      if (cg) artifacts.llmContext.graphDigest = graphDigest(cg);
+
+      // Streamed, never materialized as one string: `JSON.stringify` caps at V8's 536,870,888-char
+      // string ceiling and throws `RangeError: Invalid string length` past it, which failed the
+      // whole analysis on a large repository after all the work was already done (see
+      // `json-stream.ts`).
+      const contextPath = writeUnderApprovedDir(this.options.outputDir, ARTIFACT_LLM_CONTEXT);
+      await writeJsonAtomicStreaming(
+        outputWriteRoot(this.options.outputDir),
+        contextPath,
+        { ...artifacts.llmContext, cfgs: undefined, callGraph: undefined },
+        { compact: true }
+      );
+
+      // Save each artifact
+      const saves: Promise<void>[] = [
+        atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, ARTIFACT_REPO_STRUCTURE),
+          JSON.stringify(artifacts.repoStructure, null, 2)
+        ),
+        atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, 'SUMMARY.md'),
+          artifacts.summaryMarkdown
+        ),
+        atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, 'dependencies.mermaid'),
+          artifacts.dependencyDiagram
+        ),
+      ];
+
+      if (enrichment?.schemas) {
+        saves.push(atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, ARTIFACT_SCHEMA_INVENTORY),
+          JSON.stringify(enrichment.schemas, null, 2)
+        ));
+      }
+
+      if (enrichment?.uiComponents) {
+        saves.push(atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, ARTIFACT_UI_INVENTORY),
+          JSON.stringify(enrichment.uiComponents, null, 2)
+        ));
+      }
+
+      if (enrichment?.routeInventory) {
+        saves.push(atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, ARTIFACT_ROUTE_INVENTORY),
+          JSON.stringify(enrichment.routeInventory, null, 2)
+        ));
+      }
+
+      if (enrichment?.middleware) {
+        const { ARTIFACT_MIDDLEWARE_INVENTORY } = await import('../../constants.js');
+        saves.push(atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, ARTIFACT_MIDDLEWARE_INVENTORY),
+          JSON.stringify(enrichment.middleware, null, 2)
+        ));
+      }
+
+      if (enrichment?.envVars) {
+        const { ARTIFACT_ENV_INVENTORY } = await import('../../constants.js');
+        saves.push(atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, ARTIFACT_ENV_INVENTORY),
+          JSON.stringify(enrichment.envVars, null, 2)
+        ));
+      }
+
+      if (enrichment?.datastoreAccess) {
+        const { ARTIFACT_DATASTORE_ACCESS } = await import('../../constants.js');
+        saves.push(atomicWriteFile(
+          outputWriteRoot(this.options.outputDir),
+          writeUnderApprovedDir(this.options.outputDir, ARTIFACT_DATASTORE_ACCESS),
+          JSON.stringify(enrichment.datastoreAccess)
+        ));
+      }
+
+      // Style fingerprint (change: add-codebase-style-fingerprint) — its own artifact so the hot
+      // llm-context.json stays lean. Absent when no supported language is present. Fail-soft: a
+      // descriptive side artifact must never reject `Promise.all(saves)` and thereby abort analysis
+      // or skip the SQLite edge-store write below — so its write failure is swallowed (matching the
+      // non-fatal treatment of the edge store), unlike the source-of-truth artifacts above.
+      if (artifacts.styleFingerprint) {
+        saves.push(
+          atomicWriteFile(
+            outputWriteRoot(this.options.outputDir),
+            writeUnderApprovedDir(this.options.outputDir, ARTIFACT_STYLE_FINGERPRINT),
+            JSON.stringify(artifacts.styleFingerprint, null, 2)
+          ).catch(() => {})
         );
       }
+
+      // Parse health (change: add-parse-health-boundary-disclosure) — its own artifact, absent on a
+      // clean repo. Same fail-soft treatment as the style fingerprint: a disclosure side artifact must
+      // never abort analysis, so its write failure is swallowed.
+      //
+      // When the report is absent, DELETE any stale artifact rather than leave it (change:
+      // make-analyze-scale-to-any-repo). Without this, a repo that goes from degraded to clean — a
+      // syntax error fixed, or (the case this change adds) a full-fidelity run after one that shed a
+      // tier under memory pressure — would keep serving the previous run's disclosure, and two
+      // full-fidelity runs would then differ on disk based only on history. Best-effort unlink.
+      if (artifacts.parseHealth) {
+        saves.push(
+          atomicWriteFile(
+            outputWriteRoot(this.options.outputDir),
+            writeUnderApprovedDir(this.options.outputDir, ARTIFACT_PARSE_HEALTH),
+            JSON.stringify(artifacts.parseHealth, null, 2)
+          ).catch(() => {})
+        );
+      } else {
+        saves.push(
+          confinedRm(outputWriteRoot(this.options.outputDir), writeUnderApprovedDir(this.options.outputDir, ARTIFACT_PARSE_HEALTH), { force: true }).catch(() => {})
+        );
+      }
+
+      // Tracked source the walk did not index (change: index-committed-build-sources) — the same
+      // fail-soft and delete-when-absent as the sidecars around it. The delete is load-bearing: a
+      // repository whose `excludePatterns` stop hiding a folder must stop telling agents it is
+      // hidden, and two full runs on the same tree must not differ on disk because of history.
+      if (artifacts.skippedSource) {
+        saves.push(
+          atomicWriteFile(
+            outputWriteRoot(this.options.outputDir),
+            writeUnderApprovedDir(this.options.outputDir, ARTIFACT_SKIPPED_SOURCE),
+            JSON.stringify(artifacts.skippedSource),
+          ).catch(() => {})
+        );
+      } else {
+        saves.push(
+          // `recursive` as well as `force`: anything at that path must go. A DIRECTORY there —
+          // left by a crashed run, or by a user who made one — is EISDIR for a plain `rm`, so the
+          // stale disclosure would never be cleared and the reader would keep refusing to read
+          // it, permanently answering "the record could not be read" for this repository.
+          confinedRm(outputWriteRoot(this.options.outputDir), writeUnderApprovedDir(this.options.outputDir, ARTIFACT_SKIPPED_SOURCE), { force: true, recursive: true })
+            .catch(() => {})
+        );
+      }
+
+      // Dynamic-boundary sites (change: disclose-dynamic-boundary-regions) — same fail-soft,
+      // same delete-when-absent. The delete is load-bearing for the identical reason: a repository
+      // whose last reflective call is removed must stop disclosing one, and two full runs on the
+      // same tree must not differ on disk because of what an earlier run found.
+      if (artifacts.dynamicBoundary) {
+        saves.push(
+          atomicWriteFile(
+            outputWriteRoot(this.options.outputDir),
+            writeUnderApprovedDir(this.options.outputDir, ARTIFACT_DYNAMIC_BOUNDARY),
+            JSON.stringify(artifacts.dynamicBoundary, null, 2)
+          ).catch(() => {})
+        );
+      } else {
+        saves.push(
+          confinedRm(outputWriteRoot(this.options.outputDir), writeUnderApprovedDir(this.options.outputDir, ARTIFACT_DYNAMIC_BOUNDARY), { force: true }).catch(() => {})
+        );
+      }
+
+      // Log and error message templates (change: add-log-anchor-conclusions) — same fail-soft and
+      // delete-when-absent as the sidecars above: a repository that no longer holds a template
+      // language must not keep serving the last run's templates.
+      if (artifacts.logTemplates) {
+        saves.push(
+          atomicWriteFile(
+            outputWriteRoot(this.options.outputDir),
+            writeUnderApprovedDir(this.options.outputDir, ARTIFACT_LOG_TEMPLATES),
+            JSON.stringify(artifacts.logTemplates),
+          ).catch(() => {})
+        );
+      } else {
+        saves.push(
+          confinedRm(outputWriteRoot(this.options.outputDir), writeUnderApprovedDir(this.options.outputDir, ARTIFACT_LOG_TEMPLATES), { force: true }).catch(() => {})
+        );
+      }
+
+      // Cross-language bindings (change: add-ffi-boundary-edges) — fail-soft like the sidecars above.
+      // Written even when empty: an absent file means an index built before it, and the incremental
+      // writers then join nothing rather than against a partial binding set.
+      saves.push(atomicWriteFile(outputWriteRoot(this.options.outputDir), writeUnderApprovedDir(this.options.outputDir, ARTIFACT_FFI_BINDINGS), JSON.stringify(artifacts.ffiBindings ?? buildFfiReport(undefined))).catch(() => {}));
+
+      // Precomputed reachability structure (change: optimize-reachability-precompute):
+      // SCC condensation + CSR adjacency, so the reachability tools traverse a lookup
+      // instead of rebuilding adjacency per call. Stamped with the same graph digest
+      // written into the context above, so a reader refuses any structure that does not
+      // belong to the graph it is serving.
+      //
+      // Written CONCURRENTLY with the set above (change:
+      // shrink-traversal-index-invalidation-scope): the reader now decides currency by
+      // comparing the digest carried in the context to the structure's stamp, so write
+      // order no longer matters — the mtime pre-check that once required "structure
+      // strictly after context" is gone. Fail-soft like the other side artifacts: a
+      // write failure means the next read builds in memory, never that analysis aborts.
+      if (cg) {
+        saves.push(
+          writeTraversalIndexArtifact(reassertWriteDir(this.options.outputDir), cg, artifacts.llmContext.graphDigest!).catch(() => {})
+        );
+      }
+
+      await Promise.all(saves);
+    };
+
+    const persistAll = async (): Promise<void> => {
+      // Persist the only copy of the graph before publishing its compact context.
+      // Both operations share the generation lock with watcher updates.
+      try {
+        if (artifacts.llmContext.callGraph) {
+          const dbPath = writeUnderApprovedDir(this.options.outputDir, ARTIFACT_CALL_GRAPH_DB);
+          await writeEdgesToSQLite(
+            artifacts.llmContext.callGraph, dbPath, this.options.rootDir, artifacts.llmContext.cfgs,
+            this._pass1Memo, this._cfgSpill, this._fileHashes, this._factDigests,
+          );
+        }
+      } catch (error) {
+        throw new Error(
+          `Failed to write the call graph to ${ARTIFACT_CALL_GRAPH_DB} in ${this.options.outputDir}. ` +
+          `Graph tools require this database. Cause: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      } finally {
+        // Release the serialized memo rows unconditionally: on a cold or forced build they are
+        // the whole corpus (tens of MB), and nothing after this point — continuity
+        // carry-forward, the dependency-graph write, the fingerprint — has any use for them.
+        this._pass1Memo = undefined;
+        this._fileHashes = undefined;
+        this._factDigests = undefined;
+        // The spill has either been drained into the table or abandoned; either way the file is
+        // temporary and must not outlive the build.
+        await this._cfgSpill?.dispose();
+        this._cfgSpill = undefined;
+      }
+      await persist();
+    };
+
+    if (persistence.acquireLock === false) {
+      await persistAll();
+    } else {
+      await withAnalysisLock(this.options.outputDir, persistAll);
     }
-
-    // Save each artifact
-    const saves: Promise<void>[] = [
-      writeFile(
-        writeUnderApprovedDir(this.options.outputDir, ARTIFACT_REPO_STRUCTURE),
-        stringifyArtifact(artifacts.repoStructure, ARTIFACT_REPO_STRUCTURE, { indent: 2 })
-      ),
-      writeFile(
-        writeUnderApprovedDir(this.options.outputDir, 'SUMMARY.md'),
-        artifacts.summaryMarkdown
-      ),
-      writeFile(
-        writeUnderApprovedDir(this.options.outputDir, 'dependencies.mermaid'),
-        artifacts.dependencyDiagram
-      ),
-      writeFile(
-        writeUnderApprovedDir(this.options.outputDir, ARTIFACT_LLM_CONTEXT),
-        // Strip the CFG/def-use overlay AND the call graph before persisting: both
-        // are DB-only and must never enter the resident llm-context.json or the hot
-        // cache (specs: add-intraprocedural-cfg-dataflow-overlay; PDLC-156). The
-        // call graph was 86–91% of this artifact and the whole of its growth curve
-        // — it now lives solely in call-graph.db, which readers attach lazily.
-        // Written compact: it is machine input only, so pretty-printing bought
-        // nothing but ~40% more characters against the V8 string ceiling.
-        stringifyArtifact(
-          { ...artifacts.llmContext, cfgs: undefined, callGraph: undefined },
-          ARTIFACT_LLM_CONTEXT,
-          {
-            scale: describeContextScale(artifacts.llmContext),
-            configPath: join(this.options.rootDir, OPENLORE_CONFIG_REL_PATH),
-          }
-        )
-      ),
-    ];
-
-    if (enrichment?.schemas) {
-      saves.push(writeFile(
-        writeUnderApprovedDir(this.options.outputDir, ARTIFACT_SCHEMA_INVENTORY),
-        stringifyArtifact(enrichment.schemas, ARTIFACT_SCHEMA_INVENTORY, { indent: 2 })
-      ));
-    }
-
-    if (enrichment?.uiComponents) {
-      saves.push(writeFile(
-        writeUnderApprovedDir(this.options.outputDir, ARTIFACT_UI_INVENTORY),
-        stringifyArtifact(enrichment.uiComponents, ARTIFACT_UI_INVENTORY, { indent: 2 })
-      ));
-    }
-
-    if (enrichment?.routeInventory) {
-      saves.push(writeFile(
-        writeUnderApprovedDir(this.options.outputDir, ARTIFACT_ROUTE_INVENTORY),
-        stringifyArtifact(enrichment.routeInventory, ARTIFACT_ROUTE_INVENTORY, { indent: 2 })
-      ));
-    }
-
-    if (enrichment?.middleware) {
-      const { ARTIFACT_MIDDLEWARE_INVENTORY } = await import('../../constants.js');
-      saves.push(writeFile(
-        writeUnderApprovedDir(this.options.outputDir, ARTIFACT_MIDDLEWARE_INVENTORY),
-        stringifyArtifact(enrichment.middleware, ARTIFACT_MIDDLEWARE_INVENTORY, { indent: 2 })
-      ));
-    }
-
-    if (enrichment?.envVars) {
-      const { ARTIFACT_ENV_INVENTORY } = await import('../../constants.js');
-      saves.push(writeFile(
-        writeUnderApprovedDir(this.options.outputDir, ARTIFACT_ENV_INVENTORY),
-        stringifyArtifact(enrichment.envVars, ARTIFACT_ENV_INVENTORY, { indent: 2 })
-      ));
-    }
-
-    await Promise.all(saves);
 
     return artifacts;
+  }
+
+  /**
+   * The repository structure alone, without the call-graph pass.
+   *
+   * The partial first-run index (change: refine-first-run-partial-serving) is flushed at
+   * phase boundaries that precede that pass, so it needs exactly this much and nothing
+   * more. Deliberately a thin accessor rather than a second code path: the structure a
+   * partial index serves is byte-for-byte the structure the completed build computes from
+   * the same inputs, minus the undomained roll-up `generate()` layers on afterwards.
+   */
+  generateStructureOnly(
+    repoMap: RepositoryMap,
+    depGraph: DependencyGraphResult,
+    enrichment?: EnrichmentData,
+  ): RepoStructure {
+    return this.generateRepoStructure(repoMap, depGraph, enrichment);
   }
 
   /**
@@ -513,7 +960,8 @@ export class AnalysisArtifactGenerator {
     const layers = this.generateArchitectureLayers(repoMap);
 
     // Generate domains from clusters
-    const domains = this.generateDomains(repoMap, depGraph);
+    const domainResult = this.generateDomains(repoMap, depGraph, enrichment);
+    const domains = domainResult.domains;
 
     // Generate entry points
     const entryPoints = this.generateEntryPoints(repoMap);
@@ -538,6 +986,10 @@ export class AnalysisArtifactGenerator {
         layers,
       },
       domains,
+      domainDecisions: domainResult.decisions,
+      domainDecisionSummary: domainResult.decisionSummary,
+      undomained: [],
+      undomainedEvidence: domainResult.unattachedEvidence,
       entryPoints,
       dataFlow,
       keyFiles,
@@ -555,6 +1007,8 @@ export class AnalysisArtifactGenerator {
         edgeCount: depGraph.statistics.edgeCount,
         cycleCount: depGraph.statistics.cycleCount,
         clusterCount: depGraph.statistics.clusterCount,
+        rawDomainCandidateCount: domainResult.rawCandidateCount,
+        finalDomainCount: domains.length,
       },
     };
   }
@@ -704,66 +1158,34 @@ export class AnalysisArtifactGenerator {
    */
   private generateDomains(
     repoMap: RepositoryMap,
-    depGraph: DependencyGraphResult
-  ): DetectedDomain[] {
-    const domains: DetectedDomain[] = [];
-
-    // Use directory-based clusters from repo map
-    for (const [dirName, files] of Object.entries(repoMap.clusters.byDomain)) {
-      if (files.length === 0) continue;
-
-      // Skip infrastructure directories
-      const skipDirs = ['utils', 'helpers', 'common', 'shared', 'config', 'middleware'];
-      if (skipDirs.includes(dirName.toLowerCase())) continue;
-
-      // Extract potential entities from file names
-      const entities = this.extractEntities(files);
-
-      // Find the key file (highest score in domain)
-      const keyFile = files.sort((a, b) => b.score - a.score)[0];
-
-      // Generate suggested spec path
-      const domainName = this.normalizeDomainName(dirName);
-
-      domains.push({
-        name: domainName,
-        suggestedSpecPath: `openspec/specs/${domainName}/spec.md`,
-        files: files.map(f => f.path),
-        entities,
-        keyFile: keyFile?.path ?? null,
-      });
-    }
-
-    // Also consider clusters from dependency graph
-    for (const cluster of depGraph.clusters) {
-      const clusterName = this.normalizeDomainName(cluster.suggestedDomain);
-
-      // Skip if already covered
-      if (domains.some(d => d.name === clusterName)) continue;
-
-      // Skip small clusters
-      if (cluster.files.length < 2) continue;
-
-      // Get file details
-      const files = cluster.files
-        .map(id => depGraph.nodes.find(n => n.id === id)?.file)
-        .filter((f): f is ScoredFile => f !== undefined);
-
-      if (files.length === 0) continue;
-
-      const entities = this.extractEntities(files);
-      const keyFile = files.sort((a, b) => b.score - a.score)[0];
-
-      domains.push({
-        name: clusterName,
-        suggestedSpecPath: `openspec/specs/${clusterName}/spec.md`,
-        files: files.map(f => f.path),
-        entities,
-        keyFile: keyFile?.path ?? null,
-      });
-    }
-
-    return domains;
+    depGraph: DependencyGraphResult,
+    enrichment?: EnrichmentData,
+  ): Omit<DomainReconciliationResult, 'domains'> & { domains: DetectedDomain[] } {
+    const result = reconcileRepositoryDomains(repoMap, depGraph, {
+      entryFiles: repoMap.entryPoints.map(file => file.path),
+      routeFiles: enrichment?.routeInventory?.routes.map(route => route.file) ?? [],
+      schemaFiles: enrichment?.schemas?.map(schema => schema.file) ?? [],
+    });
+    const specRoot = this.options.specRoot;
+    const specRootPrefix = specRoot === '.' ? '' : `${specRoot}/`;
+    return {
+      ...result,
+      domains: result.domains.map(domain => {
+        const defining = [...domain.definingFiles].sort((a, b) => a.path.localeCompare(b.path));
+        const supporting = [...domain.supportingFiles].sort((a, b) => a.path.localeCompare(b.path));
+        const domainName = this.normalizeDomainName(domain.name);
+        const keyFile = [...defining].sort((a, b) => b.score - a.score || a.path.localeCompare(b.path))[0];
+        return {
+          name: domainName,
+          suggestedSpecPath: `${specRootPrefix}specs/${domainName}/spec.md`,
+          files: [...defining, ...supporting].map(file => file.path),
+          definingFiles: defining.map(file => file.path),
+          supportingFiles: supporting.map(file => file.path),
+          entities: this.extractEntities(defining),
+          keyFile: keyFile?.path ?? null,
+        };
+      }),
+    };
   }
 
   /**
@@ -884,6 +1306,7 @@ export class AnalysisArtifactGenerator {
     };
 
     for (const file of repoMap.allFiles) {
+      if (file.tooling) continue;
       const dir = file.directory.toLowerCase();
       const name = file.name.toLowerCase();
 
@@ -931,6 +1354,12 @@ export class AnalysisArtifactGenerator {
       lines.push(t('summary.fieldFrameworks', { value: repoMap.summary.frameworks.map(f => f.name).join(', ') }));
     }
     lines.push(t('summary.fieldFilesAnalyzed', { analyzed: repoMap.summary.analyzedFiles, total: repoMap.summary.totalFiles, skipped: repoMap.summary.skippedFiles }));
+    if (repoMap.summary.truncated) {
+      // Match the CLI/repo-map disclosure: this digest describes only a truncated prefix.
+      lines.push(
+        `- **⚠️ Partial corpus**: analysis stopped at the ${repoMap.summary.truncated.limit}-file cap; the map below covers only that prefix.`,
+      );
+    }
     lines.push(t('summary.fieldAnalysisDate', { date: repoMap.metadata.analyzedAt }));
     lines.push('');
 
@@ -960,6 +1389,8 @@ export class AnalysisArtifactGenerator {
     // Domains
     if (repoStructure.domains.length > 0) {
       lines.push(t('summary.detectedDomains'));
+      const rawCount = repoStructure.statistics.rawDomainCandidateCount ?? repoStructure.domains.length;
+      lines.push(`Reconciled **${rawCount} raw candidates** into **${repoStructure.domains.length} generation-ready domains**.`);
       lines.push(t('summary.detectedDomainsProse'));
       lines.push('');
       lines.push(t('summary.domainsTableHeader'));
@@ -970,7 +1401,6 @@ export class AnalysisArtifactGenerator {
       }
       lines.push('');
     }
-
     // Dependency insights
     lines.push(t('summary.dependencyInsights'));
 
@@ -1160,6 +1590,23 @@ export class AnalysisArtifactGenerator {
     repoMap: RepositoryMap,
     depGraph: DependencyGraphResult
   ): Promise<LLMContext> {
+    // Pre-flight capacity estimate + degradation ladder (change: make-analyze-scale-to-any-repo).
+    // Deterministic in the repository (file count + total source bytes, both already known from the
+    // mapper); the heap available to THIS process is the only machine-dependent input, and it can
+    // only shed work down a declared ladder — never alter a full-fidelity result. Decided ONCE
+    // here, before the heavy passes, so an over-capacity repository takes the reduced path up front
+    // rather than discovering the ceiling by crashing partway through.
+    const memoryStrategy = resolveMemoryStrategy({
+      analyzedFileCount: repoMap.allFiles.length,
+      totalSourceBytes: repoMap.allFiles.reduce((sum, f) => sum + (f.size ?? 0), 0),
+    });
+    this._memoryDegradation = memoryStrategy.degradation;
+    // Tier 2 sheds deep-analysis breadth: cap the top-files list (a floor with the caller's own
+    // limit, so a caller already asking for fewer keeps its number).
+    const maxDeepAnalysisFiles = memoryStrategy.shedDeepAnalysis
+      ? Math.min(this.options.maxDeepAnalysisFiles, SHED_DEEP_ANALYSIS_FILE_CAP)
+      : this.options.maxDeepAnalysisFiles;
+
     // Phase 1: Survey (repo structure summary)
     const phase1: LLMContextPhase = {
       purpose: 'Initial project categorization',
@@ -1177,7 +1624,7 @@ export class AnalysisArtifactGenerator {
     const phase2Files: LLMContextPhase['files'] = [];
     const topFiles = repoMap.highValueFiles
       .filter(f => !isTestFile(f.path))
-      .slice(0, this.options.maxDeepAnalysisFiles);
+      .slice(0, maxDeepAnalysisFiles);
 
     for (const file of topFiles) {
       try {
@@ -1202,19 +1649,23 @@ export class AnalysisArtifactGenerator {
 
     // Phase 3: Validation (random leaf nodes not in phase 2, excluding test files)
     const phase2Paths = new Set(phase2Files.map(f => f.path));
+    // Indexed, not scanned: `find` inside `map` is O(files²), and leaves are a large fraction of
+    // a real repository's nodes — 49s at 80,000 files, 8s at 39,000, against ~50ms either way.
+    const nodeById = new Map(depGraph.nodes.map(n => [n.id, n]));
     const leafFiles = depGraph.rankings.leafNodes
-      .map(id => depGraph.nodes.find(n => n.id === id)?.file)
+      .map(id => nodeById.get(id)?.file)
       .filter((f): f is ScoredFile => f !== undefined)
       .filter(f => !phase2Paths.has(f.path))
       .filter(f => !isTestFile(f.path));
 
-    // FIX 3: Fisher-Yates shuffle (sort(() => Math.random()) est biaisé + mute le tableau original)
-    const shuffled = [...leafFiles];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-    const validationFiles = shuffled.slice(0, this.options.maxValidationFiles);
+    // Seeded Fisher-Yates: spread the sample across leaves deterministically. The
+    // seed is derived from the sorted candidate paths, so two analyzes of an
+    // identical tree embed the SAME validation files in the SAME order — the
+    // artifact stays a pure function of the input (decision c6d1ad07).
+    const validationFiles = seededShuffle(leafFiles, f => f.path).slice(
+      0,
+      this.options.maxValidationFiles
+    );
 
     const phase3Files: LLMContextPhase['files'] = [];
     for (const file of validationFiles) {
@@ -1242,10 +1693,27 @@ export class AnalysisArtifactGenerator {
     // All dynamic imports grouped here; CALL_GRAPH_LANGS hoisted out of the loop.
     const { extractSignatures, detectLanguage, resolveHeaderLanguage } = await import('./signature-extractor.js');
     const { CallGraphBuilder, serializeCallGraph } = await import('./call-graph.js');
+    const { describeExtractionLane } = await import('./extraction-pool.js');
     const { extractHtmlScripts } = await import('./html-script-extractor.js');
+    const { extractScriptContainer, summarizeScriptContainers } = await import('./sfc-script-extractor.js');
     const { detectDuplicates } = await import('./duplicate-detector.js');
     const { analyzeForRefactoring } = await import('./refactor-analyzer.js');
-    const { classifyYaml } = await import('./iac/index.js');
+    const { classifyYaml, isDockerfilePath } = await import('./iac/index.js');
+    const { looksLikeOpenApi, MAX_SPEC_BYTES } = await import('./contract/openapi.js');
+    const { MAX_CONTRACT_FILES } = await import('./contract/project.js');
+    const { MAX_PROTO_FILES } = await import('./contract/project-protobuf.js');
+    const { isProtobufPath } = await import('./contract/protobuf.js');
+    const { isGraphqlPath } = await import('./contract/graphql.js');
+    const { isFixtureSchemaPath, isProjectRootMarkerPath, projectRootDirs } = await import('./contract/types.js');
+    const { MAX_GRAPHQL_CANDIDATES } = await import('./contract/project-graphql.js');
+    const { relaySchemaPaths } = await import('./contract/graphql.js');
+    const { readBuildOutputMap } = await import('./iac/build-output.js');
+    const { readPathAliases } = await import('./contract/grpc-registration.js');
+    /** Total specification bytes retained across the walk. */
+    const MAX_CONTRACT_BYTES = 64 * 1024 * 1024;
+    /** tsconfig/jsconfig/package.json texts kept for the alias reader, and the bytes of each. */
+    const MAX_ALIAS_CONFIG_FILES = 200;
+    const MAX_ALIAS_CONFIG_FILE_BYTES = 256 * 1024;
 
     const CALL_GRAPH_LANGS = new Set([
       'Python', 'TypeScript', 'JavaScript', 'Go', 'Rust', 'Ruby', 'Java', 'C++', 'Swift',
@@ -1253,10 +1721,15 @@ export class AnalysisArtifactGenerator {
       'C#', 'Kotlin', 'PHP', 'C', 'Scala', 'Dart', 'Lua', 'Elixir', 'Bash',
       // Infrastructure-as-Code (spec-07) — projected onto the same graph primitives.
       'Terraform', 'Kubernetes', 'Helm', 'CloudFormation', 'Ansible',
+      // Container layer (add-docker-container-graph).
+      'Dockerfile', 'Docker Compose',
+      // CI/CD layer (add-github-actions-workflow-graph).
+      'GitHub Actions',
+      // Azure IaC DSL (add-bicep-iac-graph).
+      'Bicep',
+      // Serverless service manifests (add-iac-deploy-binding-commands).
+      'Serverless',
     ]);
-    // Skip inline-script extraction for very large HTML files: bounds the
-    // same-length char-array allocation in extractHtmlScripts (the scan is O(N)).
-    const MAX_HTML_INLINE_SCRIPT_CHARS = 1_000_000;
     // Helm charts: every file under a directory containing Chart.yaml is Helm.
     const chartDirs = repoMap.allFiles
       .filter(f => /(^|\/)Chart\.ya?ml$/.test(f.path.replace(/\\/g, '/')))
@@ -1276,17 +1749,165 @@ export class AnalysisArtifactGenerator {
       const lang = detectLanguage(path);
       if (lang === 'C++' && /\.h$/i.test(path)) return headerLang;
       if (lang !== 'unknown') return lang;
+      // Dockerfiles have no extension to switch on; detect them by name here (not in
+      // detectLanguage), keeping the incremental watcher's deletion path untouched —
+      // consistent with how all IaC YAML is resolved (add-docker-container-graph).
+      if (isDockerfilePath(path)) return 'Dockerfile';
       if (isUnderChart(path)) return 'Helm';
       if (/\.(ya?ml|json)$/i.test(path)) return classifyYaml(path, content) ?? 'unknown';
       return 'unknown';
     };
     const signatures: import('./signature-extractor.js').FileSignatureMap[] = [];
     const callGraphFiles: Array<{ path: string; content: string; language: string }> = [];
+    /** OpenAPI/Swagger candidates, projected onto graph nodes after the call graph is built. */
+    const contractFiles: Array<{ path: string; content: string }> = [];
+    /** The configs that declare where built output comes from (add-iac-deploy-binding-commands). */
+    const buildOutputConfigs = new Map<string, string>();
+    /**
+     * The configs that DECLARE path aliases — a tsconfig/jsconfig `compilerOptions.paths`, a
+     * `package.json` `imports` subpath — so an aliased handler import resolves to the module it
+     * names (change: fix-bind-aliased-grpc-node-handlers). Bounded: a monorepo has many, and only
+     * the text is kept, never a traversal.
+     */
+    const aliasConfigs = new Map<string, string>();
+    /** Candidates past a retention bound: counted so the projection can disclose the cap. */
+    let contractFilesOmitted = 0;
+    /** Retained specification bytes, bounded alongside the file count. */
+    let contractBytes = 0;
+    /** Retained `.proto` files: counted apart, since protobuf schemas come as many small files. */
+    let protoFiles = 0;
+    /** `.proto` files past a bound: counted apart, so a dropped one withholds only protobuf conclusions. */
+    let protoFilesOmitted = 0;
+    /** GraphQL schema files retained and past a bound, counted apart for the same reason. */
+    let graphqlFiles = 0;
+    let graphqlFilesOmitted = 0;
+    /** `package.json` / `relay.config.*` texts: they name the schema a Relay COMPILER reads. */
+    const relayConfigs: Array<{ path: string; content: string }> = [];
+    /**
+     * Paths that mark a project root, so GraphQL schema identity is scoped to a project rather
+     * than to the whole repository (change: scope-graphql-schema-universes). Paths only — never
+     * parsed, so an invalid `package.json` still marks its directory.
+     */
+    const projectRootMarkers: string[] = [];
+    /**
+     * Drop the schema a Relay config names: it is the compiler's copy of a server's schema (often
+     * GitHub's), and read as this repository's contract it would grade the vendor's API.
+     */
+    const skippedContractFiles: Array<{ file: string; reason: string }> = [];
+    const withoutClientSchemas = (files: typeof contractFiles) => {
+      const client = relaySchemaPaths(relayConfigs);
+      if (!client.size) return files;
+      for (const f of files) if (client.has(f.path)) skippedContractFiles.push({ file: f.path, reason: 'the schema a Relay compiler config names: a copy of a server\'s schema, not this repository\'s contract' });
+      return files.filter(f => !client.has(f.path));
+    };
+    // Files whose UTF-8 decode was lossy (contained U+FFFD) — a parse-health signal captured at the
+    // one central read, since the call-graph extractors never see the raw bytes (change:
+    // add-parse-health-boundary-disclosure).
+    const encodingFallback = new Map<string, string>(); // path → language
+    // HTML files dropped whole because they exceeded MAX_HTML_INLINE_SCRIPT_CHARS. This was a
+    // silent exclusion — the file simply never reached the graph, and nothing said so (change:
+    // fix-analyze-native-abort-and-file-cost-budget).
+    const sizeCapped: Array<{ path: string; language: string }> = [];
+    const scriptContainerFiles: import('./sfc-script-extractor.js').ScriptContainerFileRecord[] = [];
+    // The baseline the read path compares a cited file against. Without it, freshness fell back
+    // to comparing mtimes, so a checkout, pull or new worktree that rewrote unchanged files made
+    // the whole index read as "behind the working tree" until a rebuild.
+    const fileHashes = new Map<string, string>();
+    const hashOf = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 
     for (const file of repoMap.allFiles) {
       try {
-        const content = await readFile(file.absolutePath, 'utf-8');
+        // Read raw bytes so an encoding fallback (invalid UTF-8) is detectable at the byte level —
+        // a decoded string alone can't distinguish a lossy decode from a legit U+FFFD in the source.
+        const bytes = await readFile(file.absolutePath);
+        // Above the freshness scan cap the read path will not hash a file, so a recorded hash
+        // could never be confirmed; such files keep the mtime fallback instead.
+        if (bytes.length <= SOURCE_SCAN_MAX_FILE_BYTES) fileHashes.set(file.path, hashOf(bytes));
+        const content = bytes.toString('utf-8');
         const isTest = isTestFile(file.path);
+        const scriptContainer = extractScriptContainer(file.path, content);
+        if (scriptContainer) {
+          scriptContainerFiles.push({
+            filePath: file.path,
+            format: scriptContainer.format,
+            scriptBlockCount: scriptContainer.scriptBlockCount,
+            extractedScriptBlockCount: scriptContainer.extractedScriptBlockCount,
+          });
+        }
+
+        // Interface specifications (change: add-contract-node-projection): an OpenAPI/Swagger
+        // document is not source code — no grammar parses it and it never enters Pass 1 — so it
+        // rides beside the call-graph files. A document past the reader's byte cap is carried
+        // TRUNCATED rather than dropped, so the reader reports its size as the reason it is
+        // unread instead of the file reading as absent.
+        if (/\.(ya?ml|json)$/i.test(file.path) && looksLikeOpenApi(content)) {
+          // `looksLikeOpenApi` matches an `openapi`/`swagger` key ANYWHERE, so a dependency entry
+          // named `swagger` matches too. `readOpenApi` settles it by reading the top-level key —
+          // except past its byte cap, where it answers "too large" without ever looking. So an
+          // OVERSIZED candidate is retained only when the key is written at the top level (a
+          // nested one is indented further), or a big lockfile would be reported to the user as a
+          // specification OpenLore could not read.
+          const oversized = content.length > MAX_SPEC_BYTES;
+          const retainable = !oversized || /(?:^|\n)[ \t]{0,2}["']?(?:openapi|swagger)["']?[ \t]*:/.test(content.slice(0, 1 << 16));
+          // A specification past the reader's byte cap is carried truncated and REPORTED unread
+          // by the contract tools — and said nothing to the retrieval surfaces, which went on
+          // claiming full coverage over a document they had not read (change:
+          // fix-retrieval-coverage-over-unread-content).
+          if (oversized && retainable) sizeCapped.push({ path: file.path, language: 'OpenAPI' });
+          // Two bounds, not one: a count (50) and a total (64 MB). One specification can be 4 MB,
+          // so a count alone let a specification-heavy monorepo hold ~200 MB of strings from the
+          // walk until the build returned.
+          const retained = oversized ? MAX_SPEC_BYTES + 1 : content.length;
+          if (retainable && contractFiles.length - protoFiles - graphqlFiles < MAX_CONTRACT_FILES && contractBytes + retained <= MAX_CONTRACT_BYTES) {
+            contractBytes += retained;
+            contractFiles.push({ path: file.path, content: oversized ? content.slice(0, MAX_SPEC_BYTES + 1) : content });
+          } else if (retainable) {
+            // Past a bound nothing more is retained, but the count travels, so the projection
+            // discloses the cap instead of reading as "this repository declares no operations".
+            contractFilesOmitted++;
+          }
+        }
+
+        // Protobuf definitions (change: add-contract-graph-projection): every `.proto` file is a
+        // schema, so no sniff is needed. Same byte bound as above; a file past the reader's cap is
+        // carried truncated so it is reported unread for its size rather than absent.
+        // A schema under a test or fixture path describes a fake service: read as the contract, it
+        // makes the real root types ambiguous and silently unbinds every resolver.
+        const fixtureSchema = isGraphqlPath(file.path) && isFixtureSchemaPath(file.path);
+        if (fixtureSchema) {
+          // Named, not dropped: discovery scope stays visible.
+          skippedContractFiles.push({ file: file.path, reason: 'a schema under a test or fixture path, not this repository\'s contract' });
+        }
+        if (isProtobufPath(file.path)) {
+          const oversized = content.length > MAX_SPEC_BYTES;
+          const retained = oversized ? MAX_SPEC_BYTES + 1 : content.length;
+          if (oversized) sizeCapped.push({ path: file.path, language: 'Protobuf' });
+          if (protoFiles < MAX_PROTO_FILES && contractBytes + retained <= MAX_CONTRACT_BYTES) {
+            protoFiles++;
+            contractBytes += retained;
+            contractFiles.push({ path: file.path, content: oversized ? content.slice(0, MAX_SPEC_BYTES + 1) : content });
+          } else protoFilesOmitted++;
+        }
+        // GraphQL SDL (change: add-contract-graph-projection): every `.graphql` / `.graphqls` /
+        // `.gql` file is a candidate; the reader tells a schema from a client document.
+        if (isGraphqlPath(file.path) && !fixtureSchema) {
+          const oversized = content.length > MAX_SPEC_BYTES;
+          const retained = oversized ? MAX_SPEC_BYTES + 1 : content.length;
+          if (oversized) sizeCapped.push({ path: file.path, language: 'GraphQL' });
+          if (graphqlFiles < MAX_GRAPHQL_CANDIDATES && contractBytes + retained <= MAX_CONTRACT_BYTES) {
+            graphqlFiles++;
+            contractBytes += retained;
+            contractFiles.push({ path: file.path, content: oversized ? content.slice(0, MAX_SPEC_BYTES + 1) : content });
+          } else graphqlFilesOmitted++;
+        }
+
+        // The project's own build-output mapping, for binding a deployed `dist/…` handler to its
+        // source (change: add-iac-deploy-binding-commands).
+        if (file.path === 'tsconfig.json' || file.path === 'package.json') buildOutputConfigs.set(file.path, content);
+        if (aliasConfigs.size < MAX_ALIAS_CONFIG_FILES && /(?:^|\/)(?:[jt]sconfig(?:\.[\w.-]+)?\.json|package\.json)$/.test(file.path)
+          && content.length <= MAX_ALIAS_CONFIG_FILE_BYTES) aliasConfigs.set(file.path, content);
+        if (/(?:^|\/)(?:package\.json|relay\.config\.(?:[cm]?js|json|ts))$/.test(file.path)) relayConfigs.push({ path: file.path, content });
+        if (isProjectRootMarkerPath(file.path)) projectRootMarkers.push(file.path);
 
         // Signatures: exclude test files
         if (!isTest) {
@@ -1300,18 +1921,38 @@ export class AnalysisArtifactGenerator {
         // builder marks test nodes `isTest` (excluded from hubs/entry-points/stats) and
         // derives `tested_by` edges from them, which the test-impact tools (spec-19) need.
         // Test nodes/edges are filtered out again when writing the production edge store.
+        if (scriptContainer) {
+          if (scriptContainer.sizeCapped) {
+            sizeCapped.push({ path: file.path, language: scriptContainer.format });
+          } else if (scriptContainer.lanes.length > 0) {
+            if (isLossyUtf8(bytes)) encodingFallback.set(file.path, scriptContainer.format);
+            callGraphFiles.push({
+              path: file.path,
+              content,
+              language: scriptContainer.format,
+            });
+          }
+          continue;
+        }
         const lang = resolveLang(file.path, content);
         if (CALL_GRAPH_LANGS.has(lang)) {
+          if (isLossyUtf8(bytes)) encodingFallback.set(file.path, lang);
           callGraphFiles.push({ path: file.path, content, language: lang });
-        } else if (/\.html?$/i.test(file.path) && content.length <= MAX_HTML_INLINE_SCRIPT_CHARS) {
-          // Inline <script> JS (decision 5b38bad2): blank everything outside the
-          // script bodies (newlines preserved) so the JS extractor parses the
-          // islands at their true offsets and node line numbers map to the HTML
-          // file. Skip files with no inline JS. Oversized HTML is skipped (a
-          // bound on the per-file char-array allocation; the scan itself is O(N)).
-          const blanked = extractHtmlScripts(content);
-          if (blanked !== null) {
-            callGraphFiles.push({ path: file.path, content: blanked, language: 'JavaScript' });
+        } else if (/\.html?$/i.test(file.path)) {
+          if (content.length > MAX_HTML_INLINE_SCRIPT_CHARS) {
+            // Oversized HTML is skipped (a bound on the per-file char-array allocation; the scan
+            // itself is O(N)) — and now SAYS so. Dropping it silently made any inline script it
+            // contained read as genuinely absent.
+            sizeCapped.push({ path: file.path, language: lang === 'unknown' ? 'HTML' : lang });
+          } else {
+            // Inline <script> JS (decision 5b38bad2): blank everything outside the
+            // script bodies (newlines preserved) so the JS extractor parses the
+            // islands at their true offsets and node line numbers map to the HTML
+            // file. Skip files with no inline JS.
+            const blanked = extractHtmlScripts(content);
+            if (blanked !== null) {
+              callGraphFiles.push({ path: file.path, content: blanked, language: 'JavaScript' });
+            }
           }
         }
       } catch {
@@ -1319,10 +1960,130 @@ export class AnalysisArtifactGenerator {
       }
     }
 
-    // Build call graph
-    const builder = new CallGraphBuilder();
-    const callGraphResult = await builder.build(callGraphFiles);
+    // Build call graph. Pass-1 extraction consults the per-file fact memo (change:
+    // optimize-hash-keyed-analyze) so an unchanged file is not re-parsed: the memo is read
+    // through a READ-mode store handle, which never mutates the store on a schema mismatch or
+    // a corrupt DB — both simply read as "no memo", costing a full extraction and nothing
+    // else. Writes are buffered and persisted by generateAndSave through the same handle that
+    // rebuilds the graph.
+    const memo = await this.openPass1Memo();
+    // Fact digests of the files Pass 1 extracts (change: add-incremental-early-cutoff); files the
+    // memo serves keep the digest stored for their unchanged content (see `writeEdgesToSQLite`).
+    const factDigests = new Map<string, string | undefined>();
+    let callGraphResult: import('./call-graph.js').CallGraphResult;
+    try {
+      // Hand the overlay off to disk as it is produced (issue #304). It is pure write-through —
+      // built, persisted to `cfg_overlay`, then stripped — so holding it across the whole build
+      // made its footprint a function of total analyzed source for no functional reason. A spill
+      // that cannot be opened is simply absent, and the in-memory path is used unchanged.
+      // Clear debris from any earlier build that was killed before it could clean up. Both
+      // artifacts are process-owned, so only those whose owner is gone are removed.
+      await sweepLeakedCfgSpills(this.options.outputDir);
+      const { TextLineIndex } = await import('./text-line-index.js');
+      await TextLineIndex.sweepLeakedStaging(this.options.outputDir);
+
+      // The overlay starts in memory and spills to a file only if it outgrows the threshold
+      // (issue #306), so `open` no longer touches the disk and cannot fail here — an unwritable
+      // directory surfaces at overflow, where it degrades to a disclosed missing overlay.
+      this._cfgSpill = await CfgSpill.open(this.options.outputDir);
+      const builder = new CallGraphBuilder({
+        ...(memo ? { pass1Cache: memo.cache } : {}),
+        factDigests,
+        ...(this._cfgSpill ? { cfgSpill: this._cfgSpill } : {}),
+        ...(contractFiles.length ? { contractFiles: withoutClientSchemas(contractFiles) } : {}),
+        ...(skippedContractFiles.length ? { contractFilesSkipped: skippedContractFiles } : {}),
+        ...(projectRootMarkers.length ? { projectRoots: projectRootDirs(projectRootMarkers) } : {}),
+        ...(contractFilesOmitted ? { contractFilesOmitted } : {}),
+        ...(protoFilesOmitted ? { protoFilesOmitted } : {}),
+        ...(graphqlFilesOmitted ? { graphqlFilesOmitted } : {}),
+        ...(buildOutputConfigs.size ? { buildOutput: readBuildOutputMap(buildOutputConfigs) } : {}),
+        ...(aliasConfigs.size ? { pathAliases: readPathAliases(aliasConfigs) } : {}),
+      });
+      // Tier 1 of the degradation ladder: when the overlay is shed, the decision is bound for the
+      // WHOLE build via a build-scoped async-context store, and forwarded to each extraction worker
+      // through `workerData`, so every function's `buildCfgFor` short-circuits — no overlay is
+      // produced and the spill stays empty. The base call graph is unaffected. A no-op wrapper at
+      // full fidelity (change: make-analyze-scale-to-any-repo).
+      callGraphResult = await withCfgOverlayShed(
+        memoryStrategy.shedCfgOverlay,
+        () => builder.build(callGraphFiles),
+      );
+      await this._cfgSpill?.finish();
+    } finally {
+      memo?.close();
+    }
+    this._fileHashes = fileHashes;
+    this._factDigests = { fresh: factDigests, analyzedPaths: callGraphFiles.map(f => f.path) };
+    this._pass1Memo = memo
+      ? { ...memo.cache.take(), analyzedPaths: callGraphFiles.map(f => f.path) }
+      : undefined;
+    this._pass1CacheNote = describePass1Cache(callGraphResult.pass1Cache);
+    // Stash the lane note for the CLI to render. Never logged from here: this code path
+    // also runs inside the stdio MCP server (change: optimize-parallel-extraction-pool).
+    this._extractionLaneNote = callGraphResult.extractionLane
+      ? describeExtractionLane(callGraphResult.extractionLane)
+      : undefined;
     const callGraph = serializeCallGraph(callGraphResult);
+
+    // Style fingerprint (change: add-codebase-style-fingerprint): roll the raw per-file idiom
+    // counters tallied in the call-graph walk up to repo/region/file, attributing files to the
+    // community holding the plurality of their functions. Absent when no supported language is
+    // present (fail-soft). Stashed for generate()/generateAndSave() to persist.
+    this._styleFingerprint = callGraphResult.styleByFile
+      ? buildStyleFingerprint(
+          [...callGraphResult.styleByFile.values()],
+          callGraph.nodes.map(n => ({
+            filePath: n.filePath,
+            communityId: n.communityId,
+            communityLabel: n.communityLabel,
+          })),
+        )
+      : undefined;
+
+    // Parse health (change: add-parse-health-boundary-disclosure): merge the per-file ERROR/MISSING
+    // + parse-failure records tallied in the call-graph walk with the encoding-fallback records
+    // captured at the central read, then roll up. `undefined` (no artifact) on a clean repo — every
+    // consumer reads "no artifact" as "nothing degraded", so a healthy repo pays zero. Stashed for
+    // generate()/generateAndSave() to persist as its own `parse-health.json`.
+    const parseHealthRecords = new Map<string, FileParseHealth>(callGraphResult.parseHealthByFile);
+    for (const [path, language] of encodingFallback) {
+      const existing = parseHealthRecords.get(path);
+      if (existing) existing.encodingFallback = true;
+      else parseHealthRecords.set(path, { filePath: path, language, errorCount: 0, missingCount: 0, errorLines: [], encodingFallback: true });
+    }
+    // Files an enrichment scan refused for their size (SOURCE_SCAN_MAX_FILE_BYTES, whose contract
+    // comment says "a file excluded here is disclosed by analyze, never silently dropped"). It was
+    // disclosed only as a live progress warning, so nothing persisted it and `doctor`, `orient`
+    // and `search_code` all read the repository as fully read.
+    for (const [path, language] of this._enrichmentSizeCapped) {
+      sizeCapped.push({ path, language });
+    }
+    for (const { path, language } of sizeCapped) {
+      parseHealthRecords.set(path, {
+        filePath: path, language, errorCount: 0, missingCount: 0, errorLines: [],
+        exclusion: 'size-cap',
+      });
+    }
+    this._parseHealth = buildParseHealthReport(
+      [...parseHealthRecords.values()],
+      undefined,
+      this._memoryDegradation,
+      callGraphResult.grammarUnavailable,
+      summarizeScriptContainers(scriptContainerFiles),
+    );
+
+    // Dynamic-boundary sites (change: disclose-dynamic-boundary-regions). Already finalized against
+    // Pass-2 resolution by the call-graph builder, so this is a pure rollup. `undefined` on a repo
+    // with no site, which is what makes the artifact absent and the disclosure path free.
+    this._dynamicBoundary = buildDynamicBoundaryReport(
+      [...(callGraphResult.dynamicBoundaryByFile?.values() ?? [])],
+    );
+
+    // Log and error message templates (change: add-log-anchor-conclusions): a pure rollup of the
+    // per-file records Pass 1 extracted, in path order.
+    this._logTemplates = buildLogTemplateReport(callGraphResult.logTemplatesByFile, callGraphResult.logTemplateFilesScanned);
+    // Cross-language bindings (change: add-ffi-boundary-edges): a pure rollup, in path order.
+    this._ffiBindings = buildFfiReport(callGraphResult.ffiByFile);
 
     // Intra-procedural CFG/def-use overlay (spec: add-intraprocedural-cfg-dataflow-overlay).
     // Transient: persisted to SQLite by writeEdgesToSQLite, then stripped before
@@ -1338,7 +2099,8 @@ export class AnalysisArtifactGenerator {
     // Synthesize file-level dependency edges from the call graph so the viewer
     // shows a meaningful graph. Two cases:
     //  - import-less languages (Swift, C++, C): only when there are no import
-    //    edges at all, matching the original behavior.
+    //    edges at all, matching the original behavior. Go import edges do not
+    //    count: a Go repository with C files would lose every edge of those files.
     //  - JVM languages (Java, Kotlin): always, because they import across
     //    packages but reference same-package classes with no import — the
     //    import-only graph misses most relationships. injectCallGraphEdges
@@ -1346,7 +2108,7 @@ export class AnalysisArtifactGenerator {
     const hasImplicitImportFiles = callGraphFiles.some(f => IMPLICIT_IMPORT_LANGS.has(f.language));
     const hasSamePackageImplicitFiles = callGraphFiles.some(f => SAME_PACKAGE_IMPLICIT_LANGS.has(f.language));
     if (
-      (hasImplicitImportFiles && depGraph.statistics.importEdgeCount === 0) ||
+      (hasImplicitImportFiles && !depGraph.edges.some(e => !e.httpEdge && !/\.go$/i.test(e.source))) ||
       hasSamePackageImplicitFiles
     ) {
       // Dep-graph nodes are keyed by absolute path; the call graph keys files by
@@ -1369,7 +2131,11 @@ export class AnalysisArtifactGenerator {
     // actionable message must not be swallowed by the write guard.
     const duplicatesJson = stringifyArtifact(duplicates, 'duplicates.json', { indent: 2 });
     try {
-      await writeFile(writeUnderApprovedDir(this.options.outputDir, 'duplicates.json'), duplicatesJson);
+      await atomicWriteFile(
+        outputWriteRoot(this.options.outputDir),
+        writeUnderApprovedDir(this.options.outputDir, 'duplicates.json'),
+        duplicatesJson
+      );
     } catch {
       // non-fatal if output dir doesn't exist yet
     }
@@ -1389,7 +2155,11 @@ export class AnalysisArtifactGenerator {
     // is fatal and loud, a failed write stays non-fatal.
     const refactorJson = stringifyArtifact(refactorReport, ARTIFACT_REFACTOR_PRIORITIES, { indent: 2 });
     try {
-      await writeFile(writeUnderApprovedDir(this.options.outputDir, ARTIFACT_REFACTOR_PRIORITIES), refactorJson);
+      await atomicWriteFile(
+        outputWriteRoot(this.options.outputDir),
+        writeUnderApprovedDir(this.options.outputDir, ARTIFACT_REFACTOR_PRIORITIES),
+        refactorJson
+      );
     } catch {
       // non-fatal
     }
@@ -1404,6 +2174,75 @@ export class AnalysisArtifactGenerator {
     };
   }
 
+  /**
+   * Open the Pass-1 fact memo for one build (change: optimize-hash-keyed-analyze), or
+   * `undefined` when there is nothing to memoize against and nothing to gain.
+   *
+   * Every failure mode here degrades to "extract everything", which is exactly today's
+   * behavior — the memo is an optimization and is never allowed to be the reason a build
+   * fails or answers differently. But each mode NAMES itself (`noReuseReason`) so the
+   * epilogue can tell an operator who asked for a full re-extraction apart from one whose
+   * memo is quietly unavailable. Even a bypassed memo still buffers writes, so a forced run
+   * REPOPULATES it rather than leaving the next run to pay full price.
+   */
+  private async openPass1Memo(): Promise<{ cache: BufferedPass1FactCache; close: () => void } | undefined> {
+    const { BufferedPass1FactCache, computeExtractorStamp, factCacheDisabledByEnv } =
+      await import('./pass1-fact-cache.js');
+    const { EdgeStore } = await import('../services/edge-store.js');
+    const requested = this.options.reExtract || factCacheDisabledByEnv();
+
+    let stamp: string;
+    try {
+      stamp = computeExtractorStamp();
+    } catch {
+      // No trustworthy stamp means nothing may be reused AND nothing may be written under a
+      // key that cannot be reproduced. Still return a cache, with no storage and no writes to
+      // persist, so the epilogue reports the cause instead of falling silent — this is the
+      // failure that most needs saying out loud.
+      return { cache: new BufferedPass1FactCache(null, '', 'no-stamp'), close: () => {} };
+    }
+
+    // No store yet (a first-ever analyze) means no rows to read. Opening one here would
+    // create an empty graph DB before the graph exists, which a concurrent reader would see
+    // as an index that is present and empty — the one thing the store lifecycle forbids.
+    if (!EdgeStore.exists(this.options.outputDir)) {
+      return {
+        cache: new BufferedPass1FactCache(null, stamp, requested ? 'requested' : 'no-index-yet'),
+        close: () => {},
+      };
+    }
+    try {
+      const store = EdgeStore.open(EdgeStore.dbPath(this.options.outputDir));
+      const close = (): void => { try { store.close(); } catch { /* already closed */ } };
+      try {
+        // A not-ready store (schema mismatch / quarantined corruption) must not be queried,
+        // and an index that predates the memo — or came from a bundle, which strips it — has
+        // no table to query. Both are whole-store conditions, established once here rather
+        // than rediscovered as a swallowed error on every file. Either way the write buffer
+        // is kept, so this run leaves the memo behind for the next one.
+        const reason = requested
+          ? 'requested'
+          : store.notReady
+            ? 'index-not-ready'
+            : store.hasPass1Facts() ? undefined : 'memo-absent';
+        return {
+          cache: new BufferedPass1FactCache(store.notReady ? null : store, stamp, reason),
+          close,
+        };
+      } catch (err) {
+        // The handle is open but unusable — close it here, or it leaks for the life of the
+        // process (which, in the serve/MCP daemon, is every analyze it ever runs).
+        close();
+        throw err;
+      }
+    } catch {
+      return {
+        cache: new BufferedPass1FactCache(null, stamp, requested ? 'requested' : 'store-unreadable'),
+        close: () => {},
+      };
+    }
+  }
+
 }
 
 // ============================================================================
@@ -1414,18 +2253,24 @@ export class AnalysisArtifactGenerator {
  * Writes the full call graph to the selected store. Keep the public function
  * name for existing consumers of the SQLite version.
  * Full rebuild on every analyze — incremental updates handled by the watcher.
- * Additive alongside llm-context.json; backward compat preserved.
+ * This is the authoritative call graph behind llm-context.json.
  */
 export async function writeEdgesToSQLite(
   callGraph: import('./call-graph.js').SerializedCallGraph,
   dbPath: string,
   rootPath?: string,
   cfgs?: Array<{ functionId: string; filePath: string; cfg: import('./cfg.js').FunctionCfg }>,
+  pass1Memo?: Pass1MemoWrite,
+  cfgSpill?: CfgSpill,
+  fileHashes?: ReadonlyMap<string, string>,
+  factDigests?: { fresh: ReadonlyMap<string, string | undefined>; analyzedPaths: readonly string[] },
 ): Promise<void> {
   const { EdgeStore } = await import('../services/edge-store.js');
-  const store = EdgeStore.open(dbPath, true);
+  // Analyze/write path: this is the one site allowed to drop-and-rebuild on a
+  // SCHEMA_VERSION bump (and reopen fresh past a quarantined corrupt store), because
+  // it repopulates the store immediately below (change: harden-index-store-lifecycle).
+  const store = EdgeStore.openForAnalyze(dbPath);
   try {
-
     // Normalize absolute paths to relative — vector index uses relative IDs; DB must match.
     const prefix = rootPath ? (rootPath.endsWith('/') ? rootPath : rootPath + '/') : '';
     const norm = (s: string): string => (prefix && s.startsWith(prefix)) ? s.slice(prefix.length) : s;
@@ -1442,6 +2287,29 @@ export async function writeEdgesToSQLite(
     const inheritanceEdges = prefix
       ? callGraph.inheritanceEdges.map(e => ({ ...e, parentId: norm(e.parentId), childId: norm(e.childId) }))
       : callGraph.inheritanceEdges;
+
+    // Fact digests (change: add-incremental-early-cutoff): one row per analyzed file with a recorded
+    // hash. A file Pass 1 extracted takes its fresh digest; a file the memo served keeps the row
+    // stored for its unchanged content, written by this same extractor. Anything else gets the
+    // "no digest" row, which costs that file one full-path edit and never a wrong cutoff.
+    let digestRows: Array<{ filePath: string; contentHash: string; digest: string | undefined }> | undefined;
+    let digestStamp = '';
+    if (factDigests && fileHashes) {
+      const { computeExtractorStamp } = await import('./pass1-fact-cache.js');
+      digestStamp = computeExtractorStamp();
+      const previous = store.getFactDigestRows(digestStamp);
+      digestRows = [];
+      for (const path of factDigests.analyzedPaths) {
+        const contentHash = fileHashes.get(path);
+        if (contentHash === undefined) continue;
+        const filePath = norm(path);
+        const reused = previous.get(filePath);
+        const digest = factDigests.fresh.has(path)
+          ? factDigests.fresh.get(path)
+          : reused?.contentHash === contentHash ? reused.digest : undefined;
+        digestRows.push({ filePath, contentHash, digest });
+      }
+    }
 
     const hubIds   = new Set(callGraph.hubFunctions.map(n => norm(n.id)));
     const entryIds = new Set(callGraph.entryPoints.map(n => norm(n.id)));
@@ -1461,19 +2329,16 @@ export async function writeEdgesToSQLite(
     const hubOrd   = new Map(callGraph.hubFunctions.map((n, i) => [norm(n.id), i]));
     const entryOrd = new Map(callGraph.entryPoints.map((n, i) => [norm(n.id), i]));
 
-    // ONE transaction for the whole graph. The pieces used to be independent
-    // writes, which was survivable while llm-context.json still carried a
-    // complete copy: a reader that caught the store mid-rebuild could fall back
-    // to the artifact. It no longer can — and because readers materialize the
-    // graph lazily and MEMOIZE it, a reader landing between two commits would
-    // cache `{nodes: [...], edges: []}` as a whole graph for the life of its
-    // context. Committing once means concurrent readers see the previous graph
-    // or the new one, never a torn mixture.
-    store.transaction(() => {
-      // clearAll stays inside the transaction, with the same reach it had before
-      // (it also drops file_hashes, so the watcher does not treat a freshly
-      // analyzed file as an unchanged no-op).
+    // The production graph is one generation. Keep clear + every derived table in
+    // one SQLite transaction so WAL readers continue to see the previous complete
+    // graph until this replacement commits. A throw (including a failed CFG spill
+    // drain) rolls the whole replacement back instead of leaving a half-built store
+    // (change: harden-analyze-rebuild-atomicity).
+    await store.transactionAsync(async () => {
       store.clearAll();
+      // In the same transaction as the graph, so the hashes always describe the bytes it was built from.
+      if (fileHashes) store.setFileHashes([...fileHashes].map(([path, hash]) => [norm(path), hash]));
+      if (digestRows) store.replaceFactDigests(digestRows, digestStamp);
       store.insertNodes(nodes, hubIds, entryIds, {
         nodeOrd:  id => nodeOrd.get(id) ?? 0,
         hubOrd:   id => hubOrd.get(id) ?? null,
@@ -1487,15 +2352,29 @@ export async function writeEdgesToSQLite(
       store.setGraphMeta('stats', callGraph.stats);
       store.setGraphMeta('layerViolations', callGraph.layerViolations);
 
-      // CFG/def-use overlay (spec: add-intraprocedural-cfg-dataflow-overlay).
-      // Production functions only — keyed by the same normalized ids as nodes.
-      if (cfgs && cfgs.length > 0) {
-        const normCfgs = cfgs
-          .map(c => ({ functionId: norm(c.functionId), filePath: norm(c.filePath), cfg: c.cfg }))
-          .filter(c => !testNodeIds.has(c.functionId));
-        store.insertCfgs(normCfgs);
-      }
-    });
+      // Recompute the production projection using only its own edges.
+      store.recomputeStructuralMetrics();
+
+    // CFG/def-use overlay (spec: add-intraprocedural-cfg-dataflow-overlay).
+    // Production functions only — keyed by the same normalized ids as nodes.
+    if (cfgSpill && !cfgSpill.failed) {
+      // Drained here, AFTER `clearAll()` above — rows written during the build would have been
+      // erased by it (change: harden-index-store-lifecycle). Normalization and the test-function
+      // filter are applied identically to the in-memory path below, so the resulting table is the
+      // same either way.
+      await store.insertCfgRowsStreaming((async function* () {
+        for await (const row of cfgSpill.drain()) {
+          const functionId = norm(row.functionId);
+          if (testNodeIds.has(functionId)) continue;
+          yield { functionId, filePath: norm(row.filePath), cfgJson: row.cfgJson };
+        }
+      })());
+    } else if (cfgs && cfgs.length > 0) {
+      const normCfgs = cfgs
+        .map(c => ({ functionId: norm(c.functionId), filePath: norm(c.filePath), cfg: c.cfg }))
+        .filter(c => !testNodeIds.has(c.functionId));
+      store.insertCfgs(normCfgs);
+    }
 
     // Project the decision store onto first-class graph nodes + `affects` edges
     // (spec-16). Derived, like IaC: the JSON store stays authoritative. Active
@@ -1540,6 +2419,52 @@ export async function writeEdgesToSQLite(
       } catch {
         // Change-coupling is additive and local-only; never block the graph write.
       }
+    }
+
+    // Persist the Pass-1 fact memo (change: optimize-hash-keyed-analyze) through the handle
+    // that just rebuilt the graph, so the memo and the graph it produced are written in the
+    // same operation and cannot disagree about which revision they describe. `clearAll` above
+    // deliberately left the memo intact; here it is REPLACED for every re-extracted file and
+    // PRUNED for every file that left the analyzed set — a deleted file leaves no facts a
+    // later run could serve. Additive + best-effort: losing the memo costs the next run a
+    // full extraction, never a wrong answer.
+    if (pass1Memo) {
+      try {
+        // One transaction: replace-then-prune is a single "the memo now describes THIS tree"
+        // step, and a crash between the halves would otherwise leave rows for files that are
+        // gone (harmless — they are key-guarded and never looked up — but it would make the
+        // sentence above literally untrue).
+        store.transaction(() => {
+          store.putPass1Facts(pass1Memo.rows, pass1Memo.stamp);
+          store.prunePass1Facts(pass1Memo.analyzedPaths);
+        });
+      } catch {
+        // A memo that cannot be written is simply a memo the next run will not find.
+      }
+    }
+    });
+
+    // Index integrity attestation (change: add-index-integrity-attestation). Records
+    // what this build committed to the production graph so a later load can reconcile
+    // the on-disk store against it and refuse to serve a half-built/truncated index as
+    // complete. Computed from the same production set that was just inserted, so the
+    // counts reconcile exactly. Additive + best-effort — a failure here never fails the
+    // graph write (the graph has already been committed).
+    try {
+      const { SCHEMA_VERSION } = await import('../services/edge-store.js');
+      const { computeAttestation, writeAttestation } = await import('./index-attestation.js');
+      const { dirname } = await import('node:path');
+      // Count the SAME population the load recounts: internal (non-external),
+      // non-test nodes — matching EdgeStore.countNodes()/countFiles() (WHERE
+      // is_external = 0). prodEdges/classes already match countEdges()/countClasses()
+      // one-to-one. Counting external nodes here would inflate `committed` and
+      // falsely flag a healthy index as `degraded`.
+      const internalProdNodes = nodes.filter(n => !n.isTest && !n.isExternal);
+      const prodEdges = edges.filter(edge => !isTestEdge(edge));
+      const attestation = computeAttestation(SCHEMA_VERSION, internalProdNodes, prodEdges, classes);
+      await writeAttestation(dirname(dbPath), attestation);
+    } catch {
+      // Attestation is additive; never block the graph write.
     }
   } finally {
     store.close();

@@ -6,11 +6,45 @@
  * get_middleware_inventory, get_schema_inventory, get_ui_components.
  */
 
+import { callerLabel, isModuleCaller } from '../../analyzer/call-graph-types.js';
+import { resolveQualifiedSymbol } from './symbol-query.js';
+import { NO_SPEC_SOURCE, SPEC_SOURCES_LOOKED_FOR, noSpecSourceText } from '../../spec-sources/state.js';
+import { anchorOnlyFields, anchorOnlyState, type AnchorOnlyState } from '../../spec-sources/anchor-state.js';
 import { readFile, stat } from 'node:fs/promises';
-import { join, relative } from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, openSync, closeSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { join, relative, sep } from 'node:path';
+
+/**
+ * A repo-relative path served to an agent, always POSIX-separated. Every other
+ * structural path OpenLore emits (call-graph node ids, spec anchors, orient
+ * results) uses `/` regardless of host OS; `relative()` alone would hand a
+ * Windows agent `src\a.ts` next to an `id` of `src/a.ts::fn` it cannot match.
+ */
+function servedRelPath(fromDir: string, target: string): string {
+  return relative(fromDir, target).split(sep).join('/');
+}
+import { spawnGitSync } from '../../../utils/git-exec.js';
+import { readFileSync, closeSync } from 'node:fs';
+import {
+  confinedOpenSync, makeTempDirSync, readFileConfined, readFileConfinedWithStat, removeTempDirSync,
+} from '../../../utils/path-confinement.js';
+import { ANALYSIS_ARTIFACT_MAX_BYTES, readArtifactBounded } from '../../../utils/bounded-artifact-read.js';
+
+/**
+ * Read one cached `.openlore/analysis/` artifact under the untrusted-artifact rules.
+ *
+ * These files are repository-controlled: a committed symlink would redirect the read out of the
+ * analysis directory, and a committed FIFO blocks inside `open()` on a libuv threadpool worker
+ * forever — a hang `process.exit` cannot interrupt, which is a permanent denial of service on the
+ * MCP server. A refusal THROWS so each caller's existing catch falls back to live extraction,
+ * exactly as it already does for a missing or malformed artifact.
+ */
+async function readCachedArtifact(path: string): Promise<string> {
+  const read = await readArtifactBounded(path, ANALYSIS_ARTIFACT_MAX_BYTES);
+  if (!read) throw new Error(`unreadable cached artifact: ${path}`);
+  return read.text;
+}
+import { readAnalysisArtifactOrPartial, readDependencyGraphOrPartial } from './artifact-cache.js';
 import {
   DEFAULT_MAX_FILES,
   DEFAULT_DRIFT_MAX_FILES,
@@ -20,8 +54,6 @@ import {
   OPENLORE_ANALYSIS_REL_PATH,
   OPENSPEC_DIR,
   ARTIFACT_DEPENDENCY_GRAPH,
-  ARTIFACT_LLM_CONTEXT,
-  ARTIFACT_MAPPING,
   ARTIFACT_REPO_STRUCTURE,
   ARTIFACT_ROUTE_INVENTORY,
   ARTIFACT_MIDDLEWARE_INVENTORY,
@@ -33,10 +65,18 @@ import {
   REPO_CONTENT_PROVENANCE,
 } from '../../../constants.js';
 import { runAnalysis } from '../../../cli/commands/analyze.js';
+import { acquireAnalysisOwnership } from '../../runtime/analysis-ownership.js';
 import { analyzeForRefactoring } from '../../analyzer/refactor-analyzer.js';
 import { formatSignatureMaps } from '../../analyzer/signature-extractor.js';
-import { getSkeletonContent, detectLanguage, isSkeletonWorthIncluding } from '../../analyzer/code-shaper.js';
+import { getSkeletonContent, isSkeletonWorthIncluding } from '../../analyzer/code-shaper.js';
+import { detectLanguage } from '../../analyzer/language-detection.js';
+import { cfgSupportsLanguage, variableSliceLines, type FunctionCfg } from '../../analyzer/cfg.js';
+import { EDGE_CONFIDENCE_VALUES, type EdgeConfidence } from '../../analyzer/call-graph-types.js';
 import { buildArchitectureOverview } from '../../analyzer/architecture-writer.js';
+import { buildDomainEvidence } from '../../generator/domain-evidence.js';
+import type { LLMContext, RepoStructure } from '../../analyzer/artifact-generator.js';
+import type { DependencyGraphResult } from '../../analyzer/dependency-graph.js';
+import { notFoundMessage } from '../../analyzer/skipped-source.js';
 import {
   isGitRepository,
   getChangedFiles,
@@ -45,18 +85,20 @@ import {
   detectDrift,
   validateGitRef,
 } from '../../drift/index.js';
-import { readOpenLoreConfig } from '../config-manager.js';
-import { validateDirectory, readCachedContext, isCacheFresh, safeJoin, safeOpenspecDir } from './utils.js';
+import { openLoreConfigUnavailableMessage, readOpenLoreConfig } from '../config-manager.js';
+import { validateDirectory, readCachedContext, diagnoseIndexUnservable, isCacheFresh, safeJoin, safeOpenspecDir } from './utils.js';
 import { buildWeightedAdjacency, weightedBfs } from './graph.js';
 import { personalizedPageRank } from '../../analyzer/personalized-pagerank.js';
-import { applyTokenBudget } from './progressive.js';
+import { applyTokenBudget, normalizeResponseFormat, truncationReceipt, summarizeListInventory, type ResponseFormat } from './progressive.js';
 import type { SerializedCallGraph } from '../../analyzer/call-graph.js';
-import type { MappingArtifact } from '../../generator/mapping-generator.js';
+import { mappingViewOf, resolveSpecLinkIndex } from '../../generator/spec-link-service.js';
 import { openloreAudit } from '../../../api/audit.js';
 import type { DriftResult } from '../../../types/index.js';
 import { ensureWriteDir } from '../write-target.js';
 import { openloreReadTarget, tryOpenloreWriteTarget } from '../write-target.js';
-import { parseDependencyGraph } from '../../analyzer/dependency-graph-io.js';
+import { hydrateDependencyGraph } from '../../analyzer/dependency-graph-io.js';
+import { resolveFileFreshness } from './freshness.js';
+import { confinedOpenspecRel } from '../../../utils/openspec-dir.js';
 
 // ============================================================================
 // HANDLERS
@@ -100,11 +142,34 @@ export async function handleAnalyzeCodebase(
     }
   }
 
-  const result = await runAnalysis(absDir, outputPath, {
-    maxFiles: (await readOpenLoreConfig(absDir))?.analysis?.maxFiles ?? DEFAULT_MAX_FILES,
-    include: [],
-    exclude: [],
-  });
+  // Repository-scoped single flight, shared with the CLI, the daemon, and Pi: an
+  // MCP-triggered analyze must not duplicate one a user already started (change
+  // `harden-spec-workflow-lifecycle`). A tool call cannot block on someone else's
+  // run, so it reports the owner instead of waiting.
+  const ownership = await acquireAnalysisOwnership(absDir, outputPath);
+  if (ownership.state === 'in-progress') {
+    return {
+      status: 'ANALYSIS_IN_PROGRESS',
+      message: 'Another process already owns a full analysis of this repository. No duplicate analysis was started.',
+      owner: ownership.owner,
+      elapsedMs: ownership.elapsedMs,
+      heartbeatAgeMs: ownership.heartbeatAgeMs,
+      remediation: 'Wait for the owner to publish, or run `openlore analyze --wait` to follow it.',
+      analysisPath: OPENLORE_ANALYSIS_REL_PATH,
+    };
+  }
+
+  let result;
+  try {
+    result = await runAnalysis(absDir, outputPath, {
+      maxFiles: (await readOpenLoreConfig(absDir))?.analysis?.maxFiles ?? DEFAULT_MAX_FILES,
+      include: [],
+      exclude: [],
+      ownership,
+    });
+  } finally {
+    await ownership.release();
+  }
 
   const { artifacts, repoMap, depGraph } = result;
   const rs = artifacts.repoStructure;
@@ -156,24 +221,66 @@ export async function handleAnalyzeCodebase(
 export async function handleGetArchitectureOverview(directory: string): Promise<unknown> {
   const absDir = await validateDirectory(directory);
 
-  let depGraph: import('../../analyzer/dependency-graph.js').DependencyGraphResult | null = null;
-  try {
-    const raw = await readFile(openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_DEPENDENCY_GRAPH), 'utf-8');
-    depGraph = parseDependencyGraph(raw, absDir);
-  } catch { /* ignore */ }
+  const analysisDir = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR);
+  // Answered from the partial first-run index when no published dependency graph exists yet
+  // (change: refine-first-run-partial-serving). Without this the guard below saw a non-null
+  // partial CONTEXT and a null graph, fell through, and built an overview of zeroes — a
+  // fabricated negative that read as a complete answer, with the real graph sitting unread in
+  // the partial index. Reading it is both the fix and the feature.
+  const depGraph = hydrateDependencyGraph(await readDependencyGraphOrPartial<
+    import('../../analyzer/dependency-graph.js').DependencyGraphResult
+  >(analysisDir, ARTIFACT_DEPENDENCY_GRAPH), absDir);
 
   const ctx = await readCachedContext(absDir);
 
   if (!depGraph && !ctx) {
-    return { error: 'No analysis found. Run analyze_codebase first.' };
+    // Name WHY rather than always reporting absence: an index that failed its integrity
+    // check is a different situation from one that was never built, and only one of them
+    // is fixed by "run analyze first" without anything else being wrong. The verdict is the
+    // ordinary `NotReadyResult` shape, so an agent reads one `reason` taxonomy everywhere.
+    return await diagnoseIndexUnservable(absDir);
   }
 
   const overview = buildArchitectureOverview(depGraph, ctx, absDir);
+  let domainEvidence: unknown[] = [];
+  if (ctx) {
+    try {
+      const raw = await readAnalysisArtifactOrPartial(analysisDir, ARTIFACT_REPO_STRUCTURE);
+      if (raw !== null) domainEvidence = buildDomainEvidence(JSON.parse(raw) as RepoStructure, ctx);
+    } catch { /* the architectural summary remains usable when this artifact is absent */ }
+  }
+  if (ctx?.partial) {
+    // Hubs, entry points and every cluster's role are derived from the call graph, which a
+    // partial index does not have. Reported as `[]`, `0` and "internal" they read as positive
+    // architectural claims — "this repo has no hubs", "every cluster is an implementation
+    // detail". Omitted, they read as what they are: not known yet. The dependency-graph half
+    // above is real and is served.
+    return {
+      summary: {
+        totalFiles: overview.summary.totalFiles,
+        totalClusters: overview.summary.totalClusters,
+        totalEdges: overview.summary.totalEdges,
+        cycles: overview.summary.cycles,
+      },
+      clusters: overview.clusters.map(cluster => ({
+        id: cluster.id,
+        name: cluster.name,
+        fileCount: cluster.fileCount,
+        dependsOn: cluster.dependsOn,
+      })),
+      omitted: ['globalEntryPoints', 'criticalHubs', 'layerViolations', 'cluster roles',
+        'per-cluster hub and entry-point counts'],
+      omittedBecause: 'they are derived from the call graph, which this first build has not '
+        + 'produced yet; reporting them as empty would state something the index cannot know',
+    };
+  }
+
   return {
     summary: overview.summary,
     clusters: overview.clusters,
     globalEntryPoints: overview.globalEntryPoints,
     criticalHubs: overview.criticalHubs,
+    domainEvidence,
   };
 }
 
@@ -184,22 +291,33 @@ export async function handleGetRefactorReport(directory: string): Promise<unknow
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx) return { error: 'No analysis found. Run analyze_codebase first.' };
+  if (!ctx) return await diagnoseIndexUnservable(absDir);
   if (!ctx.callGraph) return { error: 'Call graph not available in cached analysis. Re-run analyze_codebase.' };
 
   return analyzeForRefactoring(ctx.callGraph as SerializedCallGraph);
 }
 
+/** How many clone groups the concise duplicate report keeps before truncating. */
+const DUPLICATE_REPORT_CONCISE_GROUPS = 10;
+
 /**
  * Read the cached duplicate detection result.
+ *
+ * `responseFormat` (default `concise`) controls verbosity
+ * (ConciseByDefaultDetailedOnRequest): a whole-repo clone report can be large, so
+ * the default returns the stats plus the top clone groups (ranked by line count)
+ * with a truncation receipt; `detailed` returns the full report unchanged.
  */
-export async function handleGetDuplicateReport(directory: string): Promise<unknown> {
+export async function handleGetDuplicateReport(
+  directory: string,
+  responseFormat: ResponseFormat = 'concise',
+): Promise<unknown> {
   const absDir = await validateDirectory(directory);
   const cachePath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, 'duplicates.json');
 
   let raw: string;
   try {
-    raw = await readFile(cachePath, 'utf-8');
+    raw = await readCachedArtifact(cachePath);
   } catch {
     return {
       error:
@@ -208,23 +326,58 @@ export async function handleGetDuplicateReport(directory: string): Promise<unkno
     };
   }
 
+  let parsed: unknown;
   try {
-    return JSON.parse(raw);
+    parsed = JSON.parse(raw);
   } catch {
     return { error: 'Duplicate report cache is corrupted. Re-run analyze_codebase.' };
   }
+
+  const format = normalizeResponseFormat(responseFormat);
+  if (format === 'detailed') return parsed;
+
+  // Concise (default): summarize the clone groups. Fail-soft — if the cache is not
+  // the expected { cloneGroups, stats } shape, return it unchanged rather than drop data.
+  const obj = parsed as { cloneGroups?: unknown; stats?: unknown };
+  if (!Array.isArray(obj.cloneGroups)) return parsed;
+
+  const groups = obj.cloneGroups as Array<{
+    type?: string;
+    similarity?: number;
+    lineCount?: number;
+    instances?: Array<{ file?: string; name?: string }>;
+  }>;
+  const topGroups = groups.slice(0, DUPLICATE_REPORT_CONCISE_GROUPS).map((g) => ({
+    type: g.type,
+    similarity: g.similarity,
+    lineCount: g.lineCount,
+    instanceCount: Array.isArray(g.instances) ? g.instances.length : 0,
+    files: Array.isArray(g.instances) ? g.instances.map((i) => i.file).filter(Boolean) : [],
+  }));
+  const receipt = truncationReceipt(
+    groups.length - topGroups.length,
+    'call get_duplicate_report with responseFormat:"detailed" for the full report',
+  );
+  return {
+    responseFormat: 'concise',
+    stats: obj.stats,
+    totalCloneGroups: groups.length,
+    topGroups,
+    ...(receipt ? { truncation: receipt } : {}),
+  };
 }
 
 /**
  * Return compact function and class signatures for files in the project.
  */
-export async function handleGetSignatures(directory: string, filePattern?: string): Promise<string> {
+export async function handleGetSignatures(directory: string, filePattern?: string): Promise<string | { error: string }> {
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
 
-  if (!ctx) return 'No analysis found. Run analyze_codebase first.';
+  // No answer is an object, not text, so MCP can mark it isError like every other tool (#810).
+  if (!ctx) return diagnoseIndexUnservable(absDir);
   if (!ctx.signatures || ctx.signatures.length === 0) {
-    return 'No signatures available in cached analysis. Re-run analyze_codebase.';
+    return { error: 'No signatures available in cached analysis. Re-run analyze_codebase.' };
   }
 
   const filtered = filePattern
@@ -240,7 +393,12 @@ export async function handleGetSignatures(directory: string, filePattern?: strin
 }
 
 /**
- * Return the requirement→function mapping from mapping.json.
+ * Return the requirement→code links of the deterministic spec link index.
+ *
+ * Read-only: the index is served from the persisted cache when it is current and
+ * derived in memory otherwise, and this path never writes the cache back. An
+ * unusable INPUT (no analysis, no specs) is the only error — an absent or legacy
+ * `mapping.json` is not, because the links can always be re-derived.
  */
 export async function handleGetMapping(
   directory: string,
@@ -248,37 +406,13 @@ export async function handleGetMapping(
   orphansOnly?: boolean
 ): Promise<unknown> {
   const absDir = await validateDirectory(directory);
-  let raw: string;
-  try {
-    raw = await readFile(openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_MAPPING), 'utf-8');
-  } catch {
-    return { error: 'No mapping found. Run openlore generate first.' };
-  }
-
-  let mapping: MappingArtifact;
-  try {
-    mapping = JSON.parse(raw) as MappingArtifact;
-  } catch {
-    return { error: 'Mapping file is corrupted. Re-run openlore generate.' };
-  }
-
-  if (orphansOnly) {
-    const filtered = domain
-      ? mapping.orphanFunctions.filter((f: { file: string }) => f.file.includes(domain))
-      : mapping.orphanFunctions;
-    return { generatedAt: mapping.generatedAt, stats: mapping.stats, orphanFunctions: filtered };
-  }
-
-  const filteredMappings = domain
-    ? mapping.mappings.filter((m: { domain: string }) => m.domain === domain)
-    : mapping.mappings;
-
-  return {
-    generatedAt: mapping.generatedAt,
-    stats: mapping.stats,
-    mappings: filteredMappings,
-    orphanFunctions: domain ? [] : mapping.orphanFunctions,
-  };
+  const config = await readOpenLoreConfig(absDir).catch(() => null);
+  const resolution = await resolveSpecLinkIndex({
+    rootPath: absDir,
+    openspecPath: config?.openspecPath ?? OPENSPEC_DIR,
+    persist: false,
+  });
+  return mappingViewOf(resolution, domain, orphansOnly);
 }
 
 /**
@@ -291,8 +425,12 @@ export async function handleCheckSpecDrift(
   domains: string[] = [],
   failOn: 'error' | 'warning' | 'info' = 'warning',
   maxFiles = DEFAULT_DRIFT_MAX_FILES
-): Promise<DriftResult | { error: string }> {
+): Promise<DriftResult | { error: string; reason?: AnchorOnlyState['reason']; lookedFor?: string[]; specSources?: { found: string[]; lookedFor: string[] } }> {
   const absDir = await validateDirectory(directory);
+
+  if (!Number.isSafeInteger(maxFiles) || maxFiles < 1) {
+    return { error: 'maxFiles must be a positive integer.' };
+  }
 
   if (!(await isGitRepository(absDir))) {
     return { error: 'Not a git repository. Drift detection requires git.' };
@@ -300,7 +438,7 @@ export async function handleCheckSpecDrift(
 
   const openloreConfig = await readOpenLoreConfig(absDir);
   if (!openloreConfig) {
-    return { error: 'No openlore configuration found. Run "openlore init" first.' };
+    return { error: await openLoreConfigUnavailableMessage(absDir) };
   }
 
   // Confine the configured openspec dir to the root (config is untrusted input).
@@ -308,8 +446,17 @@ export async function handleCheckSpecDrift(
   const specsPath = join(openspecPath, 'specs');
   try {
     await stat(specsPath);
-  } catch {
-    return { error: 'No specs found. Run "openlore generate" first.' };
+  } catch (error) {
+    // Only an ABSENT spec corpus is "no spec source". A corpus that is there and could not be read
+    // (EACCES, ELOOP, a path component that is not a directory) is a failed read, and saying it
+    // does not apply turns a disclosed gap into a silent one: the caller drops it from
+    // `checksIncomplete`, so nothing records that spec drift went unassessed (round 3 review).
+    const code = (error as { code?: string } | undefined)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      return { error: `The spec corpus at ${specsPath} could not be read (${code ?? 'unknown error'}); spec drift is not assessed.` };
+    }
+    const state = await anchorOnlyState(absDir, openloreConfig);
+    return { error: `${state.text}; spec drift is not assessed.`, ...anchorOnlyFields(state) };
   }
 
   const startTime = Date.now();
@@ -326,9 +473,11 @@ export async function handleCheckSpecDrift(
       timestamp: new Date().toISOString(),
       baseRef: gitResult.resolvedBase,
       totalChangedFiles: 0,
+      analyzedFiles: 0,
+      filesOmitted: 0,
       specRelevantFiles: 0,
       issues: [],
-      summary: { gaps: 0, stale: 0, uncovered: 0, orphanedSpecs: 0, adrGaps: 0, adrOrphaned: 0, memoryDrifted: 0, memoryOrphaned: 0, total: 0 },
+      summary: { gaps: 0, stale: 0, uncovered: 0, orphanedSpecs: 0, adrGaps: 0, adrOrphaned: 0, memoryDrifted: 0, memoryOrphaned: 0, memoryOutOfScope: 0, total: 0 },
       hasDrift: false,
       duration: Date.now() - startTime,
       mode: 'static',
@@ -365,13 +514,15 @@ export async function handleCheckSpecDrift(
     changedFiles: gitResult.files,
     failOn,
     domainFilter: domains.length > 0 ? domains : undefined,
-    openspecRelPath: openloreConfig.openspecPath ?? OPENSPEC_DIR,
+    openspecRelPath: confinedOpenspecRel(absDir, openloreConfig.openspecPath),
     baseRef: gitResult.resolvedBase,
     adrMap: adrMap ?? undefined,
   });
 
   result.baseRef = gitResult.resolvedBase;
   result.totalChangedFiles = actualChangedFiles;
+  result.analyzedFiles = gitResult.files.length;
+  result.filesOmitted = actualChangedFiles - gitResult.files.length;
 
   return result;
 }
@@ -422,6 +573,28 @@ export async function handleGetFunctionBody(
   directory: string,
   filePath: string,
   functionName: string,
+  focus?: string,
+  focusKind?: 'variable' | 'callee',
+): Promise<unknown> {
+  if (focus === undefined) {
+    if (focusKind !== undefined) return { error: 'focusKind requires focus.' };
+    return handleGetFunctionBodyUnfocused(directory, filePath, functionName);
+  }
+  if (typeof focus !== 'string' || focus.trim().length === 0) {
+    return { error: 'focus must be a non-empty variable or callee name when provided.' };
+  }
+  if (focus.length > 200) return { error: 'focus must be at most 200 characters.' };
+  if (focusKind === undefined) return { error: 'focus requires an explicit focusKind of "variable" or "callee".' };
+  if (focusKind !== undefined && focusKind !== 'variable' && focusKind !== 'callee') {
+    return { error: 'focusKind must be "variable" or "callee" when provided.' };
+  }
+  return handleGetFunctionBodyFocused(directory, filePath, functionName, focus.trim(), focusKind);
+}
+
+async function handleGetFunctionBodyUnfocused(
+  directory: string,
+  filePath: string,
+  functionName: string,
 ): Promise<unknown> {
   const absDir = await validateDirectory(directory);
   const absFile = safeJoin(absDir, filePath);
@@ -434,19 +607,32 @@ export async function handleGetFunctionBody(
   }
 
   // Try call graph first: exact byte-range slice, no ambiguity.
-  // Derived OUTSIDE the try: a lexical join here read whatever `<root>/.openlore`
-  // pointed at, so a symlink to a neighbour's tree answered `get_function_body` with
-  // the neighbour's call graph — and a refusal raised inside the try would have been
-  // swallowed by the "no cached context" fallback below, which is the same silence.
-  const contextPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_LLM_CONTEXT);
+  //
+  // Read through the shared context cache, not a bare readFile+JSON.parse: this is a
+  // single-symbol tool, and parsing the whole multi-megabyte artifact per call — outside
+  // the cache, so without its size ceiling or generation check — made it as expensive as
+  // get_call_graph. (change: optimize-serving-hot-path-caches)
+  let changedSinceAnalysis = false;
   try {
-    const raw = await readFile(contextPath, 'utf-8');
-    const ctx = JSON.parse(raw) as { callGraph?: { nodes: Array<{ name: string; filePath: string; startIndex: number; endIndex: number; language: string; className?: string }> } };
-    if (ctx.callGraph?.nodes) {
+    const ctx = await readCachedContext(absDir);
+    if (ctx?.callGraph?.nodes) {
       const node = ctx.callGraph.nodes.find(
         n => n.name === functionName && (n.filePath === filePath || n.filePath.endsWith('/' + filePath.replace(/^\//, '')))
       );
+      // The byte range describes the file as analyzed. Once the file changes it can land on
+      // any text, a call site included, so a changed file is parsed now instead (#805).
       if (node && node.startIndex < node.endIndex) {
+        let baselineFileHash: string | null = null;
+        try { baselineFileHash = ctx.edgeStore?.getFileHash(node.filePath) ?? null; } catch { /* no record: use mtimes */ }
+        const sourceMtimeMs = (await stat(absFile)).mtimeMs;
+        changedSinceAnalysis = node.endIndex > source.length || resolveFileFreshness({
+          baselineFileHash,
+          currentFileHash: createHash('sha256').update(source).digest('hex'),
+          sourceMtimeMs,
+          artifactMtimeMs: ctx.artifactMtimeMs ?? 0,
+        }) === 'stale';
+      }
+      if (node && node.startIndex < node.endIndex && !changedSinceAnalysis) {
         const body = source.slice(node.startIndex, node.endIndex);
         return {
           functionName,
@@ -463,38 +649,364 @@ export async function handleGetFunctionBody(
     }
   } catch { /* no call graph — fall through to line-scan */ }
 
-  // Fallback: find the function by scanning for its declaration line
-  const lines = source.split('\n');
-  const declPattern = new RegExp(`\\b${functionName}\\s*[(<]`);
-  const startLine = lines.findIndex(l => declPattern.test(l));
-  if (startLine === -1) {
-    return { error: `Function "${functionName}" not found in ${filePath}. Run analyze_codebase first for exact byte-range extraction.` };
-  }
+  // Fallback: the index does not cover this function, or the file changed after analysis.
+  const parsed = await parseDefinitionNow(source, filePath, functionName);
+  if ('error' in parsed) return parsed;
+  return {
+    ...parsed,
+    note: changedSinceAnalysis
+      ? 'The file changed after analysis; extracted by parsing the file now. Run analyze_codebase to refresh the index.'
+      : 'Not in the analysis index; extracted by parsing the file now. Run analyze_codebase to index it.',
+    provenance: REPO_CONTENT_PROVENANCE,
+  };
+}
 
-  // Collect lines until matching brace depth returns to 0 (works for C-style languages)
-  let depth = 0;
-  let endLine = startLine;
-  for (let i = startLine; i < lines.length; i++) {
-    for (const ch of lines[i]) {
-      if (ch === '{') depth++;
-      else if (ch === '}') depth--;
-    }
-    if (depth > 0 || i === startLine) { endLine = i; continue; }
-    endLine = i;
-    break;
+/**
+ * Find a function's definition by parsing the current source, for when the analysis index
+ * does not cover it. A text scan for `name(` also matches call sites, so this never guesses:
+ * no parser for the language, or no definition with that name, is an explicit error (#805).
+ */
+async function parseDefinitionNow(
+  source: string,
+  filePath: string,
+  functionName: string,
+): Promise<{ error: string } | Record<string, unknown>> {
+  const language = detectLanguage(filePath);
+  let nodes: Array<{ name: string; className?: string; startIndex: number; endIndex: number }> | undefined;
+  try {
+    const { dispatchFileExtract } = await import('../../analyzer/call-graph.js');
+    nodes = (await dispatchFileExtract({ path: filePath, content: source, language }))?.nodes;
+  } catch { nodes = undefined; }
+  if (!nodes) {
+    return { error: `Function "${functionName}" not found in ${filePath}: no ${language} parser is available. Run analyze_codebase first.` };
   }
-
-  const body = lines.slice(startLine, endLine + 1).join('\n');
+  const def = nodes.find(n => n.name === functionName && n.startIndex < n.endIndex);
+  if (!def) {
+    return { error: `Function "${functionName}" not found in ${filePath}: the file has no definition with that name.` };
+  }
+  const body = source.slice(def.startIndex, def.endIndex);
+  const startLine = source.slice(0, def.startIndex).split('\n').length;
+  const lineCount = body.split('\n').length;
   return {
     functionName,
     filePath,
-    language: detectLanguage(filePath),
-    className: null,
-    startLine: startLine + 1,
-    endLine: endLine + 1,
+    language,
+    className: def.className ?? null,
+    // Both position forms, so a parsed answer has the same fields as an indexed one.
+    startIndex: def.startIndex,
+    endIndex: def.endIndex,
+    startLine,
+    endLine: startLine + lineCount - 1,
     body,
-    lineCount: endLine - startLine + 1,
-    note: 'Extracted via line scan (no call graph available). Run analyze_codebase for exact extraction.',
+    lineCount,
+  };
+}
+
+interface FocusNode {
+  id: string;
+  name: string;
+  filePath: string;
+  language: string;
+  className?: string;
+  startIndex: number;
+  endIndex: number;
+  startLine?: number;
+  endLine?: number;
+}
+
+interface FocusSliceAccumulator {
+  dataFlowPrecision?: 'exact' | 'may';
+  kinds: Set<'definition' | 'use'>;
+  callConfidence: Set<EdgeConfidence>;
+  synthesizedBy: Set<string>;
+  metadataTruncated: boolean;
+}
+
+const FOCUS_EVIDENCE_LIMIT = 50;
+const FOCUS_OVERLAY_EDGE_LIMIT = 20_000;
+const EDGE_CONFIDENCES = EDGE_CONFIDENCE_VALUES;
+
+function isFocusNode(value: unknown): value is FocusNode {
+  if (!value || typeof value !== 'object') return false;
+  const node = value as Record<string, unknown>;
+  return typeof node.id === 'string' && node.id.length > 0 && node.id.length <= 4_096
+    && typeof node.name === 'string' && node.name.length <= 200
+    && typeof node.filePath === 'string' && node.filePath.length <= 4_096
+    && typeof node.language === 'string' && node.language.length <= 100
+    && (node.className === undefined || (typeof node.className === 'string' && node.className.length <= 200))
+    && Number.isSafeInteger(node.startIndex) && Number.isSafeInteger(node.endIndex);
+}
+
+function isUsableFocusCfg(value: unknown): value is FunctionCfg {
+  if (!value || typeof value !== 'object') return false;
+  const cfg = value as Partial<FunctionCfg>;
+  if (!Array.isArray(cfg.blocks) || cfg.blocks.length > FOCUS_OVERLAY_EDGE_LIMIT
+    || !Array.isArray(cfg.edges) || cfg.edges.length > FOCUS_OVERLAY_EDGE_LIMIT
+    || !Array.isArray(cfg.params) || !Array.isArray(cfg.defUse)
+    || cfg.params.length > FOCUS_OVERLAY_EDGE_LIMIT
+    || cfg.defUse.length > FOCUS_OVERLAY_EDGE_LIMIT
+    || !Number.isInteger(cfg.paramLine) || (cfg.paramLine ?? 0) < 1) return false;
+  return cfg.params.every(param => typeof param === 'string' && param.length <= 200)
+    && cfg.defUse.every(edge => !!edge && typeof edge.variable === 'string' && edge.variable.length <= 200
+      && Number.isInteger(edge.defLine) && edge.defLine > 0
+      && Number.isInteger(edge.useLine) && edge.useLine > 0
+      && (edge.precision === 'exact' || edge.precision === 'may'));
+}
+
+async function handleGetFunctionBodyFocused(
+  directory: string,
+  filePath: string,
+  functionName: string,
+  focus: string,
+  focusKind?: 'variable' | 'callee',
+): Promise<unknown> {
+  const absDir = await validateDirectory(directory);
+  const normalizedFile = relative(absDir, safeJoin(absDir, filePath)).replaceAll('\\', '/');
+  let confined: Awaited<ReturnType<typeof readFileConfinedWithStat>>;
+  try {
+    confined = await readFileConfinedWithStat(absDir, normalizedFile);
+  } catch {
+    return { error: `File not found or changed during safe access: ${filePath}` };
+  }
+  const source = confined.content;
+  const refuse = (reason: string, message: string): Record<string, unknown> => ({
+    functionName,
+    filePath: normalizedFile,
+    focus,
+    sliceUnavailable: { reason, message },
+    provenance: REPO_CONTENT_PROVENANCE,
+  });
+  const ctx = await readCachedContext(absDir);
+  if (!ctx?.callGraph || !ctx.edgeStore) {
+    const parsed = await parseDefinitionNow(source, normalizedFile, functionName);
+    const fallback = 'error' in parsed
+      ? { functionName, filePath: normalizedFile }
+      : { ...parsed, note: 'Extracted from the current confined source because indexed focus evidence was unavailable.', provenance: REPO_CONTENT_PROVENANCE };
+    return {
+      ...fallback,
+      focus,
+      sliceUnavailable: {
+        reason: 'index-unavailable',
+        message: 'Focused slicing requires the current call graph and CFG edge store. Re-run analyze_codebase.',
+      },
+    };
+  }
+  if (ctx.integrity && ctx.integrity.verdict !== 'healthy') {
+    return refuse('index-integrity-degraded', 'Focused evidence requires a healthy, generation-matched analysis store. Re-run analyze_codebase.');
+  }
+
+  const nodes = Array.isArray(ctx.callGraph.nodes) ? ctx.callGraph.nodes.filter(isFocusNode) : [];
+  const requestedSuffix = normalizedFile.replace(/^\/+/, '');
+  const candidates = nodes.filter(node => {
+    const indexedFile = node.filePath.replaceAll('\\', '/');
+    return node.name === functionName && indexedFile === requestedSuffix;
+  });
+  if (candidates.length !== 1) {
+    // A symbol the index does not hold, in a file the caller named. The record of what the walk
+    // skipped is exactly the answer here — the caller may be asking about a function in a
+    // committed `build/` folder the walk never opened (change: index-committed-build-sources).
+    const skipped = candidates.length === 0
+      ? await notFoundMessage(absDir, [functionName], '')
+      : '';
+    return {
+      verdict: candidates.length === 0 ? 'not-found' : 'ambiguous',
+      functionName,
+      filePath: normalizedFile,
+      focus,
+      ...(skipped.length > 0 ? { notFoundMessage: skipped } : {}),
+      sliceUnavailable: {
+        reason: candidates.length === 0 ? 'symbol-not-indexed' : 'ambiguous-symbol',
+        candidates: candidates.slice(0, 10).map(node => ({
+          id: node.id,
+          startLine: Number.isInteger(node.startLine) ? node.startLine : undefined,
+        })),
+      },
+    };
+  }
+
+  const node = candidates[0];
+
+  const currentFileHash = createHash('sha256').update(source).digest('hex');
+  let baselineFileHash: string | null;
+  try {
+    baselineFileHash = ctx.edgeStore.getFileHash(node.filePath);
+  } catch {
+    return refuse('artifact-invalid', 'The persisted file freshness record could not be read safely.');
+  }
+  const artifactMtimeMs = ctx.artifactMtimeMs ?? 0;
+  if (resolveFileFreshness({ baselineFileHash, currentFileHash, sourceMtimeMs: confined.stat.mtimeMs, artifactMtimeMs }) === 'stale') {
+    return {
+      ...refuse('stale-index', 'The source changed after analysis, so indexed line evidence is not safe to serve. Re-run analyze_codebase.'),
+    };
+  }
+
+  if (node.startIndex < 0 || node.endIndex <= node.startIndex || node.endIndex > source.length) {
+    return refuse('artifact-invalid', 'The indexed function span is invalid.');
+  }
+  const exactBody = source.slice(node.startIndex, node.endIndex);
+  const functionStartLine = source.slice(0, node.startIndex).split('\n').length;
+  const functionEndLine = functionStartLine + exactBody.split('\n').length - 1;
+  const identity = {
+    functionName,
+    filePath: normalizedFile,
+    language: node.language,
+    className: node.className ?? null,
+    startIndex: node.startIndex,
+    endIndex: node.endIndex,
+    startLine: functionStartLine,
+    endLine: functionEndLine,
+  };
+  const indexedFallback = {
+    ...identity,
+    body: exactBody,
+    lineCount: exactBody.split('\n').length,
+    provenance: REPO_CONTENT_PROVENANCE,
+  };
+
+  let rawCfg: unknown;
+  let rawCallEdges: unknown;
+  try {
+    rawCfg = ctx.edgeStore.getCfg(node.id);
+    rawCallEdges = ctx.edgeStore.getCallees(node.id);
+  } catch {
+    return { ...indexedFallback, focus, sliceUnavailable: { reason: 'overlay-unavailable' } };
+  }
+  if (Array.isArray(rawCallEdges) && rawCallEdges.length > FOCUS_OVERLAY_EDGE_LIMIT) {
+    return refuse('artifact-invalid', 'The call overlay exceeds the focused evidence bound.');
+  }
+  if (!Array.isArray(rawCallEdges)) {
+    return refuse('artifact-invalid', 'The persisted call overlay has an invalid shape.');
+  }
+  const cfg = isUsableFocusCfg(rawCfg) ? rawCfg : null;
+  const malformedMatch = rawCallEdges.some(edge => {
+    if (!edge || typeof edge !== 'object') return false;
+    const candidate = edge as Record<string, unknown>;
+    if (candidate.calleeName !== focus) return false;
+    return candidate.callerId !== node.id
+      || typeof candidate.calleeName !== 'string' || candidate.calleeName.length > 200
+      || !EDGE_CONFIDENCES.has(candidate.confidence as EdgeConfidence)
+      || (candidate.synthesizedBy !== undefined
+        && (typeof candidate.synthesizedBy !== 'string' || candidate.synthesizedBy.length > 200));
+  });
+  if (malformedMatch) return refuse('artifact-invalid', 'A matching persisted call edge has invalid provenance.');
+  const matchingCallEdges = rawCallEdges.filter(edge => {
+    if (!edge || typeof edge !== 'object') return false;
+    const candidate = edge as Record<string, unknown>;
+    return candidate.callerId === node.id && candidate.calleeName === focus
+      && EDGE_CONFIDENCES.has(candidate.confidence as EdgeConfidence)
+      && (candidate.synthesizedBy === undefined
+        || (typeof candidate.synthesizedBy === 'string' && candidate.synthesizedBy.length <= 200));
+  }) as Array<{ line?: number; confidence: EdgeConfidence; synthesizedBy?: string }>;
+  const callEdges = matchingCallEdges.filter((edge): edge is { line: number; confidence: EdgeConfidence; synthesizedBy?: string } =>
+    Number.isInteger(edge.line) && (edge.line ?? 0) > 0);
+  const hasVariable = !!cfg && (cfg.params.includes(focus) || cfg.defUse.some(edge => edge.variable === focus));
+  const hasCallee = matchingCallEdges.length > 0;
+  const selectedKind = focusKind;
+
+  if (selectedKind === 'variable' && !cfgSupportsLanguage(node.language)) {
+    return {
+      ...indexedFallback,
+      focus,
+      focusKind: selectedKind,
+      sliceUnavailable: {
+        reason: 'unsupported-language',
+        language: node.language,
+        message: `Variable focus requires CFG-overlay support; ${node.language} is outside that boundary.`,
+      },
+    };
+  }
+  if (selectedKind === 'variable' && !cfg) {
+    if (rawCfg != null) return refuse('artifact-invalid', 'The persisted CFG overlay is malformed or exceeds the focused evidence bound.');
+    return { ...indexedFallback, focus, focusKind: selectedKind, sliceUnavailable: { reason: 'overlay-unavailable' } };
+  }
+
+  const variableLines = selectedKind === 'variable' && cfg ? variableSliceLines(cfg, focus) : [];
+  const byLine = new Map<number, FocusSliceAccumulator>();
+  const addVariable = (line: number, precision: 'exact' | 'may', kind: 'definition' | 'use'): void => {
+    const current = byLine.get(line) ?? { kinds: new Set(), callConfidence: new Set(), synthesizedBy: new Set(), metadataTruncated: false };
+    if (!current.dataFlowPrecision || precision === 'may') current.dataFlowPrecision = precision;
+    current.kinds.add(kind);
+    byLine.set(line, current);
+  };
+  for (const evidence of variableLines) {
+    for (const role of evidence.roles) addVariable(evidence.line, evidence.precision, role);
+  }
+  if (selectedKind === 'callee') {
+    for (const edge of callEdges) {
+      const current = byLine.get(edge.line) ?? { kinds: new Set(), callConfidence: new Set(), synthesizedBy: new Set(), metadataTruncated: false };
+      current.callConfidence.add(edge.confidence);
+      if (edge.synthesizedBy) {
+        if (current.synthesizedBy.size < 8) current.synthesizedBy.add(edge.synthesizedBy);
+        else if (!current.synthesizedBy.has(edge.synthesizedBy)) current.metadataTruncated = true;
+      }
+      byLine.set(edge.line, current);
+    }
+  }
+
+  if (byLine.size === 0) {
+    const tracked = [...new Set([
+      ...(cfg?.params ?? []),
+      ...(cfg?.defUse.map(edge => edge.variable) ?? []),
+      ...(Array.isArray(rawCallEdges) ? rawCallEdges.flatMap(edge =>
+        edge && typeof edge === 'object'
+          && typeof (edge as Record<string, unknown>).calleeName === 'string'
+          && ((edge as Record<string, unknown>).calleeName as string).length <= 200
+          ? [(edge as Record<string, unknown>).calleeName as string] : []) : []),
+    ])].sort().slice(0, 20);
+    return {
+      verdict: 'not-found',
+      functionName,
+      filePath: normalizedFile,
+      focus,
+      sliceUnavailable: {
+        reason: selectedKind === 'callee' && hasCallee
+          ? 'call-site-line-unavailable'
+          : hasVariable ? 'focus-has-no-evidence' : 'focus-not-tracked',
+        candidates: tracked,
+      },
+    };
+  }
+
+  const lines = source.split('\n');
+  const evidenceLines = [...byLine.keys()].sort((a, b) => a - b);
+  if (evidenceLines.some(line => line < functionStartLine || line > functionEndLine || line > lines.length)) {
+    return {
+      ...refuse('artifact-invalid', 'Stored line evidence falls outside the selected current function span. Re-run analyze_codebase.'),
+    };
+  }
+
+  const selectedLines = evidenceLines.slice(0, FOCUS_EVIDENCE_LIMIT);
+  return {
+    ...identity,
+    focus,
+    focusKind: selectedKind,
+    sliceScope: selectedKind === 'variable' ? 'stored-direct-def-use' : 'stored-call-sites',
+    variableScope: variableLines.length > 0 ? 'same-spelling variables within this function' : undefined,
+    completeFor: selectedKind === 'variable'
+      ? 'persisted direct same-spelling def/use evidence'
+      : 'persisted call-site evidence with usable lines',
+    evidenceReceipt: {
+      total: evidenceLines.length,
+      returned: selectedLines.length,
+      omitted: evidenceLines.length - selectedLines.length,
+      limit: FOCUS_EVIDENCE_LIMIT,
+      truncated: evidenceLines.length > selectedLines.length,
+    },
+    slice: selectedLines.map(line => {
+      const evidence = byLine.get(line)!;
+      const confidence = [...evidence.callConfidence].sort();
+      const synthesizedBy = [...evidence.synthesizedBy].sort();
+      return {
+        line,
+        text: lines[line - 1],
+        ...(evidence.dataFlowPrecision ? { dataFlowPrecision: evidence.dataFlowPrecision } : {}),
+        ...(evidence.kinds.size > 0 ? { roles: [...evidence.kinds].sort() } : {}),
+        ...(confidence.length > 0 ? { callConfidence: confidence } : {}),
+        ...(synthesizedBy.length > 0 ? { synthesizedBy } : {}),
+        ...(evidence.metadataTruncated ? { metadataTruncated: true } : {}),
+      };
+    }),
+    lineCount: selectedLines.length,
     provenance: REPO_CONTENT_PROVENANCE,
   };
 }
@@ -515,7 +1027,7 @@ export async function handleGetRouteInventory(
 
   // Try reading cached artifact first
   try {
-    const raw = await readFile(artifactPath, 'utf-8');
+    const raw = await readCachedArtifact(artifactPath);
     const inventory = JSON.parse(raw);
     // Untrusted artifact: only serve it if the top-level shape is a plain object;
     // a malformed/poisoned artifact falls through to live re-extraction instead of
@@ -555,17 +1067,19 @@ export async function handleGetRouteInventory(
  * Falls back to re-computing from source files if the artifact is missing.
  */
 export async function handleGetMiddlewareInventory(
-  directory: string
+  directory: string,
+  responseFormat: ResponseFormat = 'concise',
 ): Promise<Record<string, unknown>> {
   const absDir = await validateDirectory(directory);
   const artifactPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_MIDDLEWARE_INVENTORY);
+  const hint = 'call get_middleware_inventory with responseFormat:"detailed" for the full inventory';
 
   // Try reading cached artifact first
   try {
-    const raw = await readFile(artifactPath, 'utf-8');
+    const raw = await readCachedArtifact(artifactPath);
     const inventory = JSON.parse(raw);
     if (!Array.isArray(inventory)) throw new Error('malformed cached middleware inventory');
-    return { cached: true, total: inventory.length, entries: inventory };
+    return summarizeListInventory({ cached: true, total: inventory.length, entries: inventory }, 'entries', responseFormat, hint);
   } catch {
     // Artifact not present or malformed — run live extraction
   }
@@ -585,7 +1099,7 @@ export async function handleGetMiddlewareInventory(
   const filePaths = repoMap.allFiles.map(f => f.path);
 
   const entries = await extractMiddleware(filePaths, absDir);
-  return { cached: false, total: entries.length, entries };
+  return summarizeListInventory({ cached: false, total: entries.length, entries }, 'entries', responseFormat, hint);
 }
 
 // ============================================================================
@@ -597,16 +1111,18 @@ export async function handleGetMiddlewareInventory(
  * Falls back to re-computing from source files if the artifact is missing.
  */
 export async function handleGetSchemaInventory(
-  directory: string
+  directory: string,
+  responseFormat: ResponseFormat = 'concise',
 ): Promise<Record<string, unknown>> {
   const absDir = await validateDirectory(directory);
   const artifactPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_SCHEMA_INVENTORY);
+  const hint = 'call get_schema_inventory with responseFormat:"detailed" for the full inventory';
 
   try {
-    const raw = await readFile(artifactPath, 'utf-8');
+    const raw = await readCachedArtifact(artifactPath);
     const schemas = JSON.parse(raw);
     if (!Array.isArray(schemas)) throw new Error('malformed cached schema inventory');
-    return { cached: true, total: schemas.length, schemas };
+    return summarizeListInventory({ cached: true, total: schemas.length, schemas }, 'schemas', responseFormat, hint);
   } catch {
     // Artifact not present or malformed — run live extraction
   }
@@ -626,7 +1142,7 @@ export async function handleGetSchemaInventory(
   const filePaths = repoMap.allFiles.map(f => f.path);
 
   const schemas = await extractSchemas(filePaths, absDir);
-  return { cached: false, total: schemas.length, schemas };
+  return summarizeListInventory({ cached: false, total: schemas.length, schemas }, 'schemas', responseFormat, hint);
 }
 
 // ============================================================================
@@ -638,16 +1154,18 @@ export async function handleGetSchemaInventory(
  * Falls back to re-computing from source files if the artifact is missing.
  */
 export async function handleGetUIComponents(
-  directory: string
+  directory: string,
+  responseFormat: ResponseFormat = 'concise',
 ): Promise<Record<string, unknown>> {
   const absDir = await validateDirectory(directory);
   const artifactPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_UI_INVENTORY);
+  const hint = 'call get_ui_component_inventory with responseFormat:"detailed" for the full inventory';
 
   try {
-    const raw = await readFile(artifactPath, 'utf-8');
+    const raw = await readCachedArtifact(artifactPath);
     const components = JSON.parse(raw);
     if (!Array.isArray(components)) throw new Error('malformed cached UI inventory');
-    return { cached: true, total: components.length, components };
+    return summarizeListInventory({ cached: true, total: components.length, components }, 'components', responseFormat, hint);
   } catch {
     // Artifact not present or malformed — run live extraction
   }
@@ -667,7 +1185,7 @@ export async function handleGetUIComponents(
   const filePaths = repoMap.allFiles.map(f => f.path);
 
   const components = await extractUIComponents(filePaths, absDir);
-  return { cached: false, total: components.length, components };
+  return summarizeListInventory({ cached: false, total: components.length, components }, 'components', responseFormat, hint);
 }
 
 // ============================================================================
@@ -679,16 +1197,18 @@ export async function handleGetUIComponents(
  * Falls back to re-computing from source files if the artifact is missing.
  */
 export async function handleGetEnvVars(
-  directory: string
+  directory: string,
+  responseFormat: ResponseFormat = 'concise',
 ): Promise<Record<string, unknown>> {
   const absDir = await validateDirectory(directory);
   const artifactPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_ENV_INVENTORY);
+  const hint = 'call get_env_vars with responseFormat:"detailed" for the full inventory';
 
   try {
-    const raw = await readFile(artifactPath, 'utf-8');
+    const raw = await readCachedArtifact(artifactPath);
     const envVars = JSON.parse(raw);
     if (!Array.isArray(envVars)) throw new Error('malformed cached env inventory');
-    return { cached: true, total: envVars.length, envVars };
+    return summarizeListInventory({ cached: true, total: envVars.length, envVars }, 'envVars', responseFormat, hint);
   } catch {
     // Artifact not present or malformed — run live extraction
   }
@@ -708,7 +1228,7 @@ export async function handleGetEnvVars(
   const filePaths = repoMap.allFiles.map(f => f.path);
 
   const envVars = await extractEnvVars(filePaths, absDir);
-  return { cached: false, total: envVars.length, envVars };
+  return summarizeListInventory({ cached: false, total: envVars.length, envVars }, 'envVars', responseFormat, hint);
 }
 
 // ============================================================================
@@ -727,7 +1247,7 @@ export async function handleGetExternalPackages(
   const artifactPath = openloreReadTarget(absDir, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_EXTERNAL_PACKAGES);
 
   try {
-    const raw = await readFile(artifactPath, 'utf-8');
+    const raw = await readCachedArtifact(artifactPath);
     const result = JSON.parse(raw);
     if (result === null || typeof result !== 'object' || Array.isArray(result)) {
       throw new Error('malformed cached external-packages inventory');
@@ -748,6 +1268,9 @@ export async function handleAuditSpecCoverage(
   directory: string,
   maxUncovered = 50,
   hubThreshold = 5,
+  save = true,
+  scope?: { files?: string[]; domains?: string[] },
+  analysisArtifacts?: { llmContext: LLMContext; dependencyGraph: DependencyGraphResult },
 ): Promise<unknown> {
   const absDir = await validateDirectory(directory);
   // `save: true` was hardcoded here. `audit_spec_coverage` is not in WRITING_TOOLS
@@ -767,17 +1290,33 @@ export async function handleAuditSpecCoverage(
       rootPath: absDir,
       maxUncovered,
       hubThreshold,
-      save: mayPersist,
+      save: save && mayPersist,
+      files: scope?.files,
+      domains: scope?.domains,
+      ...(analysisArtifacts ? { analysisArtifacts } : {}),
     });
-    return mayPersist
-      ? report
+    const summary = report.mappingCoverage.state === 'available'
+      ? report.summary
       : {
-          ...(report as unknown as Record<string, unknown>),
-          saved: false,
-          savedSkippedReason:
-            'This server holds the repository on READ only, so the report was returned but not ' +
-            'written to .openlore/analysis/. Nothing is missing from the answer above.',
+          ...report.summary,
+          coveredFunctions: null,
+          coveragePct: null,
+          uncoveredCount: null,
+          hubGapCount: null,
+          orphanRequirementCount: null,
         };
+    return {
+      ...report,
+      ...(save && !mayPersist ? {
+        saved: false,
+        savedSkippedReason: 'This server holds the repository on READ only, so the report was returned but not written to .openlore/analysis/.',
+      } : {}),
+      summary,
+      mappingCoverage: {
+        ...report.mappingCoverage,
+        artifactPath: servedRelPath(absDir, report.mappingCoverage.artifactPath),
+      },
+    };
   } catch (err) {
     return { error: `Audit failed: ${err instanceof Error ? err.message : String(err)}` };
   }
@@ -799,7 +1338,7 @@ export async function handleGenerateTests(args: {
 }): Promise<Record<string, unknown>> {
   const absDir = await validateDirectory(args.directory);
 
-  const { parseScenarios, generateTests, writeTestFiles, detectFramework } =
+  const { parseScenarios, hasSpecFiles, generateTests, writeTestFiles, detectFramework } =
     await import('../../../core/test-generator/index.js');
   const { FRAMEWORK_EXTENSIONS } = await import('../../../types/test-generator.js');
   type TestFramework = keyof typeof FRAMEWORK_EXTENSIONS;
@@ -810,7 +1349,12 @@ export async function handleGenerateTests(args: {
   });
 
   if (scenarios.length === 0) {
-    return { files: [], message: 'No scenarios found. Run "openlore generate" first.' };
+    // No OpenSpec corpus is a state with its reason, not an empty result (task 12.5). This tool
+    // reads OpenSpec scenarios and nothing else, so `lookedFor` names OpenSpec only.
+    if (!(await hasSpecFiles(absDir))) {
+      return { files: [], reason: NO_SPEC_SOURCE, lookedFor: [...SPEC_SOURCES_LOOKED_FOR], message: `${noSpecSourceText()}; generate_tests reads OpenSpec scenarios only.` };
+    }
+    return { files: [], message: 'No scenarios found in the spec corpus.' };
   }
 
   // Resolve framework
@@ -899,17 +1443,45 @@ export async function handleGetMinimalContext(
   if (!ctx?.callGraph) return { error: 'No call graph. Run analyze_codebase first.' };
 
   const cg = ctx.callGraph as SerializedCallGraph;
-  const nodeMap = new Map(cg.nodes.map(n => [n.id, n]));
+  // `llm-context.json` is an untrusted repository artifact (and may arrive through an
+  // unsigned portable bundle). Never let one of its node paths become a read target or
+  // an output path until it has crossed the same symlink-aware root boundary as a tool
+  // argument. Invalid internal neighbours are omitted; an invalid target fails closed as
+  // not-found rather than disclosing where the poisoned path points.
+  const confinedPaths = new Map<string, string>();
+  const confinedPath = (node: (typeof cg.nodes)[number]): string | null => {
+    const cached = confinedPaths.get(node.id);
+    if (cached) return cached;
+    try {
+      const path = safeJoin(absDir, node.filePath);
+      confinedPaths.set(node.id, path);
+      return path;
+    } catch {
+      return null;
+    }
+  };
+  const nodeMap = new Map(
+    cg.nodes
+      .filter(n => n.isExternal || confinedPath(n) !== null)
+      .map(n => [n.id, n]),
+  );
 
   // Find target node(s)
-  const candidates = cg.nodes.filter(n =>
-    n.name === functionName &&
+  const eligible = (n: (typeof cg.nodes)[number]) =>
     !n.isExternal && !n.isTest &&
+    confinedPath(n) !== null &&
     // Anchor on a path separator so "config.ts" doesn't also match "app-config.ts".
-    (!filePath || n.filePath === filePath || n.filePath.endsWith('/' + filePath.replace(/^\//, ''))),
-  );
-  if (candidates.length === 0) return { error: `Function "${functionName}" not found. Run analyze_codebase first.` };
+    (!filePath || n.filePath === filePath || n.filePath.endsWith('/' + filePath.replace(/^\//, '')));
+  let candidates = cg.nodes.filter(n => n.name === functionName && eligible(n));
+  if (candidates.length === 0) {
+    candidates = (resolveQualifiedSymbol(functionName, name => cg.nodes.filter(n => n.name === name), id => cg.nodes.find(n => n.id === id)) ?? [])
+      .filter(eligible);
+  }
+  if (candidates.length === 0) {
+    return { error: await notFoundMessage(absDir, [functionName], `Function "${functionName}" not found. Run analyze_codebase first.`) };
+  }
   const target = candidates[0];
+  const targetPath = confinedPath(target)!;
 
   // Risk tier → distance budget + k cap. Neighbours are ranked by nearest
   // call-distance (not arbitrary edge order), so a tightly-coupled chain two hops
@@ -932,7 +1504,7 @@ export async function handleGetMinimalContext(
   // callType of each direct call edge, keyed (callerId → calleeId) so the last hop
   // on a scoped path can report how that neighbour is reached.
   const callTypeByEdge = new Map<string, string>();
-  for (const e of callsEdges) callTypeByEdge.set(`${e.callerId} ${e.calleeId}`, e.callType ?? 'direct');
+  for (const e of callsEdges) callTypeByEdge.set(`${e.callerId}\0${e.calleeId}`, e.callType ?? 'direct');
 
   const { forward, backward } = buildWeightedAdjacency(cg);
   const pagerank = rankBy === 'pagerank';
@@ -974,8 +1546,8 @@ export async function handleGetMinimalContext(
     .map(([id, r]) => {
       const n = nodeMap.get(id);
       if (!n || n.isExternal) return null;
-      const callType = callTypeByEdge.get(`${id} ${r.predecessor}`) ?? 'direct';
-      return { id, name: n.name, file: relative(absDir, n.filePath), sig: sig(n), callType, isExternal: false, distance: r.distance, hops: r.hops, _rank: n.fanIn, _rel: callerScores.get(id) ?? 0 };
+      const callType = callTypeByEdge.get(`${id}\0${r.predecessor}`) ?? 'direct';
+      return { id, name: callerLabel(n), file: servedRelPath(absDir, confinedPath(n)!), sig: isModuleCaller(n) ? callerLabel(n) : sig(n), callType, isExternal: false, distance: r.distance, hops: r.hops, _rank: n.fanIn, _rel: callerScores.get(id) ?? 0 };
     })
     .filter((n): n is NonNullable<typeof n> => !!n);
   const { list: callers, omitted: callersOmitted } = select(callerItems);
@@ -988,8 +1560,8 @@ export async function handleGetMinimalContext(
     .map(([id, r]) => {
       const n = nodeMap.get(id);
       if (!n || n.isExternal) return null;
-      const callType = callTypeByEdge.get(`${r.predecessor} ${id}`) ?? 'direct';
-      return { id, name: n.name, file: relative(absDir, n.filePath), sig: sig(n), callType, isExternal: false, kind: undefined as string | undefined, distance: r.distance, hops: r.hops, _rank: n.fanOut, _rel: calleeScores.get(id) ?? 0 };
+      const callType = callTypeByEdge.get(`${r.predecessor}\0${id}`) ?? 'direct';
+      return { id, name: n.name, file: servedRelPath(absDir, confinedPath(n)!), sig: sig(n), callType, isExternal: false, kind: undefined as string | undefined, distance: r.distance, hops: r.hops, _rank: n.fanOut, _rel: calleeScores.get(id) ?? 0 };
     })
     .filter((n): n is NonNullable<typeof n> => !!n);
 
@@ -1002,7 +1574,7 @@ export async function handleGetMinimalContext(
     .map(n => ({
       id: n.id,
       name: `[external] ${n.name}`, file: 'external', sig: sig(n),
-      callType: callTypeByEdge.get(`${target.id} ${n.id}`) ?? 'direct',
+      callType: callTypeByEdge.get(`${target.id}\0${n.id}`) ?? 'direct',
       isExternal: true, kind: n.externalKind as string | undefined, distance: 1, hops: 1, _rank: 0, _rel: 0,
     }));
 
@@ -1022,7 +1594,7 @@ export async function handleGetMinimalContext(
   // Function body (byte-range slice from source)
   let body: string | null = null;
   try {
-    const src = await readFile(target.filePath, 'utf-8');
+    const src = await readFileConfined(absDir, relative(absDir, targetPath));
     body = src.slice(target.startIndex, target.endIndex);
   } catch { /* source unavailable */ }
 
@@ -1034,7 +1606,7 @@ export async function handleGetMinimalContext(
   return {
     function: {
       name: target.name,
-      file: relative(absDir, target.filePath),
+      file: servedRelPath(absDir, targetPath),
       signature: target.signature ?? target.name,
       language: target.language,
       className: target.className ?? null,
@@ -1080,8 +1652,11 @@ export async function handleGetCluster(
   const cg = ctx.callGraph as SerializedCallGraph;
 
   // Find the target node
-  const target = cg.nodes.find(n => n.name === functionName && !n.isExternal && !n.isTest);
-  if (!target) return { error: `Function "${functionName}" not found.` };
+  const target = cg.nodes.find(n => n.name === functionName && !n.isExternal && !n.isTest)
+    ?? resolveQualifiedSymbol(functionName, name => cg.nodes.filter(n => n.name === name && !n.isTest), id => cg.nodes.find(n => n.id === id))?.[0];
+  if (!target) {
+    return { error: await notFoundMessage(absDir, [functionName], `Function "${functionName}" not found.`) };
+  }
   if (!target.communityId) return { error: `No community data. Re-run analyze_codebase.` };
 
   return buildClusterView(cg, absDir, target.communityId);
@@ -1124,7 +1699,7 @@ export function buildClusterView(cg: SerializedCallGraph, absDir: string, commun
   const clusterDensity = m > 1 ? Math.round((uniqueInternalCount / (m * (m - 1))) * 1000) / 1000 : 0;
 
   // Files the community spans
-  const files = [...new Set(members.map(n => relative(absDir, n.filePath)))].sort();
+  const files = [...new Set(members.map(n => servedRelPath(absDir, n.filePath)))].sort();
 
   return {
     communityLabel: members[0].communityLabel,
@@ -1140,7 +1715,7 @@ export function buildClusterView(cg: SerializedCallGraph, absDir: string, commun
     internalCallGraph: callEdges,
     functions: members.map(n => ({
       name: n.name,
-      file: relative(absDir, n.filePath),
+      file: servedRelPath(absDir, n.filePath),
       signature: n.signature ?? n.name,
       fanIn: n.fanIn,
       fanOut: n.fanOut,
@@ -1162,14 +1737,14 @@ function runGit(args: string[], cwd: string): Promise<string> {
   // token (mcp-security: Subprocess Argument Safety — no shell-string calls).
   return new Promise((resolve, reject) => {
     const PATH = (process.env.PATH ?? '') + ':/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin';
-    const tmp = mkdtempSync(join(tmpdir(), 'sg-git-'));
+    const tmp = makeTempDirSync('sg-git-');
     const outPath = join(tmp, 'o');
     const errPath = join(tmp, 'e');
-    const outFd = openSync(outPath, 'w');
-    const errFd = openSync(errPath, 'w');
-    let r: ReturnType<typeof spawnSync>;
+    const outFd = confinedOpenSync(tmp, outPath, 'w');
+    const errFd = confinedOpenSync(tmp, errPath, 'w');
+    let r: ReturnType<typeof spawnGitSync>;
     try {
-      r = spawnSync('git', args, {
+      r = spawnGitSync('git', args, {
         cwd,
         stdio: ['ignore', outFd, errFd],
         env: { ...process.env, PATH },
@@ -1182,7 +1757,7 @@ function runGit(args: string[], cwd: string): Promise<string> {
     let stderr = '';
     try { stdout = readFileSync(outPath, 'utf8'); } catch { /* no output */ }
     try { stderr = readFileSync(errPath, 'utf8'); } catch { /* no output */ }
-    rmSync(tmp, { recursive: true, force: true });
+    removeTempDirSync(tmp);
     if (r.error) { reject(r.error); return; }
     if ((r.status ?? 1) !== 0) { reject(new Error(stderr || `git exit ${r.status}`)); return; }
     resolve(stdout);
@@ -1322,7 +1897,10 @@ export async function handleDetectChanges(
 
   // Node filePaths are repo-root-relative, but tolerate an absolute path defensively
   // (older analyses, or a future builder change) by normalising to the diff's relative form.
-  const relPath = (p: string) => (p.startsWith(absDir) ? relative(absDir, p) : p);
+  // servedRelPath, not relative(): the right-hand side of the comparison below is a path
+  // from a git diff, which is POSIX on every platform. A native `src\a.ts` never matches
+  // `src/a.ts`, so on Windows no changed line would map to any function.
+  const relPath = (p: string) => (p.startsWith(absDir) ? servedRelPath(absDir, p) : p);
 
   // Map changed line ranges to function nodes; track overlapping line count per function
   const changedFnIds = new Set<string>();
@@ -1347,7 +1925,17 @@ export async function handleDetectChanges(
   }
 
   if (changedFnIds.size === 0) {
-    return { changedFunctions: [], message: 'Changed files found but no matching function nodes. Re-run analyze_codebase.' };
+    // Only a changed file the index HAS functions for can be evidence of a stale index. When none
+    // does, the diff is non-code (config, docs, lockfiles) or files the graph does not index, and
+    // telling the agent to re-analyze sends it to rebuild an index that is already current.
+    const indexedFiles = new Set(cg.nodes.filter(n => !n.isExternal).map(n => relPath(n.filePath)));
+    const changedIndexed = [...changedLines.keys()].filter(f => indexedFiles.has(f)).length;
+    return {
+      changedFunctions: [],
+      message: changedIndexed === 0
+        ? `None of the ${changedLines.size} changed file(s) holds an indexed function (non-code, test-only, or unindexed files), so no function changed. If a changed file is new source the index has not seen yet, run analyze_codebase.`
+        : 'Changed files found but no matching function nodes. Re-run analyze_codebase.',
+    };
   }
 
   const callsEdges = cg.edges.filter(e => !e.kind || e.kind === 'calls');
@@ -1374,10 +1962,12 @@ export async function handleDetectChanges(
   // Distance-weighted BFS: Σ weight/d² — clamped to prevent cross-repo drift
   const transitiveScore = (startId: string): number => {
     const visited = new Set<string>();
+    // Head-index drain — the caller frontier is graph-sized and shift() is O(n).
+    // (change: optimize-serving-hot-path-caches)
     const queue: Array<{ id: string; depth: number }> = [{ id: startId, depth: 1 }];
     let score = 0;
-    while (queue.length) {
-      const { id, depth } = queue.shift()!;
+    for (let head = 0; head < queue.length; head++) {
+      const { id, depth } = queue[head];
       for (const caller of callerIndex.get(id) ?? []) {
         if (!visited.has(caller.id)) {
           visited.add(caller.id);

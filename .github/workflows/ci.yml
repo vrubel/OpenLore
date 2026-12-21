@@ -1,39 +1,74 @@
 name: CI
 
-# `main` here is upstream's line, which this fork does not develop on: our work
-# lands on `feat/doc-context-directive` (the fork line) and is shipped to PDLC as
-# a `vX.Y.Z-ruN` tag built from source. Listening on `main` alone left the line
-# with no CI at all — every check below was dead weight on the branch that
-# actually receives commits.
+# Every action is pinned to an immutable commit SHA with the human-readable version
+# in a trailing comment. A tag like `@v6` is a moving pointer: whoever controls the
+# action repo can re-point it at new code, and it runs here with this workflow's
+# token. Dependabot's `github-actions` ecosystem proposes the SHA bumps.
+#
+# `persist-credentials: false` on checkout: by default it writes the job token into
+# `.git/config`, leaving it readable by every later step (including anything a
+# dependency's install script does). No job here pushes, so none of them need it.
+
 on:
   push:
-    branches: [main, feat/doc-context-directive]
+    branches: [main, feat/doc-context-directive, 'collector/**', 'codex/**']
   pull_request:
-    branches: [main, feat/doc-context-directive]
+    branches: [main, feat/doc-context-directive, 'collector/**', 'codex/**']
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Superseded pull-request runs are cancelled; runs on main are not, so a push to the
+  # default branch always ends up with a completed run rather than a cancelled one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
     name: Lint & Type Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: 'npm'
 
+      # Runs BEFORE `npm ci`: it only reads package-lock.json, so it is the cheapest
+      # possible failure, and it names its own remedy.
+      #
+      # A dependency that ships its own npm-shrinkwrap.json can pin nested tarballs with
+      # no `integrity` field (@earendil-works/pi-* does, in every release so far). npm
+      # copies those entries verbatim, and `npm ci` then installs bytes it cannot verify.
+      # `src/workflow-security.test.ts` catches the result, but it catches it three jobs
+      # and ten minutes later, in a Unit Tests failure that does not look like a lockfile
+      # problem. This step is the same assertion, said in the place where it is actionable.
+      - name: Check lockfile integrity digests
+        run: npm run lock:integrity:check
+
       - run: npm ci
 
       - name: Audit dependencies
-        # Gate ALL dependencies (prod + dev) at high severity. Transitive advisories
-        # inside dev tooling (@earendil-works/pi-coding-agent → @google/genai →
-        # protobufjs/ws) are pinned to patched versions via `overrides`, so the full
-        # tree is clean — no need to scope dev out.
-        run: npm audit --audit-level=high
+        # Gate ALL dependencies (prod + dev) in EVERY lockfile — the root tree,
+        # plugin/runtime, and bench/container — at high severity. Most transitive
+        # advisories are pinned to patched versions via `overrides`; the few with no
+        # applicable fix are listed, with a reason and a clearing condition, in the
+        # gate's ALLOWLIST. The gate also fails on a stale allowlist entry, so an
+        # exception cannot outlive its cause.
+        run: npm run audit:gate
+
+      # `prepublishOnly` lists this check, but nothing ever runs that script: the
+      # release packs with `npm pack` and publishes with `--ignore-scripts`. Without
+      # this step the unreferenced-dependency guard runs in zero automated places.
+      - name: Audit for unreferenced dependencies
+        run: npm run audit:deps
 
       - name: Run ESLint
         run: npm run lint
@@ -44,59 +79,57 @@ jobs:
   test:
     name: Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: 'npm'
 
       - run: npm ci
 
-      - name: Run tests
-        run: npm run test:run
-
-      # The integration suite had never run in CI. `vitest.config.ts` excludes
-      # `*.integration.test.ts` and this job only ran `test:run`, so 18 files —
-      # the MCP transport conformance and e2e specs, the watcher, the analyzer
-      # regression suite — were collected by nobody. They were not slow or
-      # flaky; they were simply invisible. A gate that reports green over tests
-      # it does not execute is worse than no gate: it is a false witness, and it
-      # let real defects through review twice.
-      #
-      # Added as a STEP of this job rather than a fourth parallel job on
-      # purpose: this runner shares one workspace directory between concurrent
-      # jobs, and two `npm ci` starting in the same second have already
-      # deadlocked a run (2216). Sequential here costs ~45s and races nothing.
-      #
-      # live-data is excluded, and that exclusion is a decision, not an
-      # oversight: it clones third-party repositories over the network and
-      # asserts golden snapshots of their analysis, so it needs egress and a
-      # warm cache to be meaningful. It is ALSO currently failing on a real
-      # snapshot drift (java-commons-cli totalEdges 443 → 449) that predates
-      # this change and deserves its own fix rather than a silent skip here.
-      # Everything else in the suite passes.
-      # Build BEFORE the integration suite, and not for the artifact: parts of that
-      # suite exercise the built CLI and guard themselves with
-      # `describe.skipIf(!existsSync(dist/cli/index.js))`. Without a build they do
-      # not fail — they SKIP, silently, and the job stays green. The first green run
-      # of this very step reported "16 passed | 1 skipped": 23 panic e2e tests had
-      # quietly not run. That is the same false-witness defect this change exists to
-      # remove, so it does not get to survive inside the fix for it.
-      - name: Build (integration specs exercise the built CLI)
+      # Hook-installation tests pin the same built, external OpenLore launcher
+      # that production installs. Build it before exercising those tests.
+      - name: Build trusted hook launcher
         run: npm run build
 
-      - name: Run integration tests
-        run: npm run test:integration -- --exclude '**/live-data/**'
+      - name: Certify derived-artifact answer equivalence
+        run: npm run test:equivalence
+        timeout-minutes: 3
+
+      # The extractor budget tests assert WALL-CLOCK ceilings on hostile inputs, so they
+      # are CPU-bound for seconds at a time. Run in their own step without file
+      # parallelism: sharing a runner with the rest of the suite made both sides flaky —
+      # these tripped their own ceilings under contention, and their load pushed the
+      # genuinely time-dependent tests elsewhere (serve's idle-shutdown timers) over
+      # theirs. Excluded from `test:unit` below so the work is not paid for twice.
+      - name: Certify extractor cost budgets
+        run: npm run test:budgets
+        timeout-minutes: 10
+
+      # Equivalence files run in the bounded gate above; exclude them here so the
+      # the same certification assertions are not paid for twice in this job.
+      - name: Run remaining unit tests
+        run: npm run test:unit
 
   build:
     name: Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: 'npm'
@@ -106,24 +139,598 @@ jobs:
       - name: Build
         run: npm run build
 
-      # No artifact upload: actions/upload-artifact@v4+ refuses to run outside
-      # github.com (`GHESNotSupportedError`), and our Actions live on the self-hosted
-      # Gitea — the first real run of this job failed on exactly that, with the build
-      # itself green. Nothing in our contour consumed the artifact anyway: PDLC
-      # installs openlore by BUILDING IT FROM SOURCE at a pinned tag. Keeping a step
-      # that can only fail would leave the job permanently red for no signal.
+      - name: Verify API analysis and dry-run parity
+        run: npx vitest run --config vitest.integration.config.ts src/api/analyze-parity.integration.test.ts src/api/run-dry-run.integration.test.ts
+
+      - name: Verify published API consumer contract
+        run: npm run test:api-consumer
+
+      - name: Verify MCP preset dispatch boundary
+        run: npx vitest run --config vitest.integration.config.ts src/cli/commands/mcp.conformance.integration.test.ts
+
+      - name: Verify the published tarball contents
+        # Runs here rather than in `lint` because it asserts the built entrypoints are
+        # present, which needs `dist/`. `files` is an allowlist, so a stray new
+        # directory is excluded by default — but widening `files` itself is a one-line
+        # diff, and this checks the real `npm pack` manifest rather than the intent.
+        run: npm run audit:packlist
+
+      # The Claude Code plugin (plugin/) and its self-hosted marketplace are static JSON that
+      # only Claude Code's own validator understands fully. --strict fails on warnings, the
+      # same bar the plugin directory applies. Pinned so a validator release cannot move CI.
+      - name: Validate the Claude Code plugin and marketplace
+        run: |
+          npx --yes @anthropic-ai/claude-code@2.1.322 plugin validate plugin --strict
+          npx --yes @anthropic-ai/claude-code@2.1.322 plugin validate . --strict
+
+      # The Pass-1 extraction worker is loaded by runtime path resolution, and under vitest
+      # the .ts entry is always the one resolved — so the COMPILED entry that the npm package
+      # actually ships is exercised by no other job. A compile or packaging regression there
+      # degrades every installed user to the serial lane silently, so it is checked here,
+      # where dist/ exists (change: optimize-parallel-extraction-pool).
+      - name: Verify the compiled extraction worker
+        run: npx vitest run src/core/analyzer/extraction-pool-threads.test.ts
+
+      - name: Upload build artifacts
+        if: github.server_url == 'https://github.com'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  integration:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Build compiled integration fixtures
+        run: npm run build
+
+      - name: Run deterministic integration tests
+        run: npm run test:integration:ci
+
+  # Answer accuracy against sources that do not use OpenLore's graph: the TypeScript compiler on a
+  # pinned snapshot of OpenLore's source and on a fixture, Python's ast on a fixture, and the
+  # edit replay (17 breaks, 11 harmless) through the real verify_change and stop hook. No model, key, or network service.
+  # Fails on a false "dead" or "safe to change" answer, a missed break, a harmless edit handed
+  # back, a measure below or above bench/accuracy/baseline.json (a higher one must be written in
+  # the pull request), or a changed fixture, checker or population. A pull request that lowers the
+  # baseline fails unless the owner adds the `accuracy-baseline-lowered` label and re-runs this job
+  # (change: gate-releases-on-agent-outcomes, group 1; ADR-0043).
+  accuracy:
+    name: Accuracy (independent sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      # Full history: the pinned snapshot commit and the base branch's baseline must be present.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      # The Python oracle's version is pinned, so the runner image cannot move its answers. A bump
+      # of it, of typescript, or of a tree-sitter grammar can move a pinned count: re-run with
+      # --write-baseline and the owner's label.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - run: npm ci
+
+      - name: Check answers against the compiler, Python's ast, and the edit replay
+        timeout-minutes: 15
+        env:
+          TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.base_ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -- --json accuracy-report.json
+          if [ "$EVENT_NAME" = pull_request ]; then
+            # Read at run time, so a re-run after the owner adds the label sees it.
+            # The token reaches this one call only, not the code under test. One label per line.
+            # A failed read counts as no label: a lowered baseline then fails, nothing else does.
+            ACCURACY_PR_LABELS="$(GH_TOKEN="$TOKEN" gh api "repos/$REPO/issues/$PR_NUMBER/labels" --jq '.[].name')" \
+              || { echo "::warning::could not read the pull request's labels"; ACCURACY_PR_LABELS=''; }
+            export ACCURACY_PR_LABELS
+            set -- "$@" --base-ref "origin/$BASE_REF"
+          fi
+          unset TOKEN
+          npm run check:accuracy -- "$@"
+
+      - name: Upload the accuracy report
+        if: always() && github.server_url == 'https://github.com'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: accuracy-report
+          path: accuracy-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  node-floor:
+    name: Node 22.22 Compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.22.0'
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Type check at the supported Node floor
+        run: npm run typecheck
+
+      - name: Build at the supported Node floor
+        run: npm run build
+
+      - name: Verify the public API consumer contract
+        run: npm run test:api-consumer
+
+      - name: Run deterministic integration tests
+        run: npm run test:integration:ci
+
+  windows-unit:
+    name: Windows Unit Tests
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - run: npm ci
+
+      # Same prerequisite as the Linux unit job: the hook-installation tests pin the same
+      # built, external OpenLore launcher that production installs, so `dist/` must exist
+      # before they run. Without it `resolveTrustedHookLauncher()` returns null, the
+      # installer refuses to pin a launcher, and every hook test fails on ANY platform.
+      - name: Build trusted hook launcher
+        run: npm run build
+
+      # Before this job, exactly ONE test file ran on Windows in CI, so every path, filesystem and
+      # subprocess suite — where a Windows-only defect actually lives — went unexercised on the
+      # platform (issue #434).
+      #
+      # The WHOLE suite runs here; nothing is filtered. The known-failing files are judged against
+      # .github/windows-unit-exclusions.json in the next step instead of being skipped, so one run
+      # answers both "did anything new break?" and "has anything on the list been fixed?". Running
+      # them costs about a minute, and it is the only way the two answers cannot contradict
+      # each other.
+      #
+      # --retry=2: a Windows runner is slower than the Linux one, and a handful of fixture-heavy
+      # suites sit close to the 30s timeout there. Retries absorb most of that. They do NOT prove a
+      # failure is deterministic: run 47841457117 had three cases fail all three attempts and then
+      # pass on a rerun of the same commit, so "it failed every retry" is not grounds for calling a
+      # case a real break — judge it by a rerun, and record it in the deny-list as `flaky` with the
+      # cases named. The Linux job runs with no retries.
+      - name: Unit suite
+        shell: pwsh
+        run: |
+          npx vitest run src examples --retry=2 --reporter=json --outputFile=windows-unit.json
+          # The suite is EXPECTED to exit non-zero while the deny-list is non-empty; the report,
+          # not the exit code, is the verdict.
+          exit 0
+
+      - name: Judge the run against the tracked backlog
+        shell: pwsh
+        run: node scripts/windows-unit-report.mjs windows-unit.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && github.server_url == 'https://github.com'
+        with:
+          name: windows-unit-report
+          path: windows-unit.json
+
+  windows-smoke:
+    name: Windows Smoke
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - run: npm ci
+
+      - name: Build and install the packed CLI
+        shell: pwsh
+        run: |
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx vitest run src/cli/install/pi-surface.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = (npm pack --silent | Select-Object -Last 1).Trim()
+          if (-not (Test-Path $package)) { throw 'npm pack did not produce a tarball' }
+          npm install --global "./$package"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Exercise install, version, and analyze
+        shell: pwsh
+        working-directory: src/core/scip/fixtures/tiny-repo
+        run: |
+          openlore --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          openlore install --agent claude-code --no-analyze
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mcp = Get-Content .mcp.json -Raw | ConvertFrom-Json
+          if (-not $mcp.mcpServers.openlore.command.EndsWith('\node.exe')) {
+            throw 'Windows install did not emit a launchable MCP command'
+          }
+          # fix-windows-console-flash-from-npx-shim: the wired command must be OUR OWN CLI
+          # entry, never `npx openlore`. npx resolves the target bin to openlore.cmd, and a
+          # .cmd can only start through cmd.exe - one visible console window per invocation,
+          # i.e. one per agent turn for the UserPromptSubmit hook.
+          if (-not $mcp.mcpServers.openlore.args[0].EndsWith('\dist\cli\index.js')) {
+            throw 'Windows install did not emit OpenLore''s own CLI entry'
+          }
+          if (($mcp.mcpServers.openlore.args -join ' ') -match 'npx') {
+            throw 'Windows install routed the MCP server through npx (cmd.exe shim)'
+          }
+          $settings = Get-Content .claude/settings.json -Raw | ConvertFrom-Json
+          foreach ($key in 'SessionStart', 'UserPromptSubmit') {
+            $hook = $settings.hooks.$key[0].hooks[0].command
+            if ($hook -match 'npx') {
+              throw "Windows install routed the $key hook through npx (cmd.exe shim)"
+            }
+          }
+          # harden-windows-hook-quoting (#483): Claude Code runs a hook command through GIT
+          # BASH, where a bare backslash is an escape that is dropped. Nothing above can see
+          # that - the MCP launcher is spawned with an argv and never meets a shell - so the
+          # unquoted entry path shipped green and every hook died with `Cannot find module`.
+          # This runs the hook STRING through the real Git Bash on a real Windows host, which
+          # is the only place in CI where that interpretation is the genuine article.
+          $bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
+          if (-not $bash) { throw 'Git Bash is absent from the runner; the hook shell cannot be verified' }
+          foreach ($key in 'SessionStart', 'UserPromptSubmit') {
+            # Swap the subcommand for `--version`, so the probe proves the SHELL resolved the
+            # path and Node ran it, without depending on an index being built yet.
+            $probe = $settings.hooks.$key[0].hooks[0].command -replace 'orient (--json|--inject)$', '--version'
+            # Written to a file, not passed as an argument: the hook string carries its own
+            # double quotes, and PowerShell's native-argument quoting would rewrite them.
+            # utf8NoBOM, not ascii: an ascii write would silently mangle a non-ASCII path
+            # (`C:\Users\Müller\…`) before bash ever saw it, and a BOM would break the first
+            # token. The runner's own paths are ASCII, so this is about not lying if that changes.
+            Set-Content -Path hook-probe.sh -Value $probe -Encoding utf8NoBOM
+            $out = (& $bash hook-probe.sh 2>&1) | Out-String
+            if ($out -match 'Cannot find module') {
+              throw "#483 regression: Git Bash could not resolve the $key hook path. $out"
+            }
+            if ($out -notmatch '\d+\.\d+\.\d+') {
+              throw "The $key hook command did not run under Git Bash. $out"
+            }
+          }
+          Remove-Item hook-probe.sh
+          # A hostile npx.cmd in the working directory must now be irrelevant: the launcher
+          # never reaches npx at all. Kept as a regression probe on exactly that property.
+          Set-Content -Path npx.cmd -Value '@exit /b 91'
+          $command = $mcp.mcpServers.openlore.command
+          & $command $mcp.mcpServers.openlore.args[0] '--version'
+          if ($LASTEXITCODE -ne 0) { throw 'Generated Windows launcher did not execute successfully' }
+          openlore init
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          openlore analyze --no-embed --max-files 20
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path .openlore/analysis/llm-context.json)) {
+            throw 'Windows analyze did not produce llm-context.json'
+          }
+
+      - name: Exercise a real branch switch, and --watch-auto, on Windows
+        shell: pwsh
+        run: |
+          # Real git + real chokidar + real filesystem. This is the only place the chain
+          # `git checkout` -> .git/HEAD -> rebuild lane runs on any platform in CI: the
+          # existing unit test injects the trigger instead of performing it.
+          #
+          # watch-auto.integration.test.ts joins it because the mechanism it covers - the
+          # first tool call arming a watcher - is the one an agent on Windows depends on for
+          # a fresh index, and every Windows defect in this area so far (the npx console
+          # shim, the libuv 8.3 abort) surfaced only on the platform.
+          #
+          # The watcher's UNIT files are not run here: the `windows-unit` job (#450) already
+          # runs the whole unit suite on windows-latest. Integration files are not - the
+          # default vitest config excludes `**/*.integration.test.ts` - so this step covers
+          # exactly the gap that job leaves.
+          $ErrorActionPreference = 'Stop'
+          npx vitest run --config vitest.integration.config.ts `
+            src/core/services/mcp-watcher.integration.test.ts `
+            src/cli/commands/watch-auto.integration.test.ts
+          if ($LASTEXITCODE -ne 0) { throw 'Windows watcher integration tests failed' }
+
+      - name: Exercise the MCP transport and the serve daemon
+        shell: pwsh
+        working-directory: src/core/scip/fixtures/tiny-repo
+        run: |
+          # The paths an agent takes to reach OpenLore on Windows: the stdio
+          # JSON-RPC transport, and the daemon spawn branch in serve-client
+          # (log-redirected, non-detached). Nothing else in CI runs either on
+          # Windows, so a "the agents cannot connect any more" regression lands
+          # here or nowhere.
+          $ErrorActionPreference = 'Stop'
+          $entry = Join-Path (npm root -g) 'openlore/dist/cli/index.js'
+          if (-not (Test-Path $entry)) { throw "Global openlore entry not found: $entry" }
+
+          # The server closes on stdin EOF WITHOUT draining in-flight requests,
+          # so stdin is held open until every expected id has answered.
+          function Invoke-McpSession {
+            param(
+              [string[]]$ExtraArgs = @(),
+              [Parameter(Mandatory)][string[]]$Requests,
+              [Parameter(Mandatory)][int[]]$ExpectIds,
+              [int]$TimeoutSec = 240
+            )
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = 'node'
+            foreach ($a in @($script:entry) + $ExtraArgs) { $psi.ArgumentList.Add($a) }
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            # stderr is left attached to the job log: it is the crash diagnostic,
+            # and draining it here after the process runs risks a full-pipe stall.
+            $psi.UseShellExecute = $false
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            foreach ($r in $Requests) { $proc.StandardInput.WriteLine($r) }
+            $proc.StandardInput.Flush()
+
+            $seen = @{}
+            $deadline = (Get-Date).AddSeconds($TimeoutSec)
+            while ($true) {
+              $remaining = [int](($deadline - (Get-Date)).TotalMilliseconds)
+              if ($remaining -le 0) { break }
+              $read = $proc.StandardOutput.ReadLineAsync()
+              if (-not $read.Wait($remaining)) { break }
+              $line = $read.Result
+              if ($null -eq $line) { break }
+              if (-not $line.Trim()) { continue }
+              try { $obj = $line | ConvertFrom-Json } catch { continue }
+              if ($null -ne $obj.id) { $seen[[int]$obj.id] = $obj }
+              if (@($ExpectIds | Where-Object { -not $seen.ContainsKey($_) }).Count -eq 0) { break }
+            }
+            $proc.StandardInput.Close()
+            if (-not $proc.WaitForExit(60000)) { $proc.Kill(); throw 'MCP server did not exit after stdin closed' }
+            foreach ($id in $ExpectIds) {
+              if (-not $seen.ContainsKey($id)) { throw "MCP request id $id got no response within ${TimeoutSec}s" }
+            }
+            return $seen
+          }
+
+          $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"windows-smoke","version":"1.0.0"}}}'
+          $ready = '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'
+          $list = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+          $call = '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"orient","arguments":{"task":"windows smoke"}}}'
+
+          # 1. stdio transport, no daemon: handshake, tool surface, in-process dispatch.
+          $r = Invoke-McpSession -ExtraArgs @('mcp','--preset','full') `
+                 -Requests @($init, $ready, $list, $call) -ExpectIds @(1, 2, 3)
+          if ($r[1].result.serverInfo.name -ne 'openlore') {
+            throw "MCP initialize did not return the openlore serverInfo: $($r[1] | ConvertTo-Json -Depth 6)"
+          }
+          if ($r[2].result.tools.name -notcontains 'orient') { throw 'MCP tools/list did not advertise orient' }
+          if (-not $r[3].result) { throw "MCP tools/call orient returned no result: $($r[3] | ConvertTo-Json -Depth 6)" }
+
+          # 2. daemon spawn: --daemon starts a shared `openlore serve` and delegates.
+          Remove-Item .openlore/serve.json,.openlore/serve.log -ErrorAction SilentlyContinue
+          $r = Invoke-McpSession -ExtraArgs @('mcp','--preset','full','--daemon') `
+                 -Requests @($init, $ready, $call) -ExpectIds @(1, 3)
+          if (-not $r[3].result) { throw "MCP --daemon tools/call returned no result: $($r[3] | ConvertTo-Json -Depth 6)" }
+          if (-not (Test-Path .openlore/serve.json)) {
+            throw 'MCP --daemon never spawned a serve daemon on Windows (no .openlore/serve.json)'
+          }
+          if (-not (Test-Path .openlore/serve.log)) {
+            throw 'Windows daemon spawn did not redirect the child output to .openlore/serve.log'
+          }
+
+          # 3. the daemon must OUTLIVE the agent that spawned it — that is the whole
+          #    point of a shared warm process, and the Windows spawn is not detached.
+          $desc = Get-Content .openlore/serve.json -Raw | ConvertFrom-Json
+          $headers = @{}
+          if ($desc.token) { $headers['x-openlore-token'] = $desc.token }
+          $base = "http://$($desc.host):$($desc.port)"
+          try {
+            $health = Invoke-RestMethod -Uri "$base/health" -Headers $headers -TimeoutSec 30
+          } catch {
+            Get-Content .openlore/serve.log -ErrorAction SilentlyContinue
+            throw "Windows serve daemon did not survive the MCP session that spawned it ($base): $_"
+          }
+          if (-not $health.ok) {
+            Get-Content .openlore/serve.log -ErrorAction SilentlyContinue
+            throw "Windows serve daemon /health was not ok: $($health | ConvertTo-Json -Depth 6)"
+          }
+
+          # 4. tool dispatch over HTTP — the transport a second agent reuses.
+          $body = @{ directory = (Get-Location).Path; args = @{ task = 'windows smoke' } } | ConvertTo-Json -Depth 6
+          try {
+            $tool = Invoke-RestMethod -Uri "$base/tool/orient" -Method Post `
+              -Body $body -ContentType 'application/json' -Headers $headers -TimeoutSec 120
+          } catch {
+            Get-Content .openlore/serve.log -ErrorAction SilentlyContinue
+            throw "Windows serve daemon rejected a tool dispatch: $_"
+          }
+          if ($null -eq $tool) { throw 'Windows serve daemon returned no body for orient' }
+
+          # 3. a SECOND client kind reuses that daemon instead of starting its own.
+          #    Plain `mcp` (no --daemon) only ever discovers a running one.
+          $before = (Get-Content .openlore/serve.json -Raw | ConvertFrom-Json).pid
+          $r = Invoke-McpSession -ExtraArgs @('mcp','--preset','full') `
+                 -Requests @($init, $ready, $call) -ExpectIds @(1, 3)
+          if (-not $r[3].result) { throw 'The reusing MCP client got no result from the shared daemon' }
+          $after = (Get-Content .openlore/serve.json -Raw | ConvertFrom-Json).pid
+          if ($after -ne $before) {
+            throw "A second client displaced the shared daemon (pid $before -> $after)"
+          }
+
+          # 4. the Pi extension brings up its own daemon on Windows. Pi has no in-process
+          #    fallback, so this path failing is a hard outage for it - and nothing else
+          #    in CI runs Pi's spawn on Windows.
+          node $entry serve --stop --directory .
+          Remove-Item .openlore/serve.json,.openlore/serve.log -ErrorAction SilentlyContinue
+          $piPackaged = Join-Path (npm root -g) 'openlore/dist/pi/extension.js'
+          if (-not (Test-Path $piPackaged)) { throw "Pi entry missing from the packaged install: $piPackaged" }
+          # Import the checkout's own build, not the global install: the Pi host
+          # supplies @earendil-works/* at runtime, so they are devDependencies here
+          # and resolve only from the checkout's node_modules. Same build either
+          # way - the global install was packed from this dist a few steps up.
+          $piEntry = Join-Path $env:GITHUB_WORKSPACE 'dist/pi/extension.js'
+          if (-not (Test-Path $piEntry)) { throw "Built Pi extension not found: $piEntry" }
+          $driver = @'
+          import { pathToFileURL } from 'node:url';
+
+          const [entry, cwd, label] = process.argv.slice(2);
+          const pi = await import(pathToFileURL(entry).href);
+
+          // Generous: a cold daemon boot on a Windows runner outruns Pi's 8s default.
+          const result = await pi.ensureDaemonResult(cwd, { timeoutMs: 120000 });
+          if (!result.daemon) {
+            console.error(`${label}: no daemon (${result.failureKind}) - ${result.failure}`);
+            process.exit(1);
+          }
+          if (!pi.isUsableDaemon(result.daemon)) {
+            console.error(`${label}: daemon unusable - ${result.daemon.incompatibility}`);
+            process.exit(1);
+          }
+          const out = await pi.callTool(result.daemon, 'orient', { task: 'windows smoke' }, cwd);
+          if (out === null || out === undefined || out.error) {
+            console.error(`${label}: orient failed - ${JSON.stringify(out)}`);
+            process.exit(1);
+          }
+          console.log(`${label}: ${result.daemon.baseUrl}`);
+          '@
+          Set-Content -Path pi-daemon-probe.mjs -Value $driver
+          node pi-daemon-probe.mjs $piEntry (Get-Location).Path first
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content .openlore/serve.log -ErrorAction SilentlyContinue
+            throw 'The Pi extension could not bring up a daemon on Windows'
+          }
+          if (-not (Test-Path .openlore/serve.json)) { throw 'Pi announced no daemon descriptor' }
+          if (-not (Test-Path .openlore/serve.log)) {
+            throw 'Pi did not redirect its Windows daemon output to .openlore/serve.log'
+          }
+          $piPid = (Get-Content .openlore/serve.json -Raw | ConvertFrom-Json).pid
+
+          # 5. a second Pi client reuses the first one's daemon. This is the shared warm
+          #    process the design promises, and it only holds if the daemon outlived the
+          #    process that launched it.
+          node pi-daemon-probe.mjs $piEntry (Get-Location).Path second
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content .openlore/serve.log -ErrorAction SilentlyContinue
+            throw 'A second Pi client could not reach the daemon the first one launched'
+          }
+          $piPidAgain = (Get-Content .openlore/serve.json -Raw | ConvertFrom-Json).pid
+          if ($piPidAgain -ne $piPid) {
+            throw "The second Pi client started its own daemon instead of reusing (pid $piPid -> $piPidAgain)"
+          }
+
+          # 6. `serve --stop` must kill the actual OS process, not just remove the
+          #    descriptor file. The daemon's own /shutdown HTTP handler used to fire
+          #    teardown() and return without ever calling process.exit(): teardown
+          #    completed (descriptor gone, watcher closed) but the process itself
+          #    stayed alive on Windows, because nothing forced the event loop to
+          #    drain. A client that only checks the descriptor sees success and
+          #    reports a clean stop while a zombie node.exe lingers. Assert on the
+          #    OS process, not the client's own claim of success.
+          $stopPid = (Get-Content .openlore/serve.json -Raw | ConvertFrom-Json).pid
+          node $entry serve --stop --directory .
+          if ($LASTEXITCODE -ne 0) { throw "serve --stop exited non-zero ($LASTEXITCODE)" }
+          $deadline = (Get-Date).AddSeconds(15)
+          $stillAlive = $true
+          while ((Get-Date) -lt $deadline) {
+            if (-not (Get-Process -Id $stopPid -ErrorAction SilentlyContinue)) { $stillAlive = $false; break }
+            Start-Sleep -Milliseconds 200
+          }
+          if ($stillAlive) {
+            throw "serve --stop reported success but the daemon OS process (pid $stopPid) is still running 15s later"
+          }
+
+  # A real `claude plugin install` of plugin/ on each OS, then every hook and the MCP server run
+  # exactly as the plugin declares them (scripts/plugin-smoke.mjs). It installs the openlore
+  # version the plugin pins from npm, so it tests what plugin users get. No Claude login needed.
+  plugin-smoke:
+    name: Claude Code Plugin (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.22.0'
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@2.1.322
+
+      - name: Install the plugin and run its hooks and MCP server
+        run: node scripts/plugin-smoke.mjs
 
   ci-success:
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [lint, test, build]
+    needs: [lint, test, build, integration, accuracy, node-floor, windows-smoke, windows-unit, plugin-smoke]
     if: always()
+    permissions:
+      contents: read
     steps:
       - name: Check all jobs passed
         run: |
           if [[ "${{ needs.lint.result }}" != "success" ]] || \
              [[ "${{ needs.test.result }}" != "success" ]] || \
-             [[ "${{ needs.build.result }}" != "success" ]]; then
+             [[ "${{ needs.build.result }}" != "success" ]] || \
+             [[ "${{ needs.integration.result }}" != "success" ]] || \
+             [[ "${{ needs.accuracy.result }}" != "success" ]] || \
+             [[ "${{ needs.node-floor.result }}" != "success" ]] || \
+             [[ "${{ needs.windows-smoke.result }}" != "success" ]] || \
+             [[ "${{ needs.windows-unit.result }}" != "success" ]] || \
+             [[ "${{ needs.plugin-smoke.result }}" != "success" ]]; then
             echo "One or more required jobs failed"
             exit 1
           fi

@@ -4,24 +4,33 @@
  * Handles adding entries to .gitignore
  */
 
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
+import { confinedWriteFile, safeJoin } from '../../utils/path-confinement.js';
 import { fileExists } from '../../utils/command-helpers.js';
+import { execFileGit } from '../../utils/git-exec.js';
+import { readRegularFile } from '../../utils/regular-file.js';
+
+/**
+ * The repository's .gitignore, refused when a symlink there leads outside the repository
+ * (a dangling one included): `writeFile` would follow it and create or change that file.
+ */
+function gitignorePathOf(rootPath: string): string {
+  return safeJoin(resolve(rootPath), '.gitignore');
+}
 
 /**
  * Check if .gitignore exists
  */
 export async function gitignoreExists(rootPath: string): Promise<boolean> {
-  return fileExists(join(rootPath, '.gitignore'));
+  return fileExists(resolve(rootPath, '.gitignore'));
 }
 
 /**
  * Read .gitignore content
  */
 export async function readGitignore(rootPath: string): Promise<string | null> {
-  const gitignorePath = join(rootPath, '.gitignore');
   try {
-    return await readFile(gitignorePath, 'utf-8');
+    return await readRegularFile(gitignorePathOf(rootPath));
   } catch {
     return null;
   }
@@ -58,14 +67,15 @@ export async function isInGitignore(rootPath: string, entry: string): Promise<bo
 }
 
 /**
- * Add an entry to .gitignore
+ * Add exactly one line, `entry`, to .gitignore: no comment and no blank line (change:
+ * spec-framework-neutrality, task 1.3).
  */
 export async function addToGitignore(
   rootPath: string,
   entry: string,
-  comment?: string
 ): Promise<boolean> {
-  const gitignorePath = join(rootPath, '.gitignore');
+  // Resolved before anything else: a symlinked .gitignore that leads outside throws here.
+  const gitignorePath = gitignorePathOf(rootPath);
 
   // Check if already present
   if (await isInGitignore(rootPath, entry)) {
@@ -80,18 +90,10 @@ export async function addToGitignore(
     content += '\n';
   }
 
-  // Add comment if provided
-  if (comment) {
-    content += `\n# ${comment}\n`;
-  } else if (content.length > 0) {
-    content += '\n';
-  }
-
-  // Add the entry
   content += `${entry}\n`;
 
   // Write back
-  await writeFile(gitignorePath, content, 'utf-8');
+  await confinedWriteFile(rootPath, gitignorePath, content);
   return true;
 }
 
@@ -110,14 +112,26 @@ export async function addToGitignore(
 export async function ensureGitignored(
   rootPath: string,
   entry: string,
-  comment?: string
 ): Promise<'present' | 'appended' | 'created'> {
   const existed = await gitignoreExists(rootPath);
   if (existed && (await isInGitignore(rootPath, entry))) {
     return 'present';
   }
-  await addToGitignore(rootPath, entry, comment);
+  // Already ignored some other way (a parent pattern, .git/info/exclude, a global excludes file):
+  // writing the line again adds nothing.
+  if (await gitIgnores(rootPath, entry)) return 'present';
+  await addToGitignore(rootPath, entry);
   return existed ? 'appended' : 'created';
+}
+
+/** Whether git already ignores `entry` here. False outside a repository or when git fails. */
+async function gitIgnores(rootPath: string, entry: string): Promise<boolean> {
+  try {
+    await execFileGit('git', ['check-ignore', '-q', '--', entry], { cwd: rootPath });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -136,6 +150,5 @@ export async function createGitignore(
     content += `${entry}\n`;
   }
 
-  const gitignorePath = join(rootPath, '.gitignore');
-  await writeFile(gitignorePath, content, 'utf-8');
+  await confinedWriteFile(rootPath, gitignorePathOf(rootPath), content);
 }

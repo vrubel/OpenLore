@@ -3,11 +3,13 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { runCommand } from './run.js';
-import { computeProjectFingerprint, writeAnalysisFingerprint } from '../../core/services/mcp-handlers/utils.js';
+import { openloreRun } from '../../api/run.js';
+import { confirm } from '@inquirer/prompts';
+import { confirmRunGeneration } from './run.js';
+
+vi.mock('../../api/run.js', () => ({ openloreRun: vi.fn() }));
+vi.mock('@inquirer/prompts', () => ({ confirm: vi.fn() }));
 
 vi.mock('../../utils/logger.js', () => ({
   logger: {
@@ -225,36 +227,24 @@ describe('run command', () => {
     });
 
     it.each([
-      { scenario: 'old but matching', args: [], reuse: true },
-      { scenario: 'recent but changed', args: [], reuse: false },
-      { scenario: 'explicit reanalysis', args: ['--reanalyze'], reuse: false },
-      { scenario: 'forced run', args: ['--force'], reuse: false },
-    ])('checks the analysis in a dry run ($scenario)', async ({ args, reuse }) => {
-      const root = await mkdtemp(join(tmpdir(), 'ol-run-cache-'));
-      const output = join(root, '.openlore', 'analysis');
-      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(root);
-      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-      const previousCode = process.exitCode;
-      vi.stubEnv('ANTHROPIC_API_KEY', 'offline-dry-run');
-      try {
-        process.exitCode = undefined;
-        await mkdir(output, { recursive: true });
-        const structure = join(output, 'repo-structure.json');
-        await writeFile(structure, JSON.stringify({ domains: [], statistics: { analyzedFiles: 1 } }));
-        await writeFile(join(root, 'app.ts'), 'one');
-        await writeAnalysisFingerprint(root, output, 1, await computeProjectFingerprint(root));
-        if (reuse) await utimes(structure, 1, 1);
-        if (!reuse && args.length === 0) await writeFile(join(root, 'app.ts'), 'two');
-        await runCommand.parseAsync(['--dry-run', ...args], { from: 'user' });
-        expect(process.exitCode ?? 0).toBe(0);
-        expect(log).toHaveBeenCalledWith(expect.stringContaining(reuse ? 'Using existing analysis' : 'Would scan codebase'));
-      } finally {
-        process.exitCode = previousCode;
-        vi.unstubAllEnvs();
-        log.mockRestore();
-        cwd.mockRestore();
-        await rm(root, { recursive: true, force: true });
-      }
+      { args: [], reuse: true },
+      { args: [], reuse: false },
+      { args: ['--reanalyze'], reuse: false },
+      { args: ['--force'], reuse: false },
+    ])('reports analysis reuse from the shared dry-run plan ($args, reuse=$reuse)', async ({ args, reuse }) => {
+      const { logger } = await import('../../utils/logger.js');
+      vi.clearAllMocks();
+      vi.mocked(openloreRun).mockResolvedValueOnce({
+        dryRun: true,
+        plan: { init: true, analyze: !reuse, generate: true },
+        generation: { dryRun: true, report: {} as never, duration: 0 },
+        duration: 0,
+      });
+      await runCommand.parseAsync(['--dry-run', ...args], { from: 'user' });
+      expect(openloreRun).toHaveBeenCalledWith(expect.objectContaining({
+        dryRun: true, force: args.includes('--force'), reanalyze: args.includes('--reanalyze'),
+      }));
+      expect(logger.discovery).toHaveBeenCalledWith(expect.stringContaining(reuse ? 'Using existing analysis' : 'Would scan codebase'));
     });
   });
 
@@ -345,6 +335,55 @@ describe('run command', () => {
       await runCommand.parseAsync(['--max-files', 'abc'], { from: 'user' });
       expect(logger.error).toHaveBeenCalledWith('--max-files must be a positive integer');
       expect(process.exitCode).toBe(1);
+    });
+  });
+
+  describe('shared pipeline delegation', () => {
+    beforeEach(() => {
+      vi.clearAllMocks();
+      process.exitCode = undefined;
+      vi.mocked(openloreRun).mockResolvedValue({
+        dryRun: false,
+        init: {} as never,
+        analysis: {} as never,
+        generation: { dryRun: false, report: { filesWritten: [] } as never, pipelineResult: {} as never, duration: 0 },
+        duration: 1,
+      });
+    });
+
+    it('delegates force, analysis, generation, and transport options to the shared run API', async () => {
+      await runCommand.parseAsync([
+        '--force', '--reanalyze', '--model', 'configured-model', '--max-files', '42', '--adr',
+      ], { from: 'user' });
+
+      expect(openloreRun).toHaveBeenCalledWith(expect.objectContaining({
+        force: true,
+        reanalyze: true,
+        model: 'configured-model',
+        maxFiles: 42,
+        adr: true,
+        quiet: false,
+        confirmGeneration: expect.any(Function),
+      }));
+    });
+  });
+
+  describe('paid generation consent', () => {
+    it('does not prompt below the shared cost threshold', async () => {
+      await expect(confirmRunGeneration({ cost: 0.01 }, false, true)).resolves.toBe(true);
+      expect(confirm).not.toHaveBeenCalled();
+    });
+
+    it('requires --yes for an expensive non-interactive run', async () => {
+      await expect(confirmRunGeneration({ cost: 1.25 }, false, false)).resolves.toBe(false);
+      await expect(confirmRunGeneration({ cost: 1.25 }, true, false)).resolves.toBe(true);
+      expect(confirm).not.toHaveBeenCalled();
+    });
+
+    it('prompts interactively with the estimated cost', async () => {
+      vi.mocked(confirm).mockResolvedValue(true);
+      await expect(confirmRunGeneration({ cost: 1.25 }, false, true)).resolves.toBe(true);
+      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('$1.25') }));
     });
   });
 });

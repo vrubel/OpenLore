@@ -38,6 +38,44 @@ describe('event-channel synthesis', () => {
     expect(edge!.kind).toBe('calls');
   });
 
+  it('TSX event handlers remain reachable through synthesized edges', async () => {
+    const b = await new CallGraphBuilder().build([{
+      path: 'src/app.tsx',
+      language: 'TypeScript',
+      content: `
+        function onMount() { return <span />; }
+        function register(emitter: any) { emitter.on('mount', onMount); return <div />; }
+        function trigger(emitter: any) { emitter.emit('mount'); return <main />; }
+      `,
+    }]);
+
+    expect(edgeBetween(b, 'trigger', 'onMount')?.synthesizedBy).toBe('event-channel');
+  });
+
+  it('selects the grammar per file in a mixed TypeScript and TSX batch', async () => {
+    const b = await new CallGraphBuilder().build([
+      {
+        path: 'src/register.ts',
+        language: 'TypeScript',
+        content: `
+          function onSave() { return 1; }
+          function register(emitter: any) {
+            const count = <number>1;
+            emitter.on('save', onSave);
+            return count;
+          }
+        `,
+      },
+      {
+        path: 'src/trigger.tsx',
+        language: 'TypeScript',
+        content: `function trigger(emitter: any) { emitter.emit('save'); return <main />; }`,
+      },
+    ]);
+
+    expect(edgeBetween(b, 'trigger', 'onSave')?.synthesizedBy).toBe('event-channel');
+  });
+
   it('Mismatched channel keys produce no edge', async () => {
     const b = await build(`
       function handler() { return 1; }
@@ -695,6 +733,19 @@ describe('callback-registration synthesis', () => {
     expect(edgeBetween(b, 'start', 'poll')?.synthesizedBy).toBe('callback-registration');
   });
 
+  it('TSX: setTimeout with a named function wires the callback', async () => {
+    const b = await new CallGraphBuilder().build([{
+      path: 'app.tsx',
+      language: 'TypeScript',
+      content: [
+        'function tick() { return <span />; }',
+        'function start() { setTimeout(tick, 1000); return <main />; }',
+      ].join('\n'),
+    }]);
+
+    expect(edgeBetween(b, 'start', 'tick')?.synthesizedBy).toBe('callback-registration');
+  });
+
   it('JS/TS: an inline arrow to setTimeout is NOT a callback-registration edge (direct resolution covers it)', async () => {
     const b = await new CallGraphBuilder().build([{ path: 'app.ts', language: 'TypeScript', content: [
       'function realTick() { return 1; }',
@@ -870,5 +921,71 @@ describe('route-handler synthesis (on-disk fixtures)', () => {
     expect(edge).toBeDefined();
     expect(edge!.synthesizedBy).toBe('route-handler');
     expect(edge!.kind).toBe('calls');
+  });
+
+  // Regression (fix-route-anchor-fidelity): a comment/log preamble above the
+  // route registration used to shrink the skeleton the route line was computed
+  // against, so the line anchored into the ORIGINAL file landed ABOVE `setup`
+  // (no enclosing function → edge silently dropped) or inside the PREVIOUS
+  // function (mis-attributed). With the length-preserving mask the edge wires to
+  // `setup`, not to `listUsers`'s neighbor.
+  it('wires the route despite a comment/log preamble that used to drift the line', async () => {
+    const file = join(root, 'src', 'server.ts');
+    const content = [
+      '/*',
+      ' * Copyright 2026 Example Corp.',
+      ' * All rights reserved.',
+      ' */',
+      '// Route wiring module.',
+      "console.log('booting route module');",
+      '',
+      'function listUsers(req, res) { res.send([]); }',
+      '',
+      'function setup(app) {',
+      "  app.get('/users', listUsers);",
+      '}',
+    ].join('\n');
+    await writeFile(file, content, 'utf-8');
+    const b = await new CallGraphBuilder().build([{ path: file, content, language: 'TypeScript' }]);
+    const setup = idByName(b, 'setup'), handler = idByName(b, 'listUsers');
+    const edge = b.edges.find(e => e.calleeId === handler && e.confidence === 'synthesized' && e.synthesizedBy === 'route-handler');
+    expect(edge).toBeDefined();
+    // Attributed to the real enclosing function, neither dropped nor mis-attributed.
+    expect(edge!.callerId).toBe(setup);
+  });
+
+  // Regression (fix-artifact-output-determinism): synthesizeRouteHandlerEdges
+  // aggregated per-file routes by pushing into a shared array inside Promise.all,
+  // so the synthesized-edge order depended on I/O completion and the serialized
+  // graph bytes were not a pure function of the input. Building the SAME multi-file
+  // input twice must produce the SAME synthesized-edge order.
+  it('produces a stable synthesized route-handler edge order across runs', async () => {
+    const files: Array<{ path: string; content: string; language: string }> = [];
+    for (const name of ['alpha', 'bravo', 'charlie', 'delta']) {
+      const file = join(root, 'src', `${name}.ts`);
+      const content = [
+        `function ${name}Handler(req, res) { res.send('${name}'); }`,
+        `function ${name}Setup(app) {`,
+        `  app.get('/${name}', ${name}Handler);`,
+        '}',
+      ].join('\n');
+      await writeFile(file, content, 'utf-8');
+      files.push({ path: file, content, language: 'TypeScript' });
+    }
+    const synthOrder = (b: Built): string =>
+      JSON.stringify(
+        b.edges
+          .filter(e => e.synthesizedBy === 'route-handler')
+          .map(e => `${e.callerId}->${e.calleeId}`)
+      );
+
+    const runs = new Set<string>();
+    for (let i = 0; i < 3; i++) {
+      const b = await new CallGraphBuilder().build(files);
+      runs.add(synthOrder(b));
+    }
+    expect(runs.size).toBe(1);
+    // All four route-handler edges are present (not an empty coincidental match).
+    expect(JSON.parse([...runs][0])).toHaveLength(4);
   });
 });

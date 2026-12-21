@@ -220,7 +220,7 @@ describe('isPathWithinRoots — the pre-configuration containment probe', () => 
 
 describe('root allowlist — writer classification', () => {
   it('every tool that can touch disk is classified write, everything else read', () => {
-    for (const w of WRITING_TOOLS) expect(toolAccessMode(w), w).toBe('write');
+    for (const w of WRITING_TOOLS) expect(toolAccessMode(w), w).toBe(w === 'federation_status' ? 'read' : 'write');
     for (const r of ['orient', 'search_code', 'get_subgraph', 'federation_status', 'recall']) {
       expect(toolAccessMode(r), r).toBe('read');
     }

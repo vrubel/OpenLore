@@ -122,12 +122,14 @@ it('withholds transfer proof for a local Git exclusion that the text index still
   writeFileSync(local, 'privateLocalCanary');
   expect(git('status', '--porcelain')).toBe('');
   analyze('--force');
-  rmSync(local);
   expect(await TextLineIndex.searchText(output, 'privateLocalCanary')).toHaveLength(1);
   expect(fingerprint().cleanBuildCommit).toBeUndefined();
   expect(analyze()).toContain('Analysis is up to date');
   expect(fingerprint().cleanBuildCommit).toBeUndefined();
-  analyze('--force');
+  // The corpus fingerprint covers this text file even though Git ignores it.
+  // Deletion must evict the private data before a transfer proof can be issued.
+  rmSync(local);
+  expect(analyze()).not.toContain('Analysis is up to date');
   expect(await TextLineIndex.searchText(output, 'privateLocalCanary')).toHaveLength(0);
   expect(fingerprint().cleanBuildCommit).toBe(git('rev-parse', 'HEAD'));
 });

@@ -22,13 +22,13 @@ import {
 } from './mcp-handlers/graph.js';
 
 import {
-  handleSearchCode,
   handleSuggestInsertionPoints,
   handleSearchSpecs,
   handleListSpecDomains,
   handleGetSpec,
   handleUnifiedSearch,
 } from './mcp-handlers/semantic.js';
+import { dispatchTool } from './tool-dispatch.js';
 
 import {
   handleGetArchitectureOverview,
@@ -92,8 +92,8 @@ export const CHAT_TOOLS: ChatTool[] = [
   {
     name: 'orient',
     description:
-      'START HERE. USE THIS WHEN: beginning any new task — "add X", "fix Y", "where does Z live?". ' +
       'Returns relevant functions, files, spec domains, call neighbours, and insertion points in ONE call. ' +
+      'USE THIS WHEN: beginning a new task — "add X", "fix Y", "where does Z live?". ' +
       'Replaces the need to chain search_code → search_specs → suggest_insertion_points manually.',
     inputSchema: {
       type: 'object',
@@ -370,11 +370,12 @@ export const CHAT_TOOLS: ChatTool[] = [
       required: ['directory', 'query'],
     },
     async execute(directory, args) {
-      const result = await handleSearchCode(
-        (args.directory as string) ?? directory,
-        args.query as string,
-        (args.limit as number) ?? 10
-      );
+      const targetDirectory = (args.directory as string) ?? directory;
+      const result = await dispatchTool('search_code', {
+        directory: targetDirectory,
+        query: args.query as string,
+        limit: (args.limit as number) ?? 10,
+      }, targetDirectory);
       const paths: string[] = [];
       if (result && typeof result === 'object') {
         const r = result as Record<string, unknown>;

@@ -5,11 +5,27 @@
  * Handles initialization, merging with existing specs, and output tracking.
  */
 
-import { readFile, writeFile, mkdir, copyFile, readdir, rm } from 'node:fs/promises';
-import { join, dirname, relative } from 'node:path';
+import { readFile, readdir } from 'node:fs/promises';
+import type { Dirent } from 'node:fs';
+import { join, dirname, relative, resolve } from 'node:path';
 import logger from '../../utils/logger.js';
-import { OPENLORE_ANALYSIS_SUBDIR, OPENLORE_BACKUPS_SUBDIR, OPENLORE_OUTPUTS_SUBDIR, OPENLORE_LOGS_SUBDIR, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR, OPENSPEC_DECISIONS_SUBDIR, ARTIFACT_GENERATION_REPORT } from '../../constants.js';
+import {
+  OPENLORE_ANALYSIS_SUBDIR,
+  OPENLORE_BACKUPS_SUBDIR,
+  OPENLORE_OUTPUTS_SUBDIR,
+  OPENLORE_LOGS_SUBDIR,
+  OPENSPEC_DIR,
+  OPENSPEC_SPECS_SUBDIR,
+  OPENSPEC_DECISIONS_SUBDIR,
+  OPENSPEC_CONFIG_FILENAME,
+  ARTIFACT_GENERATION_REPORT,
+} from '../../constants.js';
 import { fileExists } from '../../utils/command-helpers.js';
+import {
+  confinedCopyFile, confinedCopyTree, confinedMkdir, confinedRm, confinedWriteFile, outputWriteRoot, safeJoin,
+} from '../../utils/path-confinement.js';
+import { toRepositoryPath } from '../analyzer/file-walker.js';
+import { detectOpenSpecPackageVersion, OPENLORE_PACKAGE_VERSION } from '../runtime/package-versions.js';
 import {
   OpenSpecConfigManager,
   buildDetectedContext,
@@ -36,6 +52,14 @@ export type WriteMode = 'replace' | 'merge' | 'skip';
 export interface OpenSpecWriterOptions {
   /** Root path of the project */
   rootPath: string;
+  /** Concrete OpenSpec root. Defaults to `<rootPath>/openspec`. */
+  openspecRoot?: string;
+  /**
+   * Concrete `.openlore` root for backups, outputs, and logs. Defaults to
+   * `<rootPath>/.openlore`. A preview (`generate --dry-run`) redirects it into its
+   * throwaway workspace so the project tree really is left byte-identical.
+   */
+  openloreRoot?: string;
   /** How to handle existing specs */
   writeMode?: WriteMode;
   /** Version string for generated specs */
@@ -68,6 +92,7 @@ export interface GenerationReport {
   timestamp: string;
   openspecVersion: string;
   openloreVersion: string;
+  configSchemaVersion: string;
   filesWritten: string[];
   filesSkipped: string[];
   filesBackedUp: string[];
@@ -78,6 +103,26 @@ export interface GenerationReport {
   warnings: string[];
   nextSteps: string[];
 }
+
+/**
+ * Stale-domain cleanup is destructive, so it is authorized only by an unfiltered
+ * full regeneration. A domain filter scopes what is written; it is not a delete list.
+ * (change: harden-openspec-writer-fidelity)
+ */
+export function shouldCleanStaleDomains(
+  force: boolean | undefined,
+  domains: readonly string[] | undefined,
+  adrOnly: boolean | undefined,
+): boolean {
+  return force === true && (domains?.length ?? 0) === 0 && adrOnly !== true;
+}
+
+const GENERATED_SECTION_START = '<!-- openlore-generated -->';
+const GENERATED_SECTION_HEADING = '## Generated Analysis';
+const GENERATED_SECTION_END = '<!-- /openlore-generated -->';
+const ESCAPED_GENERATED_SECTION_START = '&lt;!-- openlore-generated --&gt;';
+const ESCAPED_GENERATED_SECTION_END = '&lt;!-- /openlore-generated --&gt;';
+const RESERVED_SPEC_DIRECTORIES = new Set(['overview', 'architecture']);
 
 // ============================================================================
 // OPENSPEC WRITER
@@ -90,15 +135,25 @@ export class OpenSpecWriter {
   private rootPath: string;
   private openspecRoot: string;
   private openloreRoot: string;
+  private specWriteRoot: string;
+  private stateWriteRoot: string;
   private options: Required<OpenSpecWriterOptions>;
   private configManager: OpenSpecConfigManager;
 
   constructor(options: OpenSpecWriterOptions) {
-    this.rootPath = options.rootPath;
-    this.openspecRoot = join(options.rootPath, OPENSPEC_DIR);
-    this.openloreRoot = openloreWriteTarget(options.rootPath);
+    this.rootPath = resolve(options.rootPath);
+    this.openspecRoot = options.openspecRoot
+      ? resolve(options.openspecRoot)
+      : safeJoin(this.rootPath, OPENSPEC_DIR);
+    this.openloreRoot = options.openloreRoot
+      ? resolve(options.openloreRoot)
+      : openloreWriteTarget(this.rootPath);
+    this.specWriteRoot = outputWriteRoot(this.openspecRoot, this.rootPath);
+    this.stateWriteRoot = outputWriteRoot(this.openloreRoot, this.rootPath);
     this.options = {
-      rootPath: options.rootPath,
+      rootPath: this.rootPath,
+      openspecRoot: this.openspecRoot,
+      openloreRoot: this.openloreRoot,
       writeMode: options.writeMode ?? 'replace',
       version: options.version ?? '1.0.0',
       createBackups: options.createBackups ?? true,
@@ -106,7 +161,7 @@ export class OpenSpecWriter {
       validateBeforeWrite: options.validateBeforeWrite ?? true,
       cleanBeforeWrite: options.cleanBeforeWrite ?? false,
     };
-    this.configManager = new OpenSpecConfigManager(options.rootPath);
+    this.configManager = new OpenSpecConfigManager(this.rootPath, this.openspecRoot);
   }
 
   /**
@@ -114,15 +169,16 @@ export class OpenSpecWriter {
    */
   async initialize(): Promise<void> {
     // Create openspec directory structure
-    await mkdir(join(this.openspecRoot, OPENSPEC_SPECS_SUBDIR), { recursive: true });
-    await mkdir(join(this.openspecRoot, OPENSPEC_DECISIONS_SUBDIR), { recursive: true });
-    await mkdir(join(this.openspecRoot, 'changes', 'archive'), { recursive: true });
+    await confinedMkdir(this.specWriteRoot, safeJoin(this.openspecRoot, OPENSPEC_SPECS_SUBDIR), { recursive: true });
+    await confinedMkdir(this.specWriteRoot, safeJoin(this.openspecRoot, OPENSPEC_DECISIONS_SUBDIR), { recursive: true });
+    await confinedMkdir(this.specWriteRoot, safeJoin(this.openspecRoot, join('changes', 'archive')), { recursive: true });
 
-    // Create .openlore directory structure
-    await mkdir(join(this.openloreRoot, OPENLORE_ANALYSIS_SUBDIR), { recursive: true });
-    await mkdir(join(this.openloreRoot, OPENLORE_BACKUPS_SUBDIR), { recursive: true });
-    await mkdir(join(this.openloreRoot, OPENLORE_OUTPUTS_SUBDIR), { recursive: true });
-    await mkdir(join(this.openloreRoot, OPENLORE_LOGS_SUBDIR), { recursive: true });
+    // Create the .openlore directory structure under the configured root, which a
+    // preview redirects away from the project.
+    await confinedMkdir(this.stateWriteRoot, safeJoin(this.openloreRoot, OPENLORE_ANALYSIS_SUBDIR), { recursive: true });
+    await confinedMkdir(this.stateWriteRoot, safeJoin(this.openloreRoot, OPENLORE_BACKUPS_SUBDIR), { recursive: true });
+    await confinedMkdir(this.stateWriteRoot, safeJoin(this.openloreRoot, OPENLORE_OUTPUTS_SUBDIR), { recursive: true });
+    await confinedMkdir(this.stateWriteRoot, safeJoin(this.openloreRoot, OPENLORE_LOGS_SUBDIR), { recursive: true });
 
     logger.success('Initialized OpenSpec directory structure');
   }
@@ -132,12 +188,14 @@ export class OpenSpecWriter {
    */
   async writeSpecs(
     specs: GeneratedSpec[],
-    survey: ProjectSurveyResult
+    survey: ProjectSurveyResult,
+    metadataSpecs: GeneratedSpec[] = specs,
   ): Promise<GenerationReport> {
     const report: GenerationReport = {
       timestamp: new Date().toISOString(),
       openspecVersion: await this.detectOpenSpecVersion(),
-      openloreVersion: this.options.version,
+      openloreVersion: OPENLORE_PACKAGE_VERSION,
+      configSchemaVersion: this.options.version,
       filesWritten: [],
       filesSkipped: [],
       filesBackedUp: [],
@@ -155,36 +213,68 @@ export class OpenSpecWriter {
     // Remove stale domain directories when --force is used
     if (this.options.cleanBeforeWrite) {
       const incomingDomains = new Set(
-        specs.filter(s => s.type === 'domain').map(s => normalizeDomainName(s.domain))
+        specs
+          .filter(s => s.type === 'domain' || s.type === 'api')
+          .map(s => normalizeDomainName(s.domain))
       );
-      const specsDir = join(this.openspecRoot, OPENSPEC_SPECS_SUBDIR);
+      const specsDir = safeJoin(this.openspecRoot, OPENSPEC_SPECS_SUBDIR);
+      let entries: Dirent[];
       try {
-        const entries = await readdir(specsDir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          if (incomingDomains.has(entry.name)) continue;
-          const domainDir = join(specsDir, entry.name);
-          // Backup before removing
-          if (this.options.createBackups) {
-            const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-            const backupDir = join(this.openloreRoot, 'backups', timestamp, OPENSPEC_SPECS_SUBDIR, entry.name);
-            await mkdir(backupDir, { recursive: true });
-            const domainEntries = await readdir(domainDir);
-            for (const f of domainEntries) {
-              await copyFile(join(domainDir, f), join(backupDir, f));
-            }
-          }
-          await rm(domainDir, { recursive: true, force: true });
-          report.domainsRemoved.push(entry.name);
-          logger.warning(`Removed stale domain: ${entry.name}`);
+        entries = await readdir(specsDir, { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') entries = [];
+        else throw error;
+      }
+      const staleDomains = entries
+        .filter(entry =>
+          entry.isDirectory() &&
+          !RESERVED_SPEC_DIRECTORIES.has(entry.name) &&
+          !incomingDomains.has(entry.name)
+        )
+        .map(entry => ({
+          name: entry.name,
+          domainDir: safeJoin(
+            this.openspecRoot,
+            join(OPENSPEC_SPECS_SUBDIR, entry.name),
+          ),
+        }));
+
+      // Complete every recursive backup before the first removal. If any backup
+      // fails, no stale source directory has been deleted.
+      if (this.options.createBackups && staleDomains.length > 0) {
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        for (const stale of staleDomains) {
+          const backupDir = safeJoin(
+            this.openloreRoot,
+            join(OPENLORE_BACKUPS_SUBDIR, timestamp, OPENSPEC_SPECS_SUBDIR, stale.name),
+          );
+          await confinedCopyTree(this.stateWriteRoot, stale.domainDir, backupDir);
+          report.filesBackedUp.push(toRepositoryPath(relative(this.rootPath, backupDir)));
         }
-      } catch {
-        // specsDir doesn't exist yet — nothing to clean
+      }
+
+      for (const stale of staleDomains) {
+        await confinedRm(this.specWriteRoot, stale.domainDir, { recursive: true, force: true });
+        report.domainsRemoved.push(stale.name);
+        logger.warning(`Removed stale domain: ${stale.name}`);
       }
     }
 
     // Write each spec
     for (const spec of specs) {
+      if (this.options.validateBeforeWrite) {
+        const validation = validateFullSpec(spec.content);
+        for (const error of validation.errors) {
+          report.validationErrors.push(`${spec.path}: ${error}`);
+        }
+        for (const warning of validation.warnings) {
+          report.warnings.push(`${spec.path}: ${warning}`);
+        }
+        if (!validation.valid) {
+          logger.warning(`Validation errors for ${spec.path}: ${validation.errors.join(', ')}`);
+        }
+      }
+
       const result = await this.writeSpec(spec);
 
       if (result.success) {
@@ -197,6 +287,7 @@ export class OpenSpecWriter {
             break;
           case 'merged':
             report.filesMerged.push(result.path);
+            if (result.backupPath) report.filesBackedUp.push(result.backupPath);
             break;
           case 'backed_up':
             if (result.backupPath) {
@@ -213,7 +304,7 @@ export class OpenSpecWriter {
     // Update config.yaml
     if (this.options.updateConfig) {
       try {
-        await this.updateConfig(specs, survey);
+        await this.updateConfig(metadataSpecs, survey);
         report.configUpdated = true;
       } catch (error) {
         report.warnings.push(`Failed to update config.yaml: ${(error as Error).message}`);
@@ -236,8 +327,28 @@ export class OpenSpecWriter {
    * Write a single spec file
    */
   private async writeSpec(spec: GeneratedSpec): Promise<WriteResult> {
-    const fullPath = join(this.rootPath, spec.path);
     const relativePath = spec.path;
+
+    // Confine every spec write to the project root through the shared, symlink-aware
+    // guard — the same one every other untrusted-path surface routes through
+    // (mcp-security: Symlink-Aware Path Confinement / Write Confinement). `spec.path`'s
+    // domain segment derives from the Stage-3 LLM `domain` field over untrusted repo
+    // content, so a traversal value must never escape the root (GHSA-5j8x-q7q6-58j5).
+    // Fail closed for this one spec and let the rest proceed.
+    let fullPath: string;
+    try {
+      const prefix = `${OPENSPEC_DIR}/`;
+      if (!spec.path.startsWith(prefix)) throw new Error(`Spec path must start with ${prefix}`);
+      fullPath = safeJoin(this.openspecRoot, spec.path.slice(prefix.length));
+    } catch (error) {
+      logger.warning(`Refusing to write spec outside project root: ${relativePath}`);
+      return {
+        path: relativePath,
+        action: 'written',
+        success: false,
+        error: (error as Error).message,
+      };
+    }
 
     try {
       // Check if file exists
@@ -250,39 +361,24 @@ export class OpenSpecWriter {
             return { path: relativePath, action: 'skipped', success: true };
 
           case 'merge':
-            return await this.mergeSpec(spec, fullPath);
+            return await this.mergeSpec(spec, fullPath, relativePath);
 
           case 'replace':
           default:
             // Backup if enabled
             if (this.options.createBackups) {
               const backupPath = await this.backupFile(fullPath, relativePath);
-              // Validate before write
-              if (this.options.validateBeforeWrite) {
-                const validation = validateFullSpec(spec.content);
-                if (!validation.valid) {
-                  logger.warning(`Validation warnings for ${relativePath}: ${validation.errors.join(', ')}`);
-                }
-              }
               await this.ensureDir(fullPath);
-              await writeFile(fullPath, spec.content, 'utf-8');
+              await confinedWriteFile(this.specWriteRoot, fullPath, spec.content);
               logger.success(`Wrote ${relativePath} (backed up existing)`);
               return { path: relativePath, action: 'backed_up', success: true, backupPath };
             }
         }
       }
 
-      // Validate before write
-      if (this.options.validateBeforeWrite) {
-        const validation = validateFullSpec(spec.content);
-        if (!validation.valid) {
-          logger.warning(`Validation warnings for ${relativePath}: ${validation.errors.join(', ')}`);
-        }
-      }
-
       // Write new file
       await this.ensureDir(fullPath);
-      await writeFile(fullPath, spec.content, 'utf-8');
+      await confinedWriteFile(this.specWriteRoot, fullPath, spec.content);
       logger.success(`Wrote ${relativePath}`);
       return { path: relativePath, action: 'written', success: true };
     } catch (error) {
@@ -298,28 +394,53 @@ export class OpenSpecWriter {
   /**
    * Merge spec with existing content
    */
-  private async mergeSpec(spec: GeneratedSpec, fullPath: string): Promise<WriteResult> {
-    const relativePath = relative(this.rootPath, fullPath);
-
+  private async mergeSpec(spec: GeneratedSpec, fullPath: string, relativePath: string): Promise<WriteResult> {
     try {
       const existingContent = await readFile(fullPath, 'utf-8');
+      const backupPath = this.options.createBackups
+        ? await this.backupFile(fullPath, relativePath)
+        : undefined;
+      const generatedBlock = [
+        GENERATED_SECTION_START,
+        GENERATED_SECTION_HEADING,
+        '',
+        this.escapeGeneratedBoundaryTokens(this.extractGeneratedSection(spec.content)),
+        '',
+        GENERATED_SECTION_END,
+      ].join('\n');
 
-      // Check if already has generated section
-      const generatedMarker = '## Generated Analysis';
-      const markerIndex = existingContent.indexOf(generatedMarker);
+      // Replace only a complete writer-owned pair. Unpaired legacy content is
+      // ambiguous, so preserve it wholesale and append the first bounded block.
+      const markerIndex = existingContent.indexOf(GENERATED_SECTION_START);
       if (markerIndex !== -1) {
-        // Replace everything from the first marker onward
-        const humanContent = existingContent.slice(0, markerIndex).trimEnd();
-        const mergedContent = `${humanContent}\n\n${generatedMarker}\n\n${this.extractGeneratedSection(spec.content)}`;
-        await writeFile(fullPath, mergedContent, 'utf-8');
+        const endIndex = existingContent.indexOf(
+          GENERATED_SECTION_END,
+          markerIndex + GENERATED_SECTION_START.length,
+        );
+        if (endIndex !== -1) {
+          const humanContent = existingContent.slice(0, markerIndex).trimEnd();
+          const trailingHumanContent = existingContent
+            .slice(endIndex + GENERATED_SECTION_END.length)
+            .trim();
+          const mergedContent = [humanContent, generatedBlock, trailingHumanContent]
+            .filter(Boolean)
+            .join('\n\n');
+          await confinedWriteFile(this.specWriteRoot, fullPath, mergedContent);
+        } else {
+          const preserved = this.escapeGeneratedBoundaryTokens(existingContent).trimEnd();
+          await confinedWriteFile(this.specWriteRoot, fullPath, `${preserved}\n\n${generatedBlock}`);
+          logger.warning(`Preserved unbounded legacy generated content while migrating ${relativePath}`);
+        }
       } else {
-        // Append generated section
-        const mergedContent = `${existingContent.trimEnd()}\n\n${generatedMarker}\n\n${this.extractGeneratedSection(spec.content)}`;
-        await writeFile(fullPath, mergedContent, 'utf-8');
+        // A heading-only block is the legacy format. It has no trustworthy end,
+        // so preserve the entire file and append a deterministic paired block.
+        const preserved = this.escapeGeneratedBoundaryTokens(existingContent).trimEnd();
+        const mergedContent = `${preserved}\n\n${generatedBlock}`;
+        await confinedWriteFile(this.specWriteRoot, fullPath, mergedContent);
       }
 
       logger.success(`Merged ${relativePath}`);
-      return { path: relativePath, action: 'merged', success: true };
+      return { path: relativePath, action: 'merged', success: true, backupPath };
     } catch (error) {
       return {
         path: relativePath,
@@ -352,18 +473,34 @@ export class OpenSpecWriter {
   }
 
   /**
+   * Boundary tokens can appear in LLM output or human documentation. Store those
+   * occurrences as visible Markdown text so only writer-authored tokens delimit a
+   * replaceable block.
+   */
+  private escapeGeneratedBoundaryTokens(content: string): string {
+    return content
+      .replaceAll(GENERATED_SECTION_START, ESCAPED_GENERATED_SECTION_START)
+      .replaceAll(GENERATED_SECTION_END, ESCAPED_GENERATED_SECTION_END);
+  }
+
+  /**
    * Backup an existing file
    */
   private async backupFile(fullPath: string, relativePath: string): Promise<string> {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupDir = join(this.openloreRoot, 'backups', timestamp);
-    const backupPath = join(backupDir, relativePath);
+    const backupPath = safeJoin(
+      this.openloreRoot,
+      join(OPENLORE_BACKUPS_SUBDIR, timestamp, relativePath),
+    );
 
-    await mkdir(dirname(backupPath), { recursive: true });
-    await copyFile(fullPath, backupPath);
+    await confinedMkdir(this.stateWriteRoot, dirname(backupPath), { recursive: true });
+    await confinedCopyFile(this.stateWriteRoot, fullPath, backupPath);
 
+    // SERVED, so POSIX on every host (#458). `filesWritten`/`filesMerged` in the same report come
+    // from `spec.path`, which is always POSIX — a native `filesBackedUp` made one report carry two
+    // separator conventions at once, and only on Windows.
     logger.discovery(`Backed up ${relativePath} to ${relative(this.rootPath, backupPath)}`);
-    return relative(this.rootPath, backupPath);
+    return toRepositoryPath(relative(this.rootPath, backupPath));
   }
 
   /**
@@ -383,6 +520,8 @@ export class OpenSpecWriter {
 
     const detectedContext = buildDetectedContext(survey);
 
+    // Reject a repo-controlled config symlink before the config manager reads or writes it.
+    safeJoin(this.openspecRoot, OPENSPEC_CONFIG_FILENAME);
     await this.configManager.updateWithOpenLoreMetadata(metadata, detectedContext, {
       preserveUserContext: true,
       appendDetectedInfo: true,
@@ -394,15 +533,7 @@ export class OpenSpecWriter {
    * Detect OpenSpec version if installed
    */
   private async detectOpenSpecVersion(): Promise<string> {
-    try {
-      // Try to read from package.json or openspec cli
-      const packageJsonPath = join(this.rootPath, 'node_modules', 'openspec', 'package.json');
-      const content = await readFile(packageJsonPath, 'utf-8');
-      const pkg = JSON.parse(content);
-      return pkg.version || 'unknown';
-    } catch {
-      return 'unknown';
-    }
+    return detectOpenSpecPackageVersion(this.rootPath);
   }
 
   /**
@@ -434,9 +565,12 @@ export class OpenSpecWriter {
    * Save generation report to .openlore/outputs/
    */
   private async saveReport(report: GenerationReport): Promise<void> {
-    const reportPath = join(this.openloreRoot, 'outputs', ARTIFACT_GENERATION_REPORT);
-    await mkdir(dirname(reportPath), { recursive: true });
-    await writeFile(reportPath, JSON.stringify(report, null, 2), 'utf-8');
+    const reportPath = safeJoin(
+      this.openloreRoot,
+      join(OPENLORE_OUTPUTS_SUBDIR, ARTIFACT_GENERATION_REPORT),
+    );
+    await confinedMkdir(this.stateWriteRoot, dirname(reportPath), { recursive: true });
+    await confinedWriteFile(this.stateWriteRoot, reportPath, JSON.stringify(report, null, 2));
     logger.discovery(`Saved generation report to ${relative(this.rootPath, reportPath)}`);
   }
 
@@ -486,7 +620,7 @@ export class OpenSpecWriter {
    * Ensure directory exists for file
    */
   private async ensureDir(filePath: string): Promise<void> {
-    await mkdir(dirname(filePath), { recursive: true });
+    await confinedMkdir(this.specWriteRoot, dirname(filePath), { recursive: true });
   }
 
   /**

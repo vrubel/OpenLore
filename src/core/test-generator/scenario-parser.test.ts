@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { parseScenarios, toKebabCase } from './scenario-parser.js';
+import { hasSpecFiles, parseScenarios, toKebabCase } from './scenario-parser.js';
 
 // ============================================================================
 // FIXTURE SPEC
@@ -90,6 +90,24 @@ describe('parseScenarios', () => {
     expect(result).toEqual([]);
   });
 
+  it('reads scenarios from the configured openspecPath, not a fixed openspec/', async () => {
+    const specDir = join(tmpDir, 'docs', 'specs', 'auth');
+    await mkdir(specDir, { recursive: true });
+    await writeFile(join(specDir, 'spec.md'), AUTH_SPEC);
+    await mkdir(join(tmpDir, '.openlore'), { recursive: true });
+    await writeFile(join(tmpDir, '.openlore', 'config.json'), JSON.stringify({
+      version: '1.0.0', projectType: 'unknown', openspecPath: 'docs',
+      analysis: { maxFiles: 1000, includePatterns: [], excludePatterns: [] },
+      generation: { model: 'x', domains: 'auto' },
+      createdAt: new Date().toISOString(), lastRun: null,
+    }));
+
+    const result = await parseScenarios({ rootPath: tmpDir });
+    expect(result).toHaveLength(3);
+    expect(result[0].specFile).toBe('docs/specs/auth/spec.md');
+    expect(await hasSpecFiles(tmpDir)).toBe(true);
+  });
+
   it('parses all complete scenarios from a spec file', async () => {
     await createFixture(tmpDir, { auth: AUTH_SPEC });
 
@@ -97,6 +115,17 @@ describe('parseScenarios', () => {
 
     // IncompleteNoThen should be skipped
     expect(result).toHaveLength(3);
+  });
+
+  it('counts a scenario with WHEN and THEN and no GIVEN (GIVEN is optional in OpenSpec)', async () => {
+    // Was 0 scenarios: the parser required all of GIVEN, WHEN and THEN, so a spec whose one
+    // scenario had no GIVEN line gave `totalScenarios: 0` from get_test_coverage.
+    await createFixture(tmpDir, { overview: '# Overview\n\n## Requirements\n\n### Requirement: Grounded\n\nThe system SHALL be grounded.\n\n#### Scenario: Grounded in analysis\n\n- **WHEN** a capability serves context\n- **THEN** the answer is computed locally\n- **AND** no LLM is called\n' });
+
+    const result = await parseScenarios({ rootPath: tmpDir });
+
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({ scenarioName: 'Grounded in analysis', given: [], when: ['a capability serves context'], then: ['the answer is computed locally'] });
   });
 
   it('extracts correct G/W/T for a scenario', async () => {

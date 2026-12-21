@@ -1,6 +1,12 @@
-import { validateDirectory, readCachedContext } from './utils.js';
+import { isModuleCaller } from '../../analyzer/call-graph-types.js';
+import { validateDirectory, readCachedContext, diagnoseIndexUnservable } from './utils.js';
 import type { SerializedCallGraph, FunctionNode, CallEdge } from '../../analyzer/call-graph.js';
 import { volatilityLevel } from '../../provenance/change-coupling.js';
+import { computeComplexityTrends, decliningHealthFindings } from './complexity-trend.js';
+import { classifyFindings, effectivePolicy } from './enforcement-policy.js';
+import { readOpenLoreConfig } from '../config-manager.js';
+import { isDeclarationEdgeKind } from '../../analyzer/projected-language.js';
+import { isCodeNode } from './code-node.js';
 
 const HUB_MIN_FAN_IN = 5;
 const GOD_MIN_FAN_OUT = 8;
@@ -82,7 +88,7 @@ function computeUntestedHotspots(nodes: FunctionNode[], edges: CallEdge[], topN:
   // 1-hop transitive: testNode → Y → X
   for (const e of edges) { if (testedIds.has(e.callerId)) testedIds.add(e.calleeId); }
   return nodes
-    .filter(n => !n.isTest && !n.isExternal && !testedIds.has(n.id))
+    .filter(n => !n.isTest && !n.isExternal && !isModuleCaller(n) && !testedIds.has(n.id))
     .map(n => ({ id: n.id, name: n.name, file: n.filePath, degree: (n.fanIn ?? 0) + (n.fanOut ?? 0) }))
     .filter(e => e.degree >= UNTESTED_MIN_DEGREE)
     .sort((a, b) => b.degree - a.degree)
@@ -92,17 +98,25 @@ function computeUntestedHotspots(nodes: FunctionNode[], edges: CallEdge[], topN:
 export async function handleGetHealthMap(input: GetHealthMapInput): Promise<unknown> {
   const absDir = await validateDirectory(input.directory);
   const ctx = await readCachedContext(absDir);
-  if (!ctx) return { error: 'No analysis found. Run analyze_codebase first.' };
+  if (!ctx) return await diagnoseIndexUnservable(absDir);
   if (!ctx.callGraph) return { error: 'Call graph not available. Re-run analyze_codebase.' };
 
   const limit = Math.max(1, Math.min(input.limit ?? DEFAULT_LIMIT, 50));
   const cg = ctx.callGraph as SerializedCallGraph;
-  const codeNodes = cg.nodes.filter(n => !n.isExternal && !n.isTest);
+  // A projected declaration is not code whose health can decline, so it is no more a hub,
+  // orchestrator or chokepoint here than it is in the graph's own rankings — `isCodeNode` is
+  // that same predicate. An OpenAPI schema referenced by every operation otherwise lands as the
+  // repository's top bridge node and pushes the real chokepoint down the list.
+  const codeNodes = cg.nodes.filter(n => isCodeNode(n) && !n.isTest);
   // Structural-health signals are measured on the directly-resolved graph: synthesized
   // dynamic-dispatch edges are heuristic shortcuts that can manufacture false betweenness
   // chokepoints and mask untested hotspots, so they are excluded from centrality/coverage
   // here. (Reachability, impact, and dead-code traverse them by default elsewhere.)
-  const directEdges = cg.edges.filter(e => e.confidence !== 'synthesized');
+  // A declaration edge is not a call either: it carries no control flow, so it can shift no
+  // function's betweenness.
+  const directEdges = cg.edges.filter(
+    e => e.confidence !== 'synthesized' && !isDeclarationEdgeKind(e.kind),
+  );
 
   // --- Hubs (high fan-in) ---
   const hubNodes = codeNodes
@@ -136,14 +150,31 @@ export async function handleGetHealthMap(input: GetHealthMapInput): Promise<unkn
   const volatileFileList = allVolatileFiles.slice(0, limit);
   const volatileFileSet = new Set(allVolatileFiles.map(v => v.file));
 
+  // --- Complexity trend of high-complexity functions in churned files (add-complexity-trend-signal) ---
+  // Needs churn to pick hotspots; without it the trend is withheld, not reported as flat.
+  const trend = volatileFileSet.size > 0
+    ? await computeComplexityTrends(absDir, codeNodes, volatileFileSet, limit)
+    : undefined;
+  const trendFindings = trend ? decliningHealthFindings(trend) : [];
+  const trendGate = trendFindings.length
+    ? classifyFindings(trendFindings, effectivePolicy(await readOpenLoreConfig(absDir)))
+    : undefined;
+
   // --- Bridge nodes (sampled betweenness centrality on the call graph) ---
-  const { entries: bridgeNodes, sourcesUsed: betweennessSourceCount } = computeBridgeNodes(codeNodes, directEdges, limit);
+  // Compute the FULL ranking, then slice for display — the same shape the volatility
+  // block above uses, and for the same reason: `summary.bridgeCount` sits beside the
+  // genuinely uncapped hubCount/godFunctionCount, so counting a display-capped list
+  // there reports `limit` (10) for a repo that has hundreds.
+  const { entries: allBridgeNodes, sourcesUsed: betweennessSourceCount } =
+    computeBridgeNodes(codeNodes, directEdges, Number.POSITIVE_INFINITY);
+  const bridgeCount = allBridgeNodes.filter(b => b.betweenness >= BRIDGE_MIN_BETWEENNESS).length;
+  const bridgeNodes = allBridgeNodes.slice(0, limit);
   const bridgeNodeIds = new Set(bridgeNodes.map(b => b.id));
-  const bridgeCount = bridgeNodes.filter(b => b.betweenness >= BRIDGE_MIN_BETWEENNESS).length;
   const bridgeMap = new Map(bridgeNodes.map(b => [b.id, b]));
 
   // --- Untested hotspots (high-degree nodes not directly called by any test) ---
-  const untestedHotspots = computeUntestedHotspots(cg.nodes, directEdges, limit);
+  const allUntestedHotspots = computeUntestedHotspots(cg.nodes, directEdges, Number.POSITIVE_INFINITY);
+  const untestedHotspots = allUntestedHotspots.slice(0, limit);
   const untestedHotspotIds = new Set(untestedHotspots.map(u => u.id));
   const untestedMap = new Map(untestedHotspots.map(u => [u.id, u]));
 
@@ -194,11 +225,29 @@ export async function handleGetHealthMap(input: GetHealthMapInput): Promise<unkn
       layerViolationCount: violations.length,
       volatileFileCount: allVolatileFiles.length,
       bridgeCount,
-      untestedHotspotCount: untestedHotspots.length,
+      untestedHotspotCount: allUntestedHotspots.length,
+      decliningHealthCount: trendFindings.length,
       betweennessApprox: codeNodes.length > MAX_BETWEENNESS_SOURCES,
       betweennessSourceCount,
     },
+    // Index integrity verdict (change: add-index-integrity-attestation). Present only
+    // when the on-disk index did not reconcile against its build-time attestation — a
+    // `degraded` (materially smaller than built) or `mismatched` (different schema)
+    // index makes every structural-health signal above suspect, so the health surface
+    // discloses it loudly rather than presenting the metrics as complete. Healthy /
+    // unverifiable indexes omit the field.
+    ...(ctx.integrity && ctx.integrity.verdict !== 'healthy'
+      ? { indexIntegrity: { verdict: ctx.integrity.verdict, detail: ctx.integrity.detail } }
+      : {}),
     topRisks,
+    complexityTrend: trend
+      ? {
+          hotspots: trend.hotspots,
+          ...(trend.notSampled ? { notSampled: trend.notSampled } : {}),
+          ...(trendGate ? { findings: trendGate.classified, gated: trendGate.gated } : {}),
+          caveats: trend.caveats,
+        }
+      : { withheld: 'No change-coupling (churn) data in the index, so hotspots for a complexity trend cannot be chosen. Run openlore analyze in a git repository.' },
     hotspots: {
       hubs: hubNodes.slice(0, Math.min(limit, 5)).map(n => ({
         name: n.name,

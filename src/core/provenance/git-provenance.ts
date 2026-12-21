@@ -12,18 +12,18 @@
  * `authored_by` / `changed_in_pr` graph edges.
  */
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { logger } from '../../utils/logger.js';
-import { isGitRepository } from '../drift/git-diff.js';
+import { isGitRepository, getRepoPrefix, reframeRepoPath } from '../drift/git-diff.js';
+import { gitPathArgs } from '../../utils/git-args.js';
+import { execFileGit as execFileAsync } from '../../utils/git-exec.js';
 
-const execFileAsync = promisify(execFile);
 
 // Bounds (documented caps — never import unbounded history; never bloat the graph).
 export const PROVENANCE_MAX_COMMITS = 1000; // history depth scanned per pass
 export const PROVENANCE_TOP_AUTHORS = 5;    // recent distinct authors kept per file
 export const PROVENANCE_MAX_PRS = 5;        // distinct PRs kept per file
 const GH_PR_LIMIT = 200;                    // single bounded `gh pr list` enrichment
+const GH_TIMEOUT_MS = 10_000;               // hard cap so a stalled `gh` can never block analyze
 
 const RS = '\x1e'; // record separator between commits
 const FS = '\x1f'; // field separator within a commit header
@@ -86,7 +86,7 @@ async function gitLog(rootPath: string, extraArgs: string[], maxCommits: number)
   try {
     ({ stdout } = await execFileAsync(
       'git',
-      ['log', `--max-count=${maxCommits}`, `--format=${format}`, '--name-only', ...extraArgs],
+      gitPathArgs('log', `--max-count=${maxCommits}`, `--format=${format}`, '--name-only', ...extraArgs),
       { cwd: rootPath, maxBuffer: 64 * 1024 * 1024 },
     ));
   } catch {
@@ -126,6 +126,10 @@ export async function extractProvenance(
   const topAuthors = opts.topAuthors ?? PROVENANCE_TOP_AUTHORS;
   const maxPrs = opts.maxPrs ?? PROVENANCE_MAX_PRS;
   const wanted = new Set(files);
+  // Below the repository root, git log emits repo-root-relative paths while `files`
+  // (and the analyzer's node paths) are analyzed-root-relative; re-frame each git path
+  // to the analyzed root before matching. Empty prefix (the root) is the identity.
+  const prefix = (await getRepoPrefix(rootPath)) ?? '';
 
   // Pass A — authorship + squash PRs (real authors, no merge commits).
   const authorCommits = await gitLog(rootPath, ['--no-merges'], maxCommits);
@@ -149,8 +153,9 @@ export async function extractProvenance(
   // git log is newest-first; the first commit touching a file is its last-touch.
   for (const c of authorCommits) {
     const pr = parsePrNumber(c.subject);
-    for (const f of c.files) {
-      if (!wanted.has(f)) continue;
+    for (const rawF of c.files) {
+      const f = reframeRepoPath(rawF, prefix);
+      if (f === null || !wanted.has(f)) continue;
       const a = acc(f);
       if (!a.lastAuthor) {
         a.lastAuthor = c.author; a.lastDate = c.date; a.lastCommit = c.sha; a.lastSubject = c.subject;
@@ -167,8 +172,9 @@ export async function extractProvenance(
   for (const c of mergeCommits) {
     const pr = parsePrNumber(c.subject);
     if (pr === undefined) continue;
-    for (const f of c.files) {
-      if (!wanted.has(f)) continue;
+    for (const rawF of c.files) {
+      const f = reframeRepoPath(rawF, prefix);
+      if (f === null || !wanted.has(f)) continue;
       const a = acc(f);
       if (!a.prSeen.has(pr) && a.prNumbers.length < maxPrs) { a.prSeen.add(pr); a.prNumbers.push(pr); }
     }
@@ -211,11 +217,15 @@ export async function enrichWithGh(
   rootPath: string,
 ): Promise<Map<number, { title: string; state: string }>> {
   const out = new Map<number, { title: string; state: string }>();
+  // A non-git directory can have no GitHub remote — short-circuit before spawning
+  // `gh` at all. This keeps the graceful-degradation path instant and deterministic
+  // (a stray `gh` subprocess in a remote-less dir can otherwise stall on the network).
+  if (!(await isGitRepository(rootPath))) return out;
   try {
     const { stdout } = await execFileAsync(
       'gh',
       ['pr', 'list', '--state', 'all', '--limit', String(GH_PR_LIMIT), '--json', 'number,title,state'],
-      { cwd: rootPath, maxBuffer: 16 * 1024 * 1024 },
+      { cwd: rootPath, maxBuffer: 16 * 1024 * 1024, timeout: GH_TIMEOUT_MS },
     );
     const prs = JSON.parse(stdout) as Array<{ number: number; title: string; state: string }>;
     for (const p of prs) out.set(p.number, { title: p.title, state: (p.state ?? '').toLowerCase() });

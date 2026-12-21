@@ -7,11 +7,22 @@
  * Enables refactoring workflows: dead code detection, naming normalization.
  */
 
-import { writeFile, readFile } from 'node:fs/promises';
-import { SIMILARITY_CONTAINMENT_SCORE, SIMILARITY_TOKEN_OVERLAP_WEIGHT, HEURISTIC_MATCH_MIN_SCORE, MAX_HEURISTIC_MATCHES_PER_OP, OPENLORE_ANALYSIS_SUBDIR, OPENSPEC_DIR, ARTIFACT_MAPPING } from '../../constants.js';
+import { readFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import {
+  SIMILARITY_CONTAINMENT_SCORE,
+  SIMILARITY_TOKEN_OVERLAP_WEIGHT,
+  HEURISTIC_MATCH_MIN_SCORE,
+  MAX_HEURISTIC_MATCHES_PER_OP,
+  OPENLORE_ANALYSIS_SUBDIR,
+  OPENSPEC_DIR,
+  ARTIFACT_MAPPING,
+} from '../../constants.js';
 import type { PipelineResult } from './spec-pipeline.js';
 import type { DependencyGraphResult } from '../analyzer/dependency-graph.js';
 import type { SearchResult } from '../analyzer/vector-index.js';
+import { confinedMkdir, confinedWriteFile } from '../../utils/path-confinement.js';
 import { openloreReadTarget, openloreWriteTarget } from '../services/write-target.js';
 
 // ============================================================================
@@ -35,7 +46,12 @@ export interface RequirementMapping {
 }
 
 export interface MappingArtifact {
+  version?: 2;
   generatedAt: string;
+  /** Fingerprint of the exported-symbol inventory the mappings were built from. */
+  sourceAnalysisFingerprint?: string;
+  /** Present when this artifact describes selected domains rather than global coverage. */
+  scope?: { domains: string[] };
   mappings: RequirementMapping[];
   orphanFunctions: FunctionRef[];
   stats: {
@@ -44,6 +60,15 @@ export interface MappingArtifact {
     totalExportedFunctions: number;
     orphanCount: number;
   };
+}
+
+/** Stable provenance key shared by mapping generation and coverage readers. */
+export function mappingSourceFingerprint(depGraph: DependencyGraphResult): string {
+  const exports = depGraph.nodes.flatMap(node => node.exports
+    .filter(exp => !exp.isType)
+    .map(exp => `${node.file.path}\u0000${exp.name}\u0000${exp.kind}\u0000${exp.line}`))
+    .sort();
+  return createHash('sha256').update(exports.join('\n')).digest('hex');
 }
 
 // ============================================================================
@@ -101,18 +126,19 @@ export type SemanticSearchFn = (query: string, limit: number) => Promise<SearchR
 const SEMANTIC_MAX_DISTANCE = 0.35;
 
 export class MappingGenerator {
-  private rootPath: string;
   private openspecPath: string;
   private semanticSearch?: SemanticSearchFn;
+  private artifactRootPath: string;
 
   constructor(
     rootPath: string,
     openspecPath = OPENSPEC_DIR,
-    semanticSearch?: SemanticSearchFn
+    semanticSearch?: SemanticSearchFn,
+    artifactRootPath = rootPath,
   ) {
-    this.rootPath = rootPath;
     this.openspecPath = openspecPath;
     this.semanticSearch = semanticSearch;
+    this.artifactRootPath = artifactRootPath;
   }
 
   /** Semantic lookup: returns FunctionRefs matched by vector similarity */
@@ -143,7 +169,8 @@ export class MappingGenerator {
 
   async generate(
     pipeline: PipelineResult,
-    depGraph: DependencyGraphResult
+    depGraph: DependencyGraphResult,
+    scopeDomains?: string[],
   ): Promise<MappingArtifact> {
     // Build export index: name → list of FunctionRef (multiple files can export same name)
     const exportIndex = new Map<string, FunctionRef[]>();
@@ -290,7 +317,12 @@ export class MappingGenerator {
     }
 
     const artifact: MappingArtifact = {
+      version: 2,
       generatedAt: new Date().toISOString(),
+      sourceAnalysisFingerprint: mappingSourceFingerprint(depGraph),
+      ...(scopeDomains && scopeDomains.length > 0
+        ? { scope: { domains: [...new Set(scopeDomains.map(domain => domain.toLowerCase()))].sort() } }
+        : {}),
       mappings,
       orphanFunctions,
       stats: {
@@ -306,8 +338,9 @@ export class MappingGenerator {
   }
 
   private async write(artifact: MappingArtifact): Promise<void> {
-    const outPath = openloreWriteTarget(this.rootPath, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_MAPPING);
-    await writeFile(outPath, JSON.stringify(artifact, null, 2), 'utf-8');
+    const outPath = openloreWriteTarget(this.artifactRootPath, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_MAPPING);
+    await confinedMkdir(this.artifactRootPath, dirname(outPath), { recursive: true });
+    await confinedWriteFile(this.artifactRootPath, outPath, JSON.stringify(artifact, null, 2));
   }
 
   /** Load an existing mapping artifact */

@@ -61,6 +61,11 @@ export function scipLanguageName(openloreLanguage: string): string {
       return 'CPP';
     case 'C#':
       return 'CSharp';
+    // A `.proto` file's RPCs and messages (change: add-contract-graph-projection).
+    case 'Protobuf':
+      return 'Protobuf';
+    case 'GraphQL':
+      return 'GraphQL';
     default:
       // 'unknown' and anything SCIP lacks an enum value for.
       return '';
@@ -103,9 +108,15 @@ function opensParamGroup(sig: string, open: number, name: string): boolean {
   let m = j;
   while (m >= 0 && !/[\w\s()]/.test(sig[m])) m--;
   if (m < j && sig.slice(m + 1, j + 1) === name) return true; // operator method: +(x)
-  // Punctuation-led (`= (`, `: (`): accept only an assigned lambda `(...) =>`.
+  // Punctuation-led (`= (`, `: (`): an assigned lambda. The arrow used to be the only way to tell
+  // one from a call inside a captured body — but an arrow's expression body is no longer stored at
+  // all, so the group may now be the last thing in the signature or carry only a return
+  // annotation. Requiring the arrow dropped the parameters of every arrow from its stable id,
+  // which is what tells two overloads apart.
   const close = matchingClose(sig, open);
-  return close !== -1 && /^\s*=>/.test(sig.slice(close + 1));
+  if (close === -1) return false;
+  const rest = sig.slice(close + 1).trim();
+  return rest.startsWith('=>') || rest.length === 0 || rest.startsWith(':');
 }
 
 /**
@@ -148,12 +159,19 @@ function parameterGroupStart(sig: string, language?: string, name?: string): num
 }
 
 /**
- * Best-effort parameter count from a node's declaration `signature`. Counts
- * top-level comma-separated parameters inside the parameter group.
- * Returns `undefined` when no signature is available (the analyzer does not
- * persist arity directly — TODO(spec-04-followup): arity in analyzer).
+ * Parameter count for a definition moniker. Prefer the analyzer's live-AST facts;
+ * retain signature parsing for legacy/imported graphs that predate those facts.
+ * A collapsed overload has no single truthful arity and therefore stays unknown.
  */
 export function arityOf(node: FunctionNode): number | undefined {
+  if (node.callArity?.overloaded) return undefined;
+  if (node.callArity) {
+    // SCIP disambiguates the declaration, so retain source-level receiver/rest
+    // parameters even though invocation bounds intentionally exclude them.
+    return node.callArity.total
+      + node.callArity.implicitReceiverCount
+      + (node.callArity.variadicParameterCount ?? (node.callArity.variadic ? 1 : 0));
+  }
   const sig = node.signature;
   if (!sig) return undefined;
   const open = parameterGroupStart(sig, node.language, node.name);

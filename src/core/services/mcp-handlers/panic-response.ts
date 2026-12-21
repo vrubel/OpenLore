@@ -9,7 +9,12 @@
  * Hook consumer: `openlore panic-check` reads this file before every agent tool call.
  */
 
-import { writeFileSync, renameSync, readFileSync, existsSync, openSync, closeSync, unlinkSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, closeSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { OPENLORE_DIR } from '../../../constants.js';
+import {
+  confinedAtomicWriteFileSync, confinedOpenSync, confinedUnlinkSync, safeJoin,
+} from '../../../utils/path-confinement.js';
 import {
   PANIC_UP_THRESHOLD,
   PANIC_DOWN_THRESHOLD,
@@ -17,6 +22,8 @@ import {
   SEVERITY_MAP,
   PANIC_SESSION_EXPIRY_MS,
   PANIC_SCORE_MAX,
+  PANIC_DECAY_PER_MIN,
+  PANIC_RECOVERY_TOOLS,
 } from './panic-constants.js';
 import { openloreReadTarget, openloreWriteTarget, tryOpenloreWriteTarget } from '../write-target.js';
 
@@ -84,6 +91,69 @@ export function applyPanicHysteresis(current: PanicLevel, score: number, staleDe
   // Panic ceiling: stale depth floors minimum level
   const minLevel: PanicLevel = staleDepth >= 3 ? 2 : staleDepth >= 2 ? 1 : 0;
   return Math.max(level, minLevel) as PanicLevel;
+}
+
+/**
+ * Apply passive wall-clock decay to a persisted panic state and re-settle its level.
+ *
+ * The standalone panic-check hook path never recomputes the score (only the MCP tracker and the
+ * gryph poll do). So an agent working exclusively via Bash/Edit — the exact case the hook exists to
+ * cover — would sit at a level 4 block forever, with nothing to lower it. This applies the SAME
+ * passive decay the tracker uses (`PANIC_DECAY_PER_MIN` per elapsed minute since `updatedAt`) and
+ * steps the level down through the existing hysteresis thresholds until it settles. No new tuning
+ * constant: the deescalation window is fully determined by the decay rate and the down-thresholds
+ * (from L4 at score 100 that is (100 − PANIC_DOWN_THRESHOLD[4]) / PANIC_DECAY_PER_MIN = 4 min to
+ * leave L4, and on down). staleDepth is unknown in the hook path, so 0 is used — the persisted
+ * level already encodes any earlier stale floor, and decay is only allowed to LOWER it (a returned
+ * level never exceeds the input level).
+ */
+export function deescalatePanicByWallClock(state: PanicState, now: number = Date.now()): PanicState {
+  const updatedMs = new Date(state.updatedAt).getTime();
+  if (!Number.isFinite(updatedMs)) return state;
+  const elapsedMin = Math.max(0, (now - updatedMs) / 60_000);
+  const decay = Math.floor(elapsedMin * PANIC_DECAY_PER_MIN);
+  if (decay <= 0) return state;
+
+  const newScore = Math.max(0, state.panicScore - decay);
+  // Settle the level for the decayed score by applying the existing single-step hysteresis to a
+  // fixpoint (staleDepth 0). Bounded to ≤5 iterations — one per possible level.
+  let level = state.panicLevel;
+  for (let i = 0; i < 5; i++) {
+    const next = applyPanicHysteresis(level, newScore, 0);
+    if (next === level) break;
+    level = next;
+  }
+  // Decay must never raise the level (defensive: applyPanicHysteresis only steps down here).
+  const settled = Math.min(level, state.panicLevel) as PanicLevel;
+  return { ...state, panicScore: newScore, panicLevel: settled };
+}
+
+/**
+ * Parse the pending tool name from a PreToolUse hook payload (Claude Code / codex schema).
+ * Returns null if the payload is empty, not JSON, or carries no recognizable tool-name field —
+ * the caller must treat null as "unknown", never as "not a recovery tool".
+ */
+export function parsePendingToolName(rawPayload: string): string | null {
+  const raw = rawPayload.trim();
+  if (!raw) return null;
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    const name = obj['tool_name'] ?? obj['toolName'] ?? obj['tool'];
+    return typeof name === 'string' && name.trim() ? name.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True if `toolName` is one of the read-only recovery tools an L4 block must let through.
+ * Normalizes an MCP-namespaced name (`mcp__openlore__orient`, `server__orient`) to its base name.
+ */
+export function isRecoveryTool(toolName: string | null | undefined): boolean {
+  if (!toolName) return false;
+  const segments = toolName.split('__');
+  const base = segments[segments.length - 1].toLowerCase();
+  return PANIC_RECOVERY_TOOLS.includes(base);
 }
 
 // ============================================================================
@@ -159,24 +229,16 @@ export function readPanicState(directory: string): PanicState {
   }
 }
 
-// Per-process unique temp suffix — two processes must NOT write to the same `.tmp` path
-// (that races into a torn temp that one of them then renames into place).
-let _tmpSeq = 0;
-function uniqueTmp(path: string): string {
-  return `${path}.${process.pid}.${_tmpSeq++}.tmp`;
-}
-
-/** Atomically replace `path` with `state@revision` via a unique temp + rename. On ANY failure the
- *  temp is unlinked (so a persistent error — disk full, dir-typed target — can't leak temp files)
- *  and false is returned. Never throws. */
-function atomicWriteState(path: string, state: PanicState, revision: number): boolean {
-  const tmp = uniqueTmp(path);
+/** Atomically replace `path` with `state@revision`, confined to `directory` (a committed
+ *  `.openlore` symlink must not move the write out of the repository). On ANY failure, a refusal
+ *  included, false is returned and no temp is left behind. Never throws. */
+function atomicWriteState(directory: string, path: string, state: PanicState, revision: number): boolean {
+  // Like the plain write it replaces, never create `.openlore/` here: no directory, no write.
+  if (!existsSync(dirname(path))) return false;
   try {
-    writeFileSync(tmp, JSON.stringify({ ...state, revision }, null, 2), 'utf-8');
-    renameSync(tmp, path);
+    confinedAtomicWriteFileSync(directory, path, JSON.stringify({ ...state, revision }, null, 2));
     return true;
   } catch {
-    try { unlinkSync(tmp); } catch { /* temp may not exist */ }
     return false;
   }
 }
@@ -194,7 +256,7 @@ export function writePanicState(directory: string, state: PanicState): number {
   // would not follow a symlinked `.openlore`.
   const path = tryOpenloreWriteTarget(directory, PANIC_STATE_FILE);
   if (path === null) return state.revision ?? 0;
-  return atomicWriteState(path, state, newRevision) ? newRevision : (state.revision ?? 0);
+  return atomicWriteState(directory, path, state, newRevision) ? newRevision : (state.revision ?? 0);
 }
 
 // ── Cross-process lock for read-modify-write on panic-state.json ──────────────
@@ -222,15 +284,21 @@ function sleepSyncMs(ms: number): void {
 function withPanicStateLock<T>(directory: string, fn: () => T, fallback: T, maxAttempts = LOCK_MAX_ATTEMPTS): T {
   const stateForLock = tryOpenloreWriteTarget(directory, PANIC_STATE_FILE);
   if (stateForLock === null) return fallback;   // outside the write perimeter — do not lock, do not write
-  const lockPath = `${stateForLock}.lock`;
+  let lockPath: string;
+  try {
+    // Confined like the state file: a symlinked `.openlore` must not get a lock file created outside.
+    lockPath = safeJoin(resolve(directory), join(OPENLORE_DIR, `${PANIC_STATE_FILE}.lock`));
+  } catch {
+    return fallback;
+  }
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     let fd: number;
     try {
-      fd = openSync(lockPath, 'wx'); // atomic create-exclusive
+      fd = confinedOpenSync(directory, lockPath, 'wx'); // atomic create-exclusive
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return fallback; // e.g. missing dir → fail open
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) { try { unlinkSync(lockPath); } catch { /* raced */ } }
+        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) { try { confinedUnlinkSync(directory, lockPath); } catch { /* raced */ } }
       } catch { /* lock vanished between open and stat — retry immediately */ }
       sleepSyncMs(3 + (attempt & 7));
       continue;
@@ -241,7 +309,7 @@ function withPanicStateLock<T>(directory: string, fn: () => T, fallback: T, maxA
       return fallback; // fn must never throw out of the lock — fail open
     } finally {
       try { closeSync(fd); } catch { /* ignore */ }
-      try { unlinkSync(lockPath); } catch { /* ignore */ }
+      try { confinedUnlinkSync(directory, lockPath); } catch { /* ignore */ }
     }
   }
   return fallback; // contended past the attempt budget → fail open
@@ -272,7 +340,7 @@ export function casWritePanicState(
       catch { currentRevision = 0; }
     }
     if (currentRevision !== expectedRevision) return false;
-    return atomicWriteState(path, state, expectedRevision + 1);
+    return atomicWriteState(directory, path, state, expectedRevision + 1);
   }, false, maxAttempts);
 }
 

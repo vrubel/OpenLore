@@ -15,6 +15,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 
 // vi.mock is hoisted — must appear before any imports that transitively
 // load these modules.
@@ -26,7 +27,8 @@ vi.mock('../../core/drift/index.js', () => ({
   detectDrift: vi.fn(),
 }));
 
-vi.mock('../../core/services/config-manager.js', () => ({
+vi.mock('../../core/services/config-manager.js', async (importOriginal) => ({
+  openLoreConfigUnavailableMessage: (await importOriginal<typeof import('../../core/services/config-manager.js')>()).openLoreConfigUnavailableMessage,
   readOpenLoreConfig: vi.fn(),
 }));
 
@@ -45,7 +47,7 @@ vi.mock('../../core/analyzer/embedding-service.js', () => ({
   },
 }));
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { EdgeStore } from '../../core/services/edge-store.js';
 import {
@@ -63,11 +65,12 @@ import {
   handleGetCriticalHubs,
   handleCheckSpecDrift,
   handleSuggestInsertionPoints,
+  selectActiveTools,
+  TOOL_DEFINITIONS,
 } from './mcp.js';
 import { VectorIndex } from '../../core/analyzer/vector-index.js';
 import { EmbeddingService } from '../../core/analyzer/embedding-service.js';
 import type { SerializedCallGraph, FunctionNode } from '../../core/analyzer/call-graph.js';
-import type { MappingArtifact } from '../../core/generator/mapping-generator.js';
 import type { FileSignatureMap } from '../../core/analyzer/signature-extractor.js';
 import type { DriftResult } from '../../types/index.js';
 import {
@@ -78,6 +81,38 @@ import {
   detectDrift,
 } from '../../core/drift/index.js';
 import { readOpenLoreConfig } from '../../core/services/config-manager.js';
+
+/**
+ * Remove a fixture directory, tolerating a handle Windows will not let us delete around.
+ *
+ * POSIX unlinks an open file happily; Windows refuses with EBUSY/EPERM until the last
+ * handle closes. These fixtures contain call-graph.db, and the handlers under test keep a
+ * cached store open by design (that cache is the point of the serving hot path), so a
+ * plain rm raced it and 58 tests in this file failed in teardown rather than on an
+ * assertion — the failure said EBUSY and named a temp path, which reads as nothing to do
+ * with the behaviour being tested.
+ *
+ * Deletion is not what any test here asserts, so it retries briefly and then gives up
+ * quietly: a leftover temp directory is the OS's problem, a failing afterEach is ours.
+ * SQLite's -shm/-wal siblings clear the same way once the connection goes.
+ */
+async function removeFixture(dir: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try { await rm(dir, { recursive: true, force: true }); return; }
+    catch { await new Promise((r) => setTimeout(r, 100)); }
+  }
+}
+
+describe('spec workflow composite presets', () => {
+  it('exposes both composites by default and in full, but not in navigation-only', () => {
+    const names = (preset?: string) => selectActiveTools(TOOL_DEFINITIONS, preset ? { preset } : {}).map(tool => tool.name);
+    for (const name of ['prepare_spec_generation', 'prepare_spec_repair']) {
+      expect(names()).toContain(name);
+      expect(names('full')).toContain(name);
+      expect(names('navigation')).not.toContain(name);
+    }
+  });
+});
 
 // ============================================================================
 // Fixture helpers
@@ -154,36 +189,32 @@ async function writeCacheFixture(
   }
 }
 
-async function writeMappingFixture(dir: string, mapping: MappingArtifact) {
+/**
+ * Seed the INPUTS the deterministic link index derives from: the current graph
+ * plus specs carrying exact `name::path` anchors. `mapping.json` is a cache, so
+ * no fixture writes it.
+ */
+async function writeLinkIndexFixture(dir: string) {
   const analysisDir = join(dir, '.openlore', 'analysis');
   await mkdir(analysisDir, { recursive: true });
-  await writeFile(join(analysisDir, 'mapping.json'), JSON.stringify(mapping), 'utf-8');
-}
+  await writeFile(join(analysisDir, 'dependency-graph.json'), JSON.stringify({
+    nodes: [
+      { file: { path: 'src/auth/auth.ts' }, exports: [{ name: 'authenticate', kind: 'function', line: 10, isType: false }] },
+      { file: { path: 'src/orders/service.ts' }, exports: [{ name: 'placeOrder', kind: 'function', line: 50, isType: false }] },
+      { file: { path: 'src/utils/legacy.ts' }, exports: [{ name: 'oldHelper', kind: 'function', line: 5, isType: false }] },
+    ],
+    edges: [], clusters: [], structuralClusters: [], rankings: {}, cycles: [], statistics: {},
+  }), 'utf-8');
 
-function makeMapping(): MappingArtifact {
-  return {
-    generatedAt: '2026-01-01T00:00:00Z',
-    mappings: [
-      {
-        requirement: 'Authenticate User',
-        service: 'AuthService',
-        domain: 'auth',
-        specFile: 'openspec/specs/auth/spec.md',
-        functions: [{ name: 'authenticate', file: 'src/auth/auth.ts', line: 10, kind: 'function', confidence: 'llm' }],
-      },
-      {
-        requirement: 'Place Order',
-        service: 'OrderService',
-        domain: 'orders',
-        specFile: 'openspec/specs/orders/spec.md',
-        functions: [{ name: 'placeOrder', file: 'src/orders/service.ts', line: 50, kind: 'function', confidence: 'heuristic' }],
-      },
-    ],
-    orphanFunctions: [
-      { name: 'oldHelper', file: 'src/utils/legacy.ts', line: 5, kind: 'function', confidence: 'heuristic' },
-    ],
-    stats: { totalRequirements: 2, mappedRequirements: 2, totalExportedFunctions: 10, orphanCount: 1 },
-  };
+  const spec = (name: string, anchor: string) =>
+    `### Requirement: ${name}\n\nThe system SHALL work.\n- **Implementation**: \`${anchor}\`\n\n`;
+  for (const [domain, content] of Object.entries({
+    auth: `# Auth\n\n${spec('Authenticate User', 'authenticate::src/auth/auth.ts')}`,
+    orders: `# Orders\n\n${spec('Place Order', 'placeOrder::src/orders/service.ts')}`,
+  })) {
+    await mkdir(join(dir, 'openspec', 'specs', domain), { recursive: true });
+    await writeFile(join(dir, 'openspec', 'specs', domain, 'spec.md'), content, 'utf-8');
+  }
 }
 
 function makeSignatures(): FileSignatureMap[] {
@@ -219,7 +250,7 @@ describe('validateDirectory', () => {
   });
 
   afterEach(async () => {
-    await rm(testDir, { recursive: true, force: true });
+    await removeFixture(testDir);
   });
 
   it('returns the resolved absolute path for a valid directory', async () => {
@@ -229,7 +260,9 @@ describe('validateDirectory', () => {
 
   it('resolves relative paths to absolute', async () => {
     const result = await validateDirectory('.');
-    expect(result).toMatch(/^\//);
+    // isAbsolute(), not /^\//: an absolute path on Windows starts with a drive letter, so the
+    // POSIX-shaped regex asserted the separator rather than the property in the test's title.
+    expect(isAbsolute(result)).toBe(true);
   });
 
   it('throws when the path does not exist', async () => {
@@ -248,7 +281,12 @@ describe('validateDirectory', () => {
   });
 
   it('blocks path traversal that resolves to a file (e.g. /etc/hosts)', async () => {
-    await expect(validateDirectory('/etc/hosts')).rejects.toThrow('Not a directory');
+    // The property is that an existing FILE is refused, so the fixture must be a file that
+    // exists. '/etc/hosts' is not one on Windows — it resolves to C:\etc\hosts, which is
+    // absent, so the guard answered "Directory not found" and the test proved nothing.
+    const file = join(await mkdtemp(join(tmpdir(), 'mcp-notadir-')), 'a-file.txt');
+    await writeFile(file, 'x', 'utf-8');
+    await expect(validateDirectory(file)).rejects.toThrow('Not a directory');
   });
 });
 
@@ -313,7 +351,7 @@ describe('handleGetRefactorReport', () => {
     testDir = join(tmpdir(), `openlore-refactor-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
   it('returns error when no cache exists', async () => {
     const r = await handleGetRefactorReport(testDir) as { error: string };
@@ -356,7 +394,7 @@ describe('handleGetCallGraph', () => {
     testDir = join(tmpdir(), `openlore-cg-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
   it('returns error when no cache exists', async () => {
     const r = await handleGetCallGraph(testDir) as { error: string };
@@ -414,22 +452,23 @@ describe('handleGetSignatures', () => {
     testDir = join(tmpdir(), `openlore-sigs-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
-  it('returns error string when no cache exists', async () => {
-    const r = await handleGetSignatures(testDir);
-    expect(r).toMatch(/analyze_codebase first/);
+  it('returns a not-ready result when no cache exists', async () => {
+    const r = await handleGetSignatures(testDir) as { error: string; notReady: boolean };
+    expect(r.notReady).toBe(true);
+    expect(r.error).toMatch(/analyze_codebase first/);
   });
 
   it('returns message when cache has no signatures', async () => {
     await writeCacheFixture(testDir, makeCallGraph(), []);
-    const r = await handleGetSignatures(testDir);
-    expect(r).toMatch(/No signatures available/);
+    const r = await handleGetSignatures(testDir) as { error: string };
+    expect(r.error).toMatch(/No signatures available/);
   });
 
   it('returns formatted signatures when present', async () => {
     await writeCacheFixture(testDir, makeCallGraph(), makeSignatures());
-    const r = await handleGetSignatures(testDir);
+    const r = await handleGetSignatures(testDir) as string;
     expect(typeof r).toBe('string');
     expect(r.length).toBeGreaterThan(0);
     expect(r).toContain('handleRequest');
@@ -466,36 +505,39 @@ describe('handleGetMapping', () => {
   beforeEach(async () => {
     testDir = join(tmpdir(), `openlore-map-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
+    vi.mocked(readOpenLoreConfig).mockResolvedValue({ openspecPath: 'openspec' } as never);
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
-  it('returns error when no mapping.json exists', async () => {
-    const r = await handleGetMapping(testDir) as { error: string };
-    expect(r.error).toMatch(/openlore generate first/);
+  it('reports the missing input rather than a missing cache', async () => {
+    const r = await handleGetMapping(testDir) as { error: string; reason: string };
+    expect(r.reason).toBe('analysis-unavailable');
+    expect(r.error).toMatch(/openlore analyze/);
   });
 
-  it('returns full mapping when no filters applied', async () => {
-    await writeMappingFixture(testDir, makeMapping());
-    const r = await handleGetMapping(testDir) as { mappings: unknown[]; orphanFunctions: unknown[] };
+  it('derives the full link index with no mapping.json present', async () => {
+    await writeLinkIndexFixture(testDir);
+    const r = await handleGetMapping(testDir) as { source: string; mappings: unknown[]; orphanFunctions: unknown[] };
+    expect(r.source).toBe('derived');
     expect(r.mappings).toHaveLength(2);
     expect(r.orphanFunctions).toHaveLength(1);
   });
 
-  it('filters mappings by domain', async () => {
-    await writeMappingFixture(testDir, makeMapping());
+  it('filters links by domain', async () => {
+    await writeLinkIndexFixture(testDir);
     const r = await handleGetMapping(testDir, 'auth') as { mappings: Array<{ domain: string }> };
     expect(r.mappings).toHaveLength(1);
     expect(r.mappings[0].domain).toBe('auth');
   });
 
   it('domain filter returns empty orphanFunctions', async () => {
-    await writeMappingFixture(testDir, makeMapping());
+    await writeLinkIndexFixture(testDir);
     const r = await handleGetMapping(testDir, 'auth') as { orphanFunctions: unknown[] };
     expect(r.orphanFunctions).toHaveLength(0);
   });
 
   it('orphansOnly returns only orphan functions', async () => {
-    await writeMappingFixture(testDir, makeMapping());
+    await writeLinkIndexFixture(testDir);
     const r = await handleGetMapping(testDir, undefined, true) as { orphanFunctions: Array<{ name: string }> };
     expect(r).toHaveProperty('orphanFunctions');
     expect(r.orphanFunctions[0].name).toBe('oldHelper');
@@ -503,14 +545,14 @@ describe('handleGetMapping', () => {
   });
 
   it('orphansOnly with domain filters orphans by file path containing domain', async () => {
-    await writeMappingFixture(testDir, makeMapping());
+    await writeLinkIndexFixture(testDir);
     const r = await handleGetMapping(testDir, 'legacy', true) as { orphanFunctions: Array<{ name: string }> };
     expect(r.orphanFunctions).toHaveLength(1);
     expect(r.orphanFunctions[0].name).toBe('oldHelper');
   });
 
   it('orphansOnly with non-matching domain returns empty list', async () => {
-    await writeMappingFixture(testDir, makeMapping());
+    await writeLinkIndexFixture(testDir);
     const r = await handleGetMapping(testDir, 'payments', true) as { orphanFunctions: unknown[] };
     expect(r.orphanFunctions).toHaveLength(0);
   });
@@ -526,7 +568,7 @@ describe('handleGetSubgraph', () => {
     testDir = join(tmpdir(), `openlore-subgraph-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
   it('returns error when no cache exists', async () => {
     const r = await handleGetSubgraph(testDir, 'hub') as { error: string };
@@ -619,8 +661,10 @@ describe('handleAnalyzeImpact', () => {
   beforeEach(async () => {
     testDir = join(tmpdir(), `openlore-impact-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
+    // A repository, so a caller-less symbol's name can be searched (fix-unproven-absence-verdicts).
+    execFileSync('git', ['init', '-q'], { cwd: testDir, stdio: 'ignore' });
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
   it('returns error when no cache exists', async () => {
     const r = await handleAnalyzeImpact(testDir, 'hub') as { error: string };
@@ -728,7 +772,7 @@ describe('handleGetLowRiskRefactorCandidates', () => {
     testDir = join(tmpdir(), `openlore-lowrisk-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
   it('returns error when no cache exists', async () => {
     const r = await handleGetLowRiskRefactorCandidates(testDir) as { error: string };
@@ -812,8 +856,10 @@ describe('handleGetLeafFunctions', () => {
   beforeEach(async () => {
     testDir = join(tmpdir(), `openlore-leaves-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
+    // A repository, so the second source for absence can list its files.
+    execFileSync('git', ['init', '-q'], { cwd: testDir, stdio: 'ignore' });
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
   it('returns error when no cache exists', async () => {
     const r = await handleGetLeafFunctions(testDir) as { error: string };
@@ -908,7 +954,7 @@ describe('handleGetCriticalHubs', () => {
     testDir = join(tmpdir(), `openlore-hubs-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     await mkdir(testDir, { recursive: true });
   });
-  afterEach(async () => { await rm(testDir, { recursive: true, force: true }); });
+  afterEach(async () => { await removeFixture(testDir); });
 
   it('returns error when no cache exists', async () => {
     const r = await handleGetCriticalHubs(testDir) as { error: string };
@@ -1019,9 +1065,11 @@ function makeDriftResult(overrides: Partial<DriftResult> = {}): DriftResult {
     timestamp: '2026-01-01T00:00:00Z',
     baseRef: 'main',
     totalChangedFiles: 1,
+    analyzedFiles: 1,
+    filesOmitted: 0,
     specRelevantFiles: 1,
     issues: [],
-    summary: { gaps: 0, stale: 0, uncovered: 0, orphanedSpecs: 0, adrGaps: 0, adrOrphaned: 0, memoryDrifted: 0, memoryOrphaned: 0, total: 0 },
+    summary: { gaps: 0, stale: 0, uncovered: 0, orphanedSpecs: 0, adrGaps: 0, adrOrphaned: 0, memoryDrifted: 0, memoryOrphaned: 0, memoryOutOfScope: 0, total: 0 },
     hasDrift: false,
     duration: 42,
     mode: 'static',
@@ -1044,7 +1092,7 @@ describe('handleCheckSpecDrift', () => {
   });
 
   afterEach(async () => {
-    await rm(driftDir, { recursive: true, force: true });
+    await removeFixture(driftDir);
     vi.clearAllMocks();
   });
 
@@ -1072,7 +1120,7 @@ describe('handleCheckSpecDrift', () => {
     vi.mocked(readOpenLoreConfig).mockResolvedValue({ openspecPath: 'openspec' } as any);
     // openspec/specs does NOT exist in driftDir → stat throws
     const result = await handleCheckSpecDrift(driftDir);
-    expect(result).toMatchObject({ error: expect.stringContaining('openlore generate') });
+    expect(result).toMatchObject({ error: 'no spec source found (looked for: openspec, spec-kit, bmad, adr, markdown-requirements); spec drift is not assessed.', reason: 'no-spec-source', lookedFor: ['openspec', 'spec-kit', 'bmad', 'adr', 'markdown-requirements'] });
   });
 
   it('returns empty DriftResult when no files changed', async () => {
@@ -1125,7 +1173,7 @@ describe('handleCheckSpecDrift', () => {
         changedLines: { added: 20, removed: 5 },
         suggestion: 'Update the auth spec to reflect these changes',
       }],
-      summary: { gaps: 1, stale: 0, uncovered: 0, orphanedSpecs: 0, adrGaps: 0, adrOrphaned: 0, memoryDrifted: 0, memoryOrphaned: 0, total: 1 },
+      summary: { gaps: 1, stale: 0, uncovered: 0, orphanedSpecs: 0, adrGaps: 0, adrOrphaned: 0, memoryDrifted: 0, memoryOrphaned: 0, memoryOutOfScope: 0, total: 1 },
       totalChangedFiles: 1,
     }));
     const result = await handleCheckSpecDrift(driftDir) as DriftResult;
@@ -1171,9 +1219,16 @@ describe('handleCheckSpecDrift', () => {
     vi.mocked(buildADRMap).mockResolvedValue(null);
     vi.mocked(detectDrift).mockResolvedValue(makeDriftResult({ totalChangedFiles: 10 }));
     // maxFiles = 3 → detectDrift receives only 3 files
-    await handleCheckSpecDrift(driftDir, 'auto', [], [], 'warning', 3);
+    const result = await handleCheckSpecDrift(driftDir, 'auto', [], [], 'warning', 3) as DriftResult;
     const callArg = vi.mocked(detectDrift).mock.calls[0][0];
     expect(callArg.changedFiles).toHaveLength(3);
+    expect(result).toMatchObject({ totalChangedFiles: 10, analyzedFiles: 3, filesOmitted: 7 });
+  });
+
+  it.each([0, -1, 1.5, Number.NaN])('rejects invalid maxFiles %s before reading git', async (maxFiles) => {
+    const result = await handleCheckSpecDrift(driftDir, 'auto', [], [], 'warning', maxFiles);
+    expect(result).toEqual({ error: 'maxFiles must be a positive integer.' });
+    expect(vi.mocked(getChangedFiles)).not.toHaveBeenCalled();
   });
 
   it('sets totalChangedFiles to actual count (before truncation)', async () => {
@@ -1193,6 +1248,8 @@ describe('handleCheckSpecDrift', () => {
     const result = await handleCheckSpecDrift(driftDir, 'auto', [], [], 'warning', 2) as DriftResult;
     // totalChangedFiles should reflect the original 5, not the truncated 2
     expect(result.totalChangedFiles).toBe(5);
+    expect(result.analyzedFiles).toBe(2);
+    expect(result.filesOmitted).toBe(3);
   });
 });
 
@@ -1238,7 +1295,7 @@ describe('handleSuggestInsertionPoints', () => {
   });
 
   afterEach(async () => {
-    await rm(testDir, { recursive: true, force: true });
+    await removeFixture(testDir);
     vi.clearAllMocks();
   });
 
@@ -1391,7 +1448,7 @@ describe('handleGetArchitectureOverview', () => {
   });
 
   afterEach(async () => {
-    await rm(testDir, { recursive: true, force: true });
+    await removeFixture(testDir);
   });
 
   it('throws McpError when directory does not exist', async () => {
@@ -1529,5 +1586,44 @@ describe('handleGetArchitectureOverview', () => {
     };
     expect(result.clusters[0].id).toBe('big');
     expect(result.clusters[1].id).toBe('small');
+  });
+});
+
+describe('every tools/call is answered before the process exits (issue #881)', () => {
+  /**
+   * A SOURCE guard. The drop is a process-lifecycle race — a call still computing when stdin
+   * reaches EOF — so reproducing it needs a tool slower than the shutdown, which no tool on a
+   * real index reliably is. The behaviour of the drain itself is pinned deterministically in
+   * `src/utils/shutdown.test.ts`; what this guards is the WIRING, which is what regressed:
+   * `process.exit` on EOF with no accounting of the calls in flight. The caller then got no
+   * response line for that id, no error object, nothing on stderr and exit code 0.
+   */
+  it('tracks each call on the coordinator and releases it on every exit path', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    const source = await readFile(join(import.meta.dirname, 'mcp.ts'), 'utf8');
+    expect(
+      source.includes('lifecycle.track('),
+      'the tools/call handler does not track itself, so stdin EOF can exit while it is still computing',
+    ).toBe(true);
+    expect(
+      source.includes('releaseCall()'),
+      'nothing releases the tracked call, so a shutdown would wait out its whole drain budget on finished work',
+    ).toBe(true);
+    // Released in a `finally`: a throw, an early return and a refusal all end the call, and any
+    // path that skipped the release would hold the drain open on work that is already over.
+    expect(
+      /\}\s*finally\s*\{[^}]*releaseCall\(\);/s.test(source),
+      'releaseCall is not in a finally, so a throwing or early-returning call stays tracked',
+    ).toBe(true);
+    // And the ids are answered rather than dropped, with an error that says what happened.
+    expect(
+      source.includes('onAbandoned:'),
+      'the coordinator is created without onAbandoned, so an abandoned id is answered with nothing at all',
+    ).toBe(true);
+    expect(
+      source.includes("code: -32000"),
+      'an abandoned id must carry a JSON-RPC server error, not a result and not silence',
+    ).toBe(true);
   });
 });

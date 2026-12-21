@@ -13,12 +13,15 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { Command } from 'commander';
 import { logger } from '../../utils/logger.js';
+import { hideConsoleWindow } from '../../utils/console-window.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
 } from '../../constants.js';
+import { readAnalysisOwner } from '../../core/runtime/analysis-ownership.js';
 import { computeDiff, readGraphFingerprint } from './diff.js';
 import { scoreChangedFiles } from './score.js';
+import { jsonOutput } from '../output.js';
 import {
   buildSummary,
   renderHuman,
@@ -56,15 +59,11 @@ export async function runPreflight(opts: PreflightOptions): Promise<{
   if (!EdgeStore.exists(analysisDir)) {
     if (opts.json) {
       process.stdout.write(
-        JSON.stringify(
-          {
-            status: 'ERROR',
-            error: 'no graph found',
-            hint: 'run `openlore analyze` first',
-          },
-          null,
-          2
-        ) + '\n'
+        jsonOutput({
+          status: 'ERROR',
+          error: 'no graph found',
+          hint: 'run `openlore analyze` first',
+        }) + '\n'
       );
     } else {
       logger.error(
@@ -88,9 +87,7 @@ export async function runPreflight(opts: PreflightOptions): Promise<{
   } catch (err) {
     const e = err as Error & { exitCode?: number };
     if (opts.json) {
-      process.stdout.write(
-        JSON.stringify({ status: 'ERROR', error: e.message }, null, 2) + '\n'
-      );
+      process.stdout.write(jsonOutput({ status: 'ERROR', error: e.message }) + '\n');
     } else {
       logger.error(e.message);
     }
@@ -100,19 +97,32 @@ export async function runPreflight(opts: PreflightOptions): Promise<{
   // 4. Score.
   const score = scoreChangedFiles(cwd, diff.changed);
 
-  // 5. Build summary.
-  const summary = buildSummary({ diff, score, graphBuiltAt, graphCommit, threshold });
+  // 5. Build summary. A live analysis owner outranks staleness, so preflight
+  // never tells a user to rebuild an index that is already being rebuilt.
+  const active = await readAnalysisOwner(cwd, join(cwd, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR));
+  const summary = buildSummary({
+    diff, score, graphBuiltAt, graphCommit, threshold,
+    ...(active ? {
+      activeAnalysis: {
+        pid: active.owner?.pid ?? null,
+        stage: active.owner?.stage ?? null,
+        startedAt: active.owner?.startedAt ?? null,
+        elapsedMs: active.elapsedMs,
+        heartbeatAgeMs: active.heartbeatAgeMs,
+      },
+    } : {}),
+  });
   const stale = summary.stalenessScore > threshold;
 
-  // 6. --fix path runs `openlore analyze` then re-checks.
-  if (stale && opts.fix) {
+  // 6. --fix path runs `openlore analyze` then re-checks. Never while another
+  // process owns the analysis: that is the duplicate run single flight prevents.
+  if (stale && opts.fix && !active) {
     if (!opts.json) logger.discovery('Stale graph detected — running `openlore analyze --fix`');
     const code = await (opts.analyzeFn ?? runAnalyzeFix)(cwd);
     if (code !== 0) {
       if (opts.json) {
         process.stdout.write(
-          JSON.stringify({ status: 'ERROR', error: 'openlore analyze --fix failed' }, null, 2) +
-            '\n'
+          jsonOutput({ status: 'ERROR', error: 'openlore analyze --fix failed' }) + '\n'
         );
       } else {
         logger.error('openlore analyze failed during --fix; manual intervention required');
@@ -145,11 +155,16 @@ export async function runPreflight(opts: PreflightOptions): Promise<{
 
 async function runAnalyzeFix(cwd: string): Promise<number> {
   return new Promise((resolveProm) => {
-    // TODO(spec-03-followup): when `openlore analyze --incremental` exists,
-    // prefer that — it should be a fraction of the cost of the full re-run.
-    const child = spawn(process.execPath, [process.argv[1], 'analyze'], {
+    // `--reanalyze`: this runs BECAUSE the graph was judged stale, and staleness is not
+    // always a source change — a bare `analyze` would hit the source-unchanged skip and
+    // silently do nothing, leaving the gate to fail again. It is deliberately not `--force`:
+    // the per-file extraction cache is keyed by content, so unchanged files are reused and
+    // the fix costs the diff (change: optimize-hash-keyed-analyze).
+    const child = spawn(process.execPath, [process.argv[1], 'analyze', '--reanalyze'], {
       cwd,
       stdio: 'inherit',
+      // A hook runs preflight with no console; without this the analyze fix opens a window.
+      windowsHide: hideConsoleWindow(),
     });
     child.on('exit', (code) => resolveProm(code ?? 1));
     child.on('error', () => resolveProm(1));

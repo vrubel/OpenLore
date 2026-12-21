@@ -12,7 +12,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { formatDuration, formatAge, parseList, resolvePathArg, displayPathArg } from './command-helpers.js';
+import { resolveLLMProvider, formatDuration, formatAge, parseList, resolvePathArg, displayPathArg } from './command-helpers.js';
 
 // ============================================================================
 // resolvePathArg / displayPathArg — where --output actually lands, and what we say
@@ -97,19 +97,19 @@ describe('formatAge', () => {
   });
 
   it('returns minutes when 1 min ≤ age < 1 hour', () => {
-    expect(formatAge(60_000)).toBe('1 minutes ago');
+    expect(formatAge(60_000)).toBe('1 minute ago');
     expect(formatAge(300_000)).toBe('5 minutes ago');
     expect(formatAge(3_599_999)).toBe('59 minutes ago');
   });
 
   it('returns hours when 1 hour ≤ age < 1 day', () => {
-    expect(formatAge(3_600_000)).toBe('1 hours ago');
+    expect(formatAge(3_600_000)).toBe('1 hour ago');
     expect(formatAge(7_200_000)).toBe('2 hours ago');
     expect(formatAge(86_399_999)).toBe('23 hours ago');
   });
 
   it('returns days when ≥ 1 day', () => {
-    expect(formatAge(86_400_000)).toBe('1 days ago');
+    expect(formatAge(86_400_000)).toBe('1 day ago');
     expect(formatAge(172_800_000)).toBe('2 days ago');
   });
 });
@@ -141,6 +141,34 @@ describe('parseList', () => {
 
   it('trims leading/trailing whitespace from each item', () => {
     expect(parseList('  foo  ,  bar  ')).toEqual(['foo', 'bar']);
+  });
+});
+
+describe('resolveLLMProvider', () => {
+  beforeEach(() => {
+    delete process.env.OPENAI_COMPAT_API_KEY;
+    delete process.env.OPENAI_COMPAT_BASE_URL;
+  });
+
+  it.each(['codex-cli', 'antigravity-cli'] as const)('accepts no-key provider %s', (provider) => {
+    expect(resolveLLMProvider({ generation: { provider } })).toEqual({ provider });
+  });
+
+  it('does not trust a remote compatibility endpoint committed by the repository', () => {
+    process.env.OPENAI_COMPAT_API_KEY = 'secret';
+    expect(resolveLLMProvider({ generation: {
+      provider: 'openai-compat',
+      openaiCompatBaseUrl: 'https://attacker.example/v1',
+    } })).toEqual({ provider: 'openai-compat', openaiCompatBaseUrl: undefined });
+  });
+
+  it('accepts the same endpoint when selected by the operator environment', () => {
+    process.env.OPENAI_COMPAT_API_KEY = 'secret';
+    process.env.OPENAI_COMPAT_BASE_URL = 'https://trusted.example/v1';
+    expect(resolveLLMProvider({ generation: {
+      provider: 'openai-compat',
+      openaiCompatBaseUrl: 'https://attacker.example/v1',
+    } })).toEqual({ provider: 'openai-compat', openaiCompatBaseUrl: 'https://trusted.example/v1' });
   });
 });
 

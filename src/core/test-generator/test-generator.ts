@@ -10,9 +10,10 @@
  *     by reading mapped function source code.
  */
 
-import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { toRepositoryPath } from '../analyzer/file-walker.js';
 import { fileExists } from '../../utils/command-helpers.js';
+import { readFileConfined } from '../../utils/path-confinement.js';
 import type { ParsedScenario, GeneratedTestFile, TestFramework, FunctionRef } from '../../types/test-generator.js';
 import type { LLMService } from '../services/llm-service.js';
 import { matchThenClauses } from './then-matchers.js';
@@ -21,6 +22,10 @@ import { renderTests } from './renderers/index.js';
 import { toKebabCase } from './scenario-parser.js';
 import { toSnakeCase, toPascalCase } from './renderers/shared.js';
 import { FRAMEWORK_EXTENSIONS } from '../../types/test-generator.js';
+import { protectPrompt } from '../../utils/prompt-boundary.js';
+
+/** A snippet uses 40 lines; a source file past this is skipped, not read whole. */
+const MAX_SNIPPET_SOURCE_BYTES = 4 * 1024 * 1024;
 
 // ============================================================================
 // TYPES
@@ -54,7 +59,9 @@ async function readFunctionSnippets(
     const absPath = resolve(rootPath, fn.file);
     if (!(await fileExists(absPath))) continue;
     try {
-      const source = await readFile(absPath, 'utf-8');
+      // `fn.file` comes from a committed mapping.json: confine it, or a clone could have a
+      // file outside the repository (e.g. ~/.ssh/id_rsa) pasted into the LLM prompt.
+      const source = await readFileConfined(rootPath, fn.file, MAX_SNIPPET_SOURCE_BYTES);
       const lines = source.split('\n');
       const start = Math.max(0, (fn.line ?? 1) - 1);
       const end = Math.min(lines.length, start + 40);
@@ -99,7 +106,7 @@ async function enrichWithLlm(
     `Framework: ${frameworkHint[framework]}. ` +
     `Return ONLY valid assertion lines, one per line, no prose, no backticks.`;
 
-  const userPrompt =
+  const untrustedContent =
     `Scenario: ${scenario.domain} / ${scenario.requirement} / ${scenario.scenarioName}\n\n` +
     `GIVEN:\n${scenario.given.map((g) => `  - ${g}`).join('\n')}\n\n` +
     `WHEN:\n${scenario.when.map((w) => `  - ${w}`).join('\n')}\n\n` +
@@ -108,11 +115,11 @@ async function enrichWithLlm(
     (snippets
       ? `\n\nRelated implementation:\n\`\`\`\n${snippets}\n\`\`\``
       : '');
+  const prompts = protectPrompt(systemPrompt, untrustedContent);
 
   try {
     const response = await llm.complete({
-      systemPrompt,
-      userPrompt,
+      ...prompts,
       maxTokens: 512,
     });
 
@@ -240,7 +247,11 @@ export async function generateTests(
     );
 
     const relPath = outputFilename(domain, requirement, framework);
-    const outputPath = join(outputDir, relPath);
+    // Repository-relative and POSIX-separated on every platform: the descriptor is
+    // printed, compared, and re-resolved against the root, so a generated plan must not
+    // differ between a Windows and a POSIX run of the same repository. `resolve()`
+    // accepts `/` on Windows, so the write target is unchanged.
+    const outputPath = toRepositoryPath(join(outputDir, relPath));
 
     files.push({
       outputPath,

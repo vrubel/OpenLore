@@ -27,6 +27,10 @@ function surfaceSources(): string[] {
   }
   return out;
 }
+/** Repo-relative, POSIX-spelled — these values are compared against `/`-spelled expectations,
+ *  and `join`/`readdir` yield `\\` on Windows. */
+const toRepoPath = (abs: string): string => abs.replace(SRC, 'src').replace(/\\/g, '/');
+
 const SURFACE = surfaceSources();
 function surfaceText(): string {
   return SURFACE.map(f => readFileSync(f, 'utf-8')).join('\n');
@@ -101,8 +105,14 @@ describe('Capability declaration — matches observed behavior (mcp-security)', 
   it('declared subprocess spawns are exercised by real code (git)', () => {
     const bins = decl.capabilities.subprocess.spawns.map((s: { bin: string }) => s.bin);
     expect(bins.some((b: string) => b === 'git')).toBe(true);
-    // git is genuinely spawned somewhere on the surface.
-    expect(surfaceText()).toMatch(/(?:execFile|execFileSync|spawn|spawnSync)\(\s*['"`]git['"`]/);
+    // git is genuinely spawned somewhere on the surface. The call SHAPE moved behind one home —
+    // every git spawn now routes through src/utils/git-exec.ts so `windowsHide` is applied in a
+    // single place (cli: SubprocessesNeverSurfaceAConsoleWindow), reaching the surface under the
+    // helper names or a local alias of them. The capability claim is unchanged: git is still
+    // spawned. Longest-first alternation, so `execFile` cannot match the prefix of `execFileGit`.
+    expect(surfaceText()).toMatch(
+      /\b(?:execFileGitSync|execFileGit|spawnGitSync|spawnGit|execFileAsync|execFileSync|execFile|spawnSync|spawn)\(\s*['"`]git['"`]/,
+    );
   });
 
   it('declared egress hosts include the real configured-provider defaults', () => {
@@ -123,10 +133,10 @@ describe('Capability declaration — matches observed behavior (mcp-security)', 
     // the condition holds.
     const offenders: string[] = [];
     const SHELL_INVOKE = /(?:exec|execFile|execFileSync|spawn|spawnSync)\(\s*['"`](?:\/bin\/)?(?:sh|bash|zsh|dash)['"`]\s*,\s*\[\s*['"`]-c['"`]/;
-    const SHELL_OPTION = /['"`]?shell['"`]?\s*:\s*(?!false\b)[A-Za-z_$(]/;
+    const SHELL_OPTION = /(?:^|[{,;\s])['"`]?shell['"`]?\s*:\s*(?!false\b)[A-Za-z_$(]/;
     const registered = new Set(['src/core/services/llm-service.ts']);
     for (const f of SURFACE) {
-      const rel = f.replace(SRC, 'src');
+      const rel = toRepoPath(f);
       if (registered.has(rel)) continue;
       const src = codeOnly(readFileSync(f, 'utf-8'));
       if (SHELL_OPTION.test(src) || SHELL_INVOKE.test(src)) offenders.push(rel);
@@ -151,15 +161,27 @@ describe('Capability declaration — matches observed behavior (mcp-security)', 
     for (const cli of ['qwen', 'gigacode']) {
       expect(bins, `declaration must list the ${cli} CLI provider`).toContain(cli);
     }
+
+    const wrapper = readFileSync(join(SRC, 'utils', 'platform-command.ts'), 'utf-8');
+    expect(wrapper).toContain("const WINDOWS_COMMAND_SHIMS = new Set(['npm', 'npx'])");
+    expect(wrapper).toContain("'node_modules', 'npm', 'bin', cli");
+    expect(wrapper).not.toMatch(/shell\s*:\s*true/);
+
+    const cmdShellFiles = [
+      ...SURFACE,
+      join(SRC, 'utils', 'platform-command.ts'),
+    ].filter((file) => /['"]\/c['"]/.test(readFileSync(file, 'utf-8')))
+      .map((file) => toRepoPath(file))
+      .sort();
+    expect(cmdShellFiles).toEqual([
+      'src/cli/commands/view.ts',
+    ]);
   });
 
-  it('the Windows-launcher accepted-risk entry is justified by real code in src/pi', () => {
-    // The entry exists precisely because src/pi/extension.ts uses shell:true with
-    // fixed args. If that code is removed, the register entry is stale — fail so it
-    // gets pruned (the register must not carry phantom justifications).
+  it('does not retain the removed Windows shell-launcher accepted risk', () => {
     const entry = decl.acceptedRisks.find((r: { id: string }) => r.id === 'windows-extension-launcher-shell');
-    expect(entry, 'expected the windows-extension-launcher-shell entry').toBeTruthy();
+    expect(entry).toBeUndefined();
     const piExt = readFileSync(join(SRC, 'pi', 'extension.ts'), 'utf-8');
-    expect(piExt, 'src/pi/extension.ts should still use shell:true (justifying the entry)').toMatch(/shell\s*:\s*true/);
+    expect(piExt).not.toMatch(/shell\s*:\s*true/);
   });
 });

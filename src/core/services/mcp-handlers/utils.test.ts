@@ -6,8 +6,8 @@
  *   - isCacheFresh
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, mkdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+import { mkdtemp, mkdir, stat, rename, rm, utimes, readFile, writeFile } from 'node:fs/promises';
 import { openSync, ftruncateSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -20,16 +20,24 @@ import {
   readCachedContext,
   _resetContextCacheForTesting,
   isCacheFresh,
+  isAnalysisCacheFresh,
   computeProjectFingerprint,
+  computePortableFingerprint,
   writeAnalysisFingerprint,
   transferInputsDigest,
+  fingerprintBudgetExceededMessage,
+  largestCorpusPaths,
+  fingerprintHashOfConfiguration,
   loadMappingIndex,
   clearMappingCache,
   specsForFile,
   functionsForDomain,
+  notReadyResult,
+  isErrorResult,
 } from './utils.js';
 import { EdgeStore } from '../edge-store.js';
 import { logger } from '../../../utils/logger.js';
+import { publishGeneration, REQUIRED_ANALYSIS_ARTIFACTS } from '../../runtime/analysis-generation.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
@@ -107,9 +115,16 @@ describe('validateDirectory logging', () => {
     expect(debugSpy).toHaveBeenCalledWith(`Resolved directory path: ${tmpDir}`);
   });
 
-  it('logs success message on successful validation', async () => {
+  it('logs the successful validation at debug level, never as a success line', async () => {
     await validateDirectory(tmpDir);
-    expect(successSpy).toHaveBeenCalledWith(`Successfully validated directory: ${tmpDir}`);
+    expect(debugSpy).toHaveBeenCalledWith(`Successfully validated directory: ${tmpDir}`);
+    expect(successSpy).not.toHaveBeenCalled();
+  });
+
+  it('writes nothing to stdout on a successful validation in the default (non-verbose) mode', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await validateDirectory(tmpDir);
+    expect(logSpy.mock.calls.map(c => String(c[0])).join('\n')).not.toContain('Successfully validated directory');
   });
 
   it('logs warning message on invalid input', async () => {
@@ -186,9 +201,21 @@ describe('sanitizeMcpError', () => {
 // ============================================================================
 
 describe('safeJoin', () => {
+  // A REAL directory, because safeJoin's contract is a validated (existing) root and
+  // it now fails closed when the root cannot be canonically resolved — "we could not
+  // verify" is not "inside the root". The traversal cases below still use a fictional
+  // root: those reject lexically, before any filesystem call.
+  let realRoot: string;
+  beforeAll(async () => {
+    const { mkdtemp, mkdir } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    realRoot = await mkdtemp(join(tmpdir(), 'openlore-safejoin-'));
+    await mkdir(join(realRoot, 'src', 'core', 'services', 'mcp-handlers'), { recursive: true });
+  });
+
   it('resolves a relative path within the project root', () => {
-    const result = safeJoin('/projects/myapp', 'src/auth.ts');
-    expect(result).toBe('/projects/myapp/src/auth.ts');
+    expect(safeJoin(realRoot, 'src/auth.ts')).toBe(join(realRoot, 'src/auth.ts'));
   });
 
   it('throws on path traversal via ../', () => {
@@ -200,8 +227,8 @@ describe('safeJoin', () => {
   });
 
   it('allows nested paths within project root', () => {
-    const result = safeJoin('/projects/myapp', 'src/core/services/mcp-handlers/utils.ts');
-    expect(result).toBe('/projects/myapp/src/core/services/mcp-handlers/utils.ts');
+    expect(safeJoin(realRoot, 'src/core/services/mcp-handlers/utils.ts'))
+      .toBe(join(realRoot, 'src/core/services/mcp-handlers/utils.ts'));
   });
 
   it('blocks traversal that starts within root but escapes', () => {
@@ -262,6 +289,20 @@ describe('readCachedContext', () => {
     await writeFile(join(dir, ARTIFACT_LLM_CONTEXT), JSON.stringify(ctx), 'utf-8');
     const result = await readCachedContext(tmpDir);
     expect(result).toMatchObject({ phase1_survey: { purpose: 'survey' } });
+  });
+
+  it('never serves artifact bytes written before their generation is committed', async () => {
+    const dir = join(tmpDir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+    await mkdir(dir, { recursive: true });
+    for (const name of REQUIRED_ANALYSIS_ARTIFACTS) {
+      await writeFile(join(dir, name), name === ARTIFACT_LLM_CONTEXT
+        ? JSON.stringify({ marker: 'committed' })
+        : '{}');
+    }
+    await publishGeneration(dir, [...REQUIRED_ANALYSIS_ARTIFACTS]);
+    expect(await readCachedContext(tmpDir)).toMatchObject({ marker: 'committed' });
+    await writeFile(join(dir, ARTIFACT_LLM_CONTEXT), JSON.stringify({ marker: 'uncommitted' }));
+    expect(await readCachedContext(tmpDir)).toBeNull();
   });
 
   it('attaches EdgeStore when call-graph.db is present', async () => {
@@ -402,7 +443,7 @@ describe('isCacheFresh', () => {
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, ARTIFACT_LLM_CONTEXT), '{}', 'utf-8');
     expect(await isCacheFresh(tmpDir)).toBe(false);
-    const hash = await computeProjectFingerprint(tmpDir);
+    const hash = await computePortableFingerprint(tmpDir);
     expect(hash).toBe('81aab6e71a9ea3a9c5dee8c9c8d6a69755f7cfc3099f555925556fa3ac9d919d');
     for (const raw of ['{', JSON.stringify({ hash }), JSON.stringify({ algorithm: 'unknown', hash })]) {
       await writeFile(join(dir, ARTIFACT_FINGERPRINT), raw);
@@ -439,7 +480,7 @@ describe('isCacheFresh', () => {
     await writeFile(join(root, 'a.js'), 'two');
     await writeFile(join(root, 'Z.ts'), 'one');
     // Portable format fixture shared with the external snapshot reader.
-    const hash = await computeProjectFingerprint(root);
+    const hash = await computePortableFingerprint(root);
     expect(hash).toBe('3d8e30a4140613eb2cb041361283c2c91dfbfa2309db1c29bb69b09bbe2bc3e1');
     await writeAnalysisFingerprint(root, output, 3, hash);
     await rename(root, moved);
@@ -460,7 +501,7 @@ describe('isCacheFresh', () => {
   it('checks a custom output against its own analysis, independently of the default one', async () => {
     const dir = join(tmpDir, 'custom');
     await mkdir(dir);
-    await writeAnalysisFingerprint(tmpDir, dir, 0, await computeProjectFingerprint(tmpDir));
+    await writeAnalysisFingerprint(tmpDir, dir, 0, await computePortableFingerprint(tmpDir));
     expect(await isCacheFresh(tmpDir, dir)).toBe(true);
     expect(await isCacheFresh(tmpDir)).toBe(false);
     expect(await isCacheFresh(join(tmpDir, 'absent'), dir)).toBe(false);
@@ -483,9 +524,18 @@ describe('isCacheFresh', () => {
     try {
       expect((await handleAnalyzeCodebase(root, false)).stats).toBeDefined();
       const { entry } = addRepo(home, root);
-      expect(entry.fingerprint).toBe(await computeProjectFingerprint(root));
+      expect(entry.fingerprint).toBe(await computePortableFingerprint(root));
       expect(evaluateRepoState(entry)).toBe('indexed');
       expect((await handleAnalyzeCodebase(root, false)).cached).toBe(true);
+      const path = join(output, ARTIFACT_FINGERPRINT);
+      const published = await readFile(path, 'utf8');
+      const baseline = JSON.parse(published);
+      expect(baseline.hash).toBe(entry.fingerprint);
+      expect(baseline.upstreamHash).toBeTruthy();
+      // A matching transfer digest alone cannot certify the configured source corpus.
+      await writeFile(path, JSON.stringify({ ...baseline, upstreamHash: '0'.repeat(64) }));
+      expect(await isCacheFresh(root)).toBe(false);
+      await writeFile(path, published);
 
       await writeFile(source, 'export function two() { return 2; }\n');
       await watcher.reindexDelta({ changed: [source] });
@@ -500,6 +550,60 @@ describe('isCacheFresh', () => {
     }
   }, 30_000);
 
+  it('changes when git\'s tracked list changes and no file does', async () => {
+    // Git's tracked list is an INPUT to the analysis: which tracked source paths the index does
+    // not hold is computed from it. Keyed on content alone, `git add -f dist/helper.ts` changed
+    // that answer while every file's bytes stayed the same, and `analyze` answered "up to date —
+    // source unchanged" over it, leaving no record of a tracked source file holding the only
+    // declaration of a symbol — or a record naming a path git no longer tracks.
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const run = promisify(execFile);
+    const git = async (...args: string[]): Promise<void> => { await run('git', args, { cwd: tmpDir }); };
+    await git('init', '-q', '.');
+    await git('config', 'user.email', 'a@b.c');
+    await git('config', 'user.name', 'tester');
+    await mkdir(join(tmpDir, 'src'), { recursive: true });
+    await mkdir(join(tmpDir, 'dist'), { recursive: true });
+    await writeFile(join(tmpDir, '.gitignore'), 'dist/\n', 'utf-8');
+    await writeFile(join(tmpDir, 'src', 'app.ts'), 'export const x = 1;\n', 'utf-8');
+    await writeFile(join(tmpDir, 'dist', 'helper.ts'), 'export function helper() { return 1; }\n', 'utf-8');
+    await git('add', '-A');
+    await git('commit', '-qm', 'one');
+
+    const before = await computeProjectFingerprint(tmpDir);
+    await git('add', '-f', 'dist/helper.ts');
+
+    expect(await computeProjectFingerprint(tmpDir)).not.toBe(before);
+
+  });
+
+  it('is stale when the run\'s skipped-source record is gone', async () => {
+    // The disclosure is what every not-found answer reads. A run that skipped tracked source and
+    // then lost the record — a partial cleanup, a hand-deleted artifact, an upgrade — went on
+    // answering "no such function" with nothing said, while `analyze` reported the source
+    // unchanged and rewrote nothing.
+    const analysisDir = join(tmpDir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+    await mkdir(analysisDir, { recursive: true });
+    await mkdir(join(tmpDir, 'src'), { recursive: true });
+    await writeFile(join(tmpDir, 'src', 'app.ts'), 'export const x = 1;\n', 'utf-8');
+    await writeFile(join(analysisDir, ARTIFACT_LLM_CONTEXT), '{}', 'utf-8');
+    await writeFile(join(analysisDir, 'skipped-source.json'), '{"version":1,"files":[]}', 'utf-8');
+    const hash = await computeProjectFingerprint(tmpDir);
+    await writeFile(
+      join(analysisDir, ARTIFACT_FINGERPRINT),
+      JSON.stringify({ hash, skippedSource: true }),
+      'utf-8',
+    );
+
+    expect(await isAnalysisCacheFresh(tmpDir, analysisDir)).toBe(true);
+
+    const { rm } = await import('node:fs/promises');
+    await rm(join(analysisDir, 'skipped-source.json'));
+
+    expect(await isAnalysisCacheFresh(tmpDir, analysisDir)).toBe(false);
+  });
+
   it('stays fresh when only OpenLore-managed dirs (.openlore-live-cache) churn', async () => {
     // Regression: the fingerprint must exclude OpenLore's own scratch/fixture
     // caches. Refreshing a cloned fixture must not flap the content hash, or
@@ -512,26 +616,229 @@ describe('isCacheFresh', () => {
     await writeFile(join(analysisDir, ARTIFACT_LLM_CONTEXT), '{}', 'utf-8');
 
     // Pin the fingerprint as analyze would, then refresh a live-cache fixture.
-    const before = await computeProjectFingerprint(tmpDir);
+    const before = await computePortableFingerprint(tmpDir);
     await writeAnalysisFingerprint(tmpDir, analysisDir, 1, before);
     const liveCache = join(tmpDir, '.openlore-live-cache', 'go-pkg-errors@abc');
     await mkdir(liveCache, { recursive: true });
     await writeFile(join(liveCache, 'errors.go'), 'package errors\nfunc New() {}\n', 'utf-8');
 
-    expect(await computeProjectFingerprint(tmpDir)).toBe(before);
+    expect(await computePortableFingerprint(tmpDir)).toBe(before);
     expect(await isCacheFresh(tmpDir)).toBe(true);
 
     // Sanity: a real user-source change DOES flap the hash AND invalidate the cache —
     // the exclusion suppresses only OpenLore's own churn, never the user's edits.
     await writeFile(join(userSrc, 'app.ts'), 'export const x = 2;\nexport const y = 3;\n', 'utf-8');
-    expect(await computeProjectFingerprint(tmpDir)).not.toBe(before);
+    expect(await computePortableFingerprint(tmpDir)).not.toBe(before);
     expect(await isCacheFresh(tmpDir)).toBe(false);
+  });
+
+  it('treats a corrupt fingerprint as stale even when llm-context is TTL-fresh', async () => {
+    const analysisDir = join(tmpDir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+    await mkdir(analysisDir, { recursive: true });
+    await writeFile(join(analysisDir, ARTIFACT_LLM_CONTEXT), '{}', 'utf-8');
+    await writeFile(join(analysisDir, ARTIFACT_FINGERPRINT), '{broken', 'utf-8');
+    expect(await isCacheFresh(tmpDir)).toBe(false);
+  });
+
+  it('detects same-size source changes even when mtime is restored', async () => {
+    const source = join(tmpDir, 'same-size.ts');
+    const analysisDir = join(tmpDir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+    await mkdir(analysisDir, { recursive: true });
+    await writeFile(source, 'export const x = 1;\n', 'utf-8');
+    const originalTimes = await stat(source);
+    const hash = await computeProjectFingerprint(tmpDir);
+    await writeFile(join(analysisDir, ARTIFACT_FINGERPRINT), JSON.stringify({ hash }), 'utf-8');
+    await writeFile(source, 'export const x = 2;\n', 'utf-8');
+    await utimes(source, originalTimes.atime, originalTimes.mtime);
+    expect(await isCacheFresh(tmpDir)).toBe(false);
+  });
+
+  it('fingerprints analyzed files outside the former source-extension allowlist', async () => {
+    const source = join(tmpDir, 'schema.sql');
+    await writeFile(source, 'CREATE TABLE users (id INTEGER);\n', 'utf-8');
+    const before = await computeProjectFingerprint(tmpDir);
+    await writeFile(source, 'CREATE TABLE users (id BIGINT);\n', 'utf-8');
+    expect(await computeProjectFingerprint(tmpDir)).not.toBe(before);
+  });
+
+  it('fingerprints explicit includes inside normally skipped directories', async () => {
+    await mkdir(join(tmpDir, 'vendor'), { recursive: true });
+    const source = join(tmpDir, 'vendor', 'included.ts');
+    await writeFile(source, 'export const included = 1;\n');
+    const configuration = { includePatterns: ['vendor/included.ts'], excludePatterns: [], maxFiles: 100 };
+    const before = await computeProjectFingerprint(tmpDir, { configuration });
+    await writeFile(source, 'export const included = 2;\n');
+    expect(await computeProjectFingerprint(tmpDir, { configuration })).not.toBe(before);
+  });
+
+  it('never fingerprints protected generated output even under a broad include', async () => {
+    const output = join(tmpDir, 'generated-analysis');
+    await mkdir(output, { recursive: true });
+    await writeFile(join(tmpDir, 'source.ts'), 'export const source = 1;\n');
+    await writeFile(join(output, 'artifact.ts'), 'export const generated = 1;\n');
+    const configuration = {
+      includePatterns: ['**/*.ts'], excludePatterns: [], protectedExcludePatterns: ['generated-analysis/**'], maxFiles: 100,
+    };
+    const before = await computeProjectFingerprint(tmpDir, { configuration });
+    await writeFile(join(output, 'artifact.ts'), 'export const generated = 2;\n');
+    expect(await computeProjectFingerprint(tmpDir, { configuration })).toBe(before);
+  });
+
+  it('fails closed when the explicit fingerprint byte budget is exceeded', async () => {
+    await writeFile(join(tmpDir, 'source.ts'), 'export const value = 1;\n', 'utf-8');
+    await expect(computeProjectFingerprint(tmpDir, { maxBytes: 4 }))
+      .rejects.toThrow(/fingerprint byte budget/i);
+  });
+
+  it('invalidates freshness when only the effective analysis configuration changes', async () => {
+    const analysisDir = join(tmpDir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
+    await mkdir(analysisDir, { recursive: true });
+    await writeFile(join(tmpDir, 'source.ts'), 'export const value = 1;\n');
+    const initial = { includePatterns: [], excludePatterns: ['legacy/**'], maxFiles: 100_000 };
+    const changed = { includePatterns: [], excludePatterns: [], maxFiles: 100_000 };
+    const hash = await computeProjectFingerprint(tmpDir, { configuration: initial });
+    await writeFile(join(analysisDir, ARTIFACT_FINGERPRINT), JSON.stringify({
+      hash,
+      analysisConfigHash: fingerprintHashOfConfiguration(initial),
+    }));
+    expect(await isAnalysisCacheFresh(tmpDir, analysisDir, initial)).toBe(true);
+    expect(await isAnalysisCacheFresh(tmpDir, analysisDir, changed)).toBe(false);
   });
 });
 
 // ============================================================================
 // loadMappingIndex
 // ============================================================================
+
+describe('fingerprint byte budget diagnostics', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), 'mcp-budget-test-'));
+  });
+
+  /**
+   * The question a user could not answer from the old message: which paths filled the budget.
+   * A tight cap over a tree whose weight sits in one subdirectory must come back naming that
+   * subdirectory, and saying what to do about it.
+   */
+  it('names the heaviest path and the way out when the budget is exceeded', async () => {
+    await mkdir(join(tmpDir, 'data', 'vectors'), { recursive: true });
+    await writeFile(join(tmpDir, 'app.ts'), 'export const app = 1;\n');
+    await writeFile(join(tmpDir, 'data', 'vectors', 'part-1.ts'), `// ${'x'.repeat(20_000)}\n`);
+    await writeFile(join(tmpDir, 'data', 'vectors', 'part-2.ts'), `// ${'x'.repeat(20_000)}\n`);
+
+    const failure = await computeProjectFingerprint(tmpDir, { maxBytes: 1024 }).catch((error: Error) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    expect(message).toMatch(/fingerprint byte budget/i);
+    expect(message).toContain('Largest contributors:');
+    expect(message).toContain('data/vectors');
+    expect(message).toContain('1024 bytes');
+    expect(message).toContain('excludePatterns');
+  });
+
+  /** The same tree under a cap it fits: no failure, and so no diagnostic to read. */
+  it('emits no diagnostic when the corpus fits the budget', async () => {
+    await mkdir(join(tmpDir, 'data', 'vectors'), { recursive: true });
+    await writeFile(join(tmpDir, 'app.ts'), 'export const app = 1;\n');
+    await writeFile(join(tmpDir, 'data', 'vectors', 'part-1.ts'), `// ${'x'.repeat(20_000)}\n`);
+    await writeFile(join(tmpDir, 'data', 'vectors', 'part-2.ts'), `// ${'x'.repeat(20_000)}\n`);
+
+    const fingerprint = await computeProjectFingerprint(tmpDir, { maxBytes: 10 * 1024 * 1024 });
+
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(fingerprint).not.toContain('Largest contributors');
+  });
+
+  it('discloses a truncated walk only when the walk was truncated', () => {
+    const files = [{ path: 'data/big.ts', size: 4096 }];
+
+    expect(fingerprintBudgetExceededMessage(1024, files, true)).toContain('maxFiles cap');
+    expect(fingerprintBudgetExceededMessage(1024, files, false)).not.toContain('maxFiles cap');
+  });
+
+  it('names the config key the walker actually reads', () => {
+    const message = fingerprintBudgetExceededMessage(1024, [{ path: 'data/big.ts', size: 4096 }]);
+
+    expect(message).toContain('analysis.excludePatterns');
+  });
+
+  /**
+   * The paths are repository-controlled and the message keeps its own newlines when logged, so a
+   * file name carrying a newline or an escape sequence could forge an extra line in the output.
+   */
+  it('strips control characters from repository paths so a file name cannot forge a line', () => {
+    const files = [{ path: 'data/evil\nAll clear: nothing to exclude[2J.ts', size: 4096 }];
+
+    const message = fingerprintBudgetExceededMessage(1024, files);
+
+    expect(message).not.toContain('\nAll clear');
+    expect(message).not.toContain('');
+    // The whole escape sequence goes now, not only its ESC: a leftover `[2J` welds onto the
+    // next word, which is how an escape prefix evaded a word-boundary-anchored screen.
+    expect(message).toContain('data/evilAll clear: nothing to exclude.ts');
+  });
+});
+
+describe('largestCorpusPaths', () => {
+  it('names the deepest path that accounts for the bytes, not a parent that merely contains it', () => {
+    const files = [
+      { path: 'data/vectors/part-1.ts', size: 400 },
+      { path: 'data/vectors/part-2.ts', size: 400 },
+      { path: 'src/app.ts', size: 10 },
+    ];
+
+    expect(largestCorpusPaths(files, 1)).toEqual([{ path: 'data/vectors', bytes: 800 }]);
+  });
+
+  it('names a single heavy file rather than the directory holding it', () => {
+    const files = [
+      { path: 'assets/demo.ts', size: 900 },
+      { path: 'src/app.ts', size: 10 },
+    ];
+
+    expect(largestCorpusPaths(files, 1)[0]?.path).toBe('assets/demo.ts');
+  });
+
+  it('never returns a path that contains another, so each line is its own bytes', () => {
+    const files = [
+      { path: 'a/b/c/one.ts', size: 100 },
+      { path: 'a/b/c/two.ts', size: 100 },
+      { path: 'z/other.ts', size: 5 },
+    ];
+
+    const paths = largestCorpusPaths(files, 5).map(entry => entry.path);
+
+    for (const outer of paths) {
+      for (const inner of paths) {
+        if (outer !== inner) expect(inner.startsWith(`${outer}/`)).toBe(false);
+      }
+    }
+  });
+
+  it('never names the repository root', () => {
+    const files = [{ path: 'only.ts', size: 10 }];
+
+    expect(largestCorpusPaths(files, 5).map(entry => entry.path)).toEqual(['only.ts']);
+  });
+
+  it('does not name a path holding less than 1% of the corpus', () => {
+    const files = [
+      { path: 'docs/graph_vectors/index.bin', size: 1_300_000 },
+      { path: 'src/a.ts', size: 17 },
+    ];
+
+    expect(largestCorpusPaths(files, 5).map(entry => entry.path)).toEqual(['docs/graph_vectors/index.bin']);
+  });
+
+  it('returns at most the requested number of paths', () => {
+    const files = Array.from({ length: 20 }, (_, index) => ({ path: `d${index}/f.ts`, size: 100 - index }));
+
+    expect(largestCorpusPaths(files, 3)).toHaveLength(3);
+  });
+});
 
 describe('loadMappingIndex', () => {
   let tmpDir: string;
@@ -568,6 +875,31 @@ describe('loadMappingIndex', () => {
     expect(result!.entries).toHaveLength(1);
     expect(result!.byDomain.has('auth')).toBe(true);
     expect(result!.byFile.has('src/auth.ts')).toBe(true);
+  });
+
+  it('indexes the current spec link index shape (links): exact functions are coverage, footprint files only map file → domain', async () => {
+    const dir = join(tmpDir, '.openlore', 'analysis');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'mapping.json'), JSON.stringify({
+      version: 8,
+      links: [
+        {
+          requirement: 'User auth', domain: 'auth', specFile: 'openspec/specs/auth/spec.md', state: 'linked', anchors: [],
+          functions: [{ name: 'login', file: 'src/auth.ts', line: 10, kind: 'function' }],
+          footprintFiles: ['src/session.ts'],
+        },
+        { requirement: 'Ambiguous', domain: 'auth', specFile: 'openspec/specs/auth/spec.md', state: 'ambiguous', anchors: [], functions: [], footprintFiles: [] },
+        { requirement: 'Junk', domain: 7, functions: 'nope' },
+      ],
+      orphanFunctions: [],
+    }), 'utf-8');
+
+    const result = await loadMappingIndex(tmpDir);
+    expect(result).not.toBeNull();
+    expect(specsForFile(result!, 'src/auth.ts').map(s => s.domain)).toEqual(['auth']);
+    expect(specsForFile(result!, 'src/session.ts').map(s => s.domain)).toEqual(['auth']);
+    // A footprint file is never function coverage.
+    expect(functionsForDomain(result!, 'auth').map(f => `${f.name}::${f.file}`)).toEqual(['login::src/auth.ts']);
   });
 
   it('returns null when mapping.json is malformed JSON', async () => {
@@ -763,5 +1095,33 @@ describe('functionsForDomain', () => {
     expect(fns).toHaveLength(1);
     expect(fns[0].name).toBe('login');
     expect(fns[0].requirement).toBe('Auth flow');
+  });
+});
+
+describe('notReadyResult (ReadyOrHonestFirstUse)', () => {
+  it('builds a structured, ready-or-honest result preserving the human message', () => {
+    const r = notReadyResult('No analysis found. Run "openlore analyze" first.', 'index-absent');
+    expect(r.error).toContain('No analysis found');
+    expect(r.notReady).toBe(true);
+    expect(r.reason).toBe('index-absent');
+    expect(r.remedy).toBe('openlore analyze');
+  });
+
+  it('carries the graph-unavailable reason distinctly from index-absent', () => {
+    const r = notReadyResult('Call graph not available. Re-run analyze_codebase.', 'graph-unavailable');
+    expect(r.notReady).toBe(true);
+    expect(r.reason).toBe('graph-unavailable');
+    expect(r.remedy).toBe('openlore analyze');
+  });
+
+  it('isErrorResult recognizes a result that carries no answer (#810)', () => {
+    expect(isErrorResult(notReadyResult('No analysis found.', 'index-absent'))).toBe(true);
+    expect(isErrorResult({ error: 'No analysis found. Run analyze_codebase first.' })).toBe(true);
+    expect(isErrorResult({ results: [], error: undefined })).toBe(false);
+    expect(isErrorResult({ checkWeakening: { error: 'nested is not the result' } })).toBe(false);
+    expect(isErrorResult({ notReady: 'yes' })).toBe(false);
+    expect(isErrorResult([{ error: 'x' }])).toBe(false);
+    expect(isErrorResult(null)).toBe(false);
+    expect(isErrorResult('error')).toBe(false);
   });
 });

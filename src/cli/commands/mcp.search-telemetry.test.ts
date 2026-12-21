@@ -50,7 +50,7 @@ const serverEnv = (): Record<string, string> => {
 const connect = async (cwd: string): Promise<Client> => {
   const c = new Client({ name: 'openlore-search-telemetry-test', version: '1.0.0' });
   await c.connect(new StdioClientTransport({
-    command: TSX, args: [CLI, 'mcp', '--no-watch-auto'], cwd, env: serverEnv(), stderr: 'ignore',
+    command: TSX, args: [CLI, 'mcp', '--no-watch-auto', '--all-tools'], cwd, env: serverEnv(), stderr: 'ignore',
   }));
   return c;
 };
@@ -115,7 +115,7 @@ function consumersFixture(): { root: string; api: string; home: string; store: s
   writeFileSync(join(api, 'stories', 'US-1.md'), '# US-1\n\n## Tasks\n\n- [ ] do it\n');
   mkdirSync(join(home, '.openlore'), { recursive: true });
   writeFileSync(join(home, '.openlore', 'config.json'), JSON.stringify({
-    version: '1.0.0', projectType: 'library', openspecPath: 'openspec',
+    version: '1.0.0', projectType: 'nodejs', openspecPath: 'openspec',
     analysis: { maxFiles: 1000, includePatterns: [], excludePatterns: [] },
     generation: { model: 'x', domains: 'auto' },
     createdAt: new Date().toISOString(), lastRun: null,
@@ -140,7 +140,8 @@ describe('openlore mcp: состояние поискового индекса �
     client = await connect(repo);
     for (const [tool, args] of SEARCHES) {
       const res = await call(client, tool, { directory: repo, ...args });
-      expect(res.isError, `${tool}: ответ агенту не должен меняться`).toBeFalsy();
+      // A missing source for search_specs is a state. An unservable analysis is a tool error.
+      expect(!!res.isError, `${tool}: ${res.text}`).toBe(tool !== 'search_specs');
       expect(res.text, `${tool}: агент видит недоступность`).toMatch(/unavailable|No saved search index|No requested search index/);
     }
 
@@ -229,7 +230,7 @@ describe('openlore mcp: состояние поискового индекса �
     });
     const ws = responses.working_set_context as Record<string, unknown>;
     expect(Object.keys(ws).sort()).toEqual(['bound', 'change', 'findings', 'items', 'ready', 'store', 'summary', 'targets']);
-    expect(ws.store).toEqual({ name: 'plans', path: store });
+    expect(ws.store).toEqual({ name: 'plans', path: store, provenance: 'local-unreviewed' });
     expect(ws.targets).toEqual([{
       target: 'api', briefed: false, reason: MISSING, insertionPoints: [], specDomains: [], anchoredIntent: [],
     }]);

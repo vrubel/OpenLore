@@ -25,7 +25,7 @@ export function graphKey(path: string, create = false) {
   const saved = savedGraphKey(dir);
   if (saved) return saved;
   const old = legacyGraphKey(dir);
-  if (request<string | undefined>({ key: old, op: 'version' })) return bindGraphKey(dir, old);
+  if (request<string | undefined>({ key: old, op: 'version' })) return create ? bindGraphKey(dir, old) : old;
   return create ? bindGraphKey(dir) : savedGraphKey(dir) ?? old;
 }
 

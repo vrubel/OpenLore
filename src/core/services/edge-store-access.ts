@@ -53,7 +53,11 @@ export function openEdgeStoreForPerimeter(analysisDir: string): EdgeStoreOpenRes
 
   if (isPathAllowed(dbPath, 'write')) {
     try {
-      return { store: EdgeStore.open(dbPath) };
+      const store = EdgeStore.open(dbPath);
+      if (!store.notReady) return { store };
+      const { reason, message } = store.notReady;
+      store.close();
+      return { store: null, withheld: reason === 'schema-mismatch' ? 'schema-needs-rebuild' : 'unopenable-read-only', reason: message };
     } catch (err) {
       return {
         store: null,

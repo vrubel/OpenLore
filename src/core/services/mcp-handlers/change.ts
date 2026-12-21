@@ -2,7 +2,8 @@
  * MCP tool handler: generate_change_proposal
  *
  * Given a story description (BMAD story, free-form intent, or spec delta request),
- * produces a populated OpenSpec change proposal at openspec/changes/{slug}/proposal.md.
+ * produces a populated OpenSpec change proposal at <spec root>/changes/{slug}/proposal.md
+ * (the spec root is the configured `openspecPath`, default `openspec`).
  *
  * The proposal is built from pure structural analysis — no LLM required:
  *   - orient()        → affected functions, spec domains, insertion points
@@ -10,7 +11,8 @@
  *   - analyze_impact()→ risk scores for the top 2 functions
  */
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { noteRepoContentWritten } from '../provenance-request.js';
 import { join } from 'node:path';
 import { validateDirectory, safeJoin } from './utils.js';
 import { handleOrient, orientUnavailableReason, withSearchLanes } from './orient.js';
@@ -18,6 +20,8 @@ import { handleSearchSpecs } from './semantic.js';
 import { handleAnalyzeImpact } from './graph.js';
 import { writeTarget } from '../write-target.js';
 import type { IndexCapability } from '../../analyzer/index-capabilities.js';
+import { confinedAtomicWriteFile, confinedWriteFile } from '../../../utils/path-confinement.js';
+import { configuredSpecRoot, specRootPath } from './spec-paths.js';
 
 // ============================================================================
 // INTERNAL TYPES  (narrow slices of handler outputs we actually use)
@@ -143,7 +147,7 @@ function buildProposal(
   } else {
     lines.push('## Spec Domains Affected');
     lines.push('');
-    lines.push('> No spec domains found. Run `openlore generate` to create specs from this codebase.');
+    lines.push('> No spec domain matched this change.');
     lines.push('');
   }
 
@@ -297,9 +301,12 @@ export async function handleGenerateChangeProposal(
     return { error: 'Invalid slug. Use alphanumeric characters and hyphens, e.g. "add-payment-retry".' };
   }
 
-  // Perimeter-derived write target: `join` alone would follow a symlinked
-  // `openspec/` (or `changes/`) out of the granted root.
-  const changeDir = writeTarget(absDir, 'openspec', 'changes', safeSlug);
+  // The change goes under this project's spec root, not a fixed `openspec/`: a repo with
+  // `openspecPath: "docs"` keeps its changes in `docs/changes/`.
+  const specRoot = await configuredSpecRoot(absDir);
+  const changeRel = specRootPath(specRoot.relative, `changes/${safeSlug}`);
+  safeJoin(absDir, changeRel);
+  const changeDir = writeTarget(absDir, changeRel);
   const proposalPath = join(changeDir, 'proposal.md');
 
   const generatedAt = new Date().toISOString().split('T')[0];
@@ -312,6 +319,7 @@ export async function handleGenerateChangeProposal(
 
   const orient = orientRaw as OrientResult;
   const specSearch = specSearchRaw as SpecSearchResult;
+  const specSearchError = specSearch.error ?? (specSearch.index?.mode === 'unavailable' ? specSearch.index.reason?.message : undefined);
 
   // ── Impact analysis on top 2 functions (best-effort) ──────────────────────
   const topFunctions = (orient.relevantFunctions ?? []).slice(0, 2);
@@ -339,8 +347,9 @@ export async function handleGenerateChangeProposal(
   );
 
   // ── Write to disk ──────────────────────────────────────────────────────────
-  await mkdir(changeDir, { recursive: true });
-  await writeFile(proposalPath, content, 'utf8');
+  // Confined and atomic: a committed symlink at `proposal.md` is replaced, never written through.
+  // The funnel also drops the request's provenance read (change: bound-orient-git-work).
+  await confinedAtomicWriteFile(absDir, proposalPath, content);
 
   // ── Summary ────────────────────────────────────────────────────────────────
   const domains = (orient.specDomains ?? []).map(d => d.domain);
@@ -351,7 +360,9 @@ export async function handleGenerateChangeProposal(
   // orient's code lane goes to telemetry beside the result, never into it (D11).
   return withSearchLanes({
     slug: safeSlug,
-    proposalPath: join('openspec', 'changes', safeSlug, 'proposal.md'),
+    // Served field — POSIX-separated on every OS, like every other path OpenLore
+    // returns (a Windows agent shouldn't get `openspec\changes\…` here).
+    proposalPath: `${changeRel}/proposal.md`,
     domainsAffected: domains,
     functionsFound: (orient.relevantFunctions ?? []).length,
     requirementsTouched: (specSearch.results ?? []).length,
@@ -359,9 +370,9 @@ export async function handleGenerateChangeProposal(
     riskLevel: maxRisk !== null
       ? (maxRisk < 40 ? 'low' : maxRisk < 70 ? 'medium' : maxRisk < 85 ? 'high' : 'critical')
       : 'unknown',
-    nextStep: `Review and complete openspec/changes/${safeSlug}/proposal.md, then run: openspec specs ${safeSlug}`,
+    nextStep: `Review and complete ${changeRel}/proposal.md, then run: openspec specs ${safeSlug}`,
     orientErrors: orientFailures(orient),
-    specSearchErrors: specSearch.error ? [specSearch.error] : [],
+    specSearchErrors: specSearchError ? [specSearchError] : [],
     // Two lanes: orient's code lane and this tool's own spec search (D11).
   }, [orient.indexes?.functions, specSearch.index]);
 }
@@ -528,7 +539,12 @@ export async function handleAnnotateStory(
   const riskBlock = buildRiskContextBlock(orient, impacts, generatedAt);
   const patched = patchRiskContext(original, riskBlock);
 
-  await writeFile(absStory, patched, 'utf8');
+  await confinedWriteFile(absDir, absStory, patched);
+  // Not an atomic-write funnel, so the request's provenance read is dropped here by hand: this
+  // handler runs inside `dispatchTool`'s scope, and a read taken earlier in the request describes
+  // the corpus before this file (change: bound-orient-git-work).
+  noteRepoContentWritten();
+
 
   // ── Summary ────────────────────────────────────────────────────────────────
   const maxRisk = impacts.length > 0

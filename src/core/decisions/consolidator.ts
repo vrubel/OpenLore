@@ -12,8 +12,15 @@ import { logger } from '../../utils/logger.js';
 import type { LLMService } from '../services/llm-service.js';
 import type { PendingDecision, DecisionStore, SpecMap, DecisionScope } from '../../types/index.js';
 import { makeDecisionId } from './store.js';
+import {
+  authorStatementOf,
+  computeDraftDispositions,
+  contentWasRewritten,
+  type DraftDisposition,
+} from './disposition.js';
 import { parseJSON } from '../../utils/misc.js';
 import { matchFileToDomains } from '../drift/spec-mapper.js';
+import { createPromptBoundary } from '../../utils/prompt-boundary.js';
 
 const SYSTEM_PROMPT = `You are an architectural decision consolidator for a software project.
 
@@ -88,13 +95,37 @@ interface ConsolidatedRaw {
   affectedDomains: string[];
   affectedFiles: string[];
   proposedRequirement: string | null;
-  supersededIds: string[];
-  scope?: string;
+  supersededIds?: string[];
+  scope?: DecisionScope;
+}
+
+const DECISION_SCOPES = new Set<DecisionScope>(['local', 'component', 'cross-domain', 'system']);
+
+function isConsolidatedRaw(value: unknown): value is ConsolidatedRaw {
+  if (!value || typeof value !== 'object') return false;
+  const item = value as Record<string, unknown>;
+  const strings = (candidate: unknown): candidate is string[] =>
+    Array.isArray(candidate) && candidate.every((entry) => typeof entry === 'string');
+  return (item.id === undefined || typeof item.id === 'string')
+    && typeof item.title === 'string'
+    && typeof item.rationale === 'string'
+    && typeof item.consequences === 'string'
+    && strings(item.affectedDomains)
+    && strings(item.affectedFiles)
+    && (item.proposedRequirement === null || typeof item.proposedRequirement === 'string')
+    && (item.supersededIds === undefined || strings(item.supersededIds))
+    && (item.scope === undefined || DECISION_SCOPES.has(item.scope as DecisionScope));
 }
 
 export interface ConsolidateResult {
   decisions: PendingDecision[];
   supersededIds: string[];
+  /**
+   * One terminal verdict per INPUT draft (change: explain-decision-rejection).
+   * `dispositions.length === drafts.length` always — a draft can no longer leave
+   * consolidation without a reason the author can read.
+   */
+  dispositions: DraftDisposition[];
 }
 
 export async function consolidateDrafts(
@@ -103,12 +134,10 @@ export async function consolidateDrafts(
   specMap?: SpecMap,
 ): Promise<ConsolidateResult> {
   const drafts = store.decisions.filter((d) => d.status === 'draft');
-  if (drafts.length === 0) return { decisions: [], supersededIds: [] };
+  if (drafts.length === 0) return { decisions: [], supersededIds: [], dispositions: [] };
 
-  // Non-draft decisions passed to LLM so it can reuse their IDs when the same concept recurs.
-  // Includes 'synced' intentionally — if a synced concept resurfaces in a new session, the LLM
-  // should reuse the stable ID for traceability rather than minting a duplicate. Synced decisions
-  // are purged from the store after sync, so this set is empty in the common case.
+  // Non-draft decisions are context only. Their durable IDs may not be reused by
+  // LLM output because replaceDecisions() overwrites matching records.
   const existing = store.decisions.filter((d) => d.status !== 'draft' && d.status !== 'rejected' && d.status !== 'phantom');
   const existingIds = new Set(existing.map((d) => d.id));
   // A consolidated decision that echoes back its source DRAFT's id should keep that
@@ -116,7 +145,13 @@ export async function consolidateDrafts(
   // drafts. Without this, a single-draft consolidation re-mints a fresh id from the
   // (LLM-reworded) title, so the gate advertises an id that no longer maps to the
   // recorded draft, and approve/sync operate on a different logical record.
-  const reusableIds = new Set([...existingIds, ...drafts.map((d) => d.id)]);
+  const draftIds = new Set(drafts.map((d) => d.id));
+  const knownIds = new Set([...existingIds, ...draftIds]);
+  const declaredSupersessionIds = new Set(
+    drafts
+      .map((d) => d.supersedes)
+      .filter((id): id is string => typeof id === 'string' && knownIds.has(id)),
+  );
 
   const userContent = JSON.stringify(
     {
@@ -141,34 +176,77 @@ export async function consolidateDrafts(
     2,
   );
 
+  const boundary = createPromptBoundary();
   const response = await llm.complete({
-    systemPrompt: SYSTEM_PROMPT,
-    userPrompt: userContent,
+    systemPrompt: `${SYSTEM_PROMPT}\n\n${boundary.instruction}`,
+    userPrompt: boundary.wrap(userContent),
     maxTokens: DECISIONS_CONSOLIDATION_MAX_TOKENS,
     temperature: 0.1,
   });
   const raw = response.content;
 
-  const consolidated = parseJSON<ConsolidatedRaw[]>(raw, []);
+  if (response.finishReason === 'length') {
+    throw new Error(
+      `decision consolidation response truncated at ${DECISIONS_CONSOLIDATION_MAX_TOKENS.toLocaleString('en-US')} tokens — ` +
+      'decisions may be lost; raise the cap or reduce scope',
+    );
+  }
+  if (response.finishReason === 'error') {
+    throw new Error('decision consolidation response ended with a provider error; no decisions were accepted');
+  }
 
-  if (consolidated.length === 0 && drafts.length > 0) {
+  const parsed = parseJSON<unknown>(raw, null);
+  if (!Array.isArray(parsed)) {
+    if (response.usage?.outputTokens >= DECISIONS_CONSOLIDATION_MAX_TOKENS) {
+      throw new Error(
+        `decision consolidation response truncated at ${DECISIONS_CONSOLIDATION_MAX_TOKENS.toLocaleString('en-US')} tokens — ` +
+        'decisions may be lost; raise the cap or reduce scope',
+      );
+    }
+    throw new Error('decision consolidation returned invalid structured output');
+  }
+  const consolidated = parsed.filter(isConsolidatedRaw);
+  const malformedCount = parsed.length - consolidated.length;
+  if (malformedCount > 0) {
+    logger.warning(`decision consolidation skipped ${malformedCount} malformed decision ${malformedCount === 1 ? 'entry' : 'entries'}`);
+  }
+
+  if (parsed.length === 0 && drafts.length > 0) {
     logger.warning(`consolidation returned 0 decisions from ${drafts.length} drafts — LLM response: ${raw.slice(0, 300)}`);
   }
 
   const now = new Date().toISOString();
-  const allSupersededIds = consolidated.flatMap((c) => c.supersededIds ?? []);
+  // Supersession is a durable state transition. The LLM may preserve a target
+  // explicitly declared by a recorded draft, but may never invent one merely
+  // because it knows a real decision id.
+  const allSupersededIds = consolidated
+    .flatMap((c) => c.supersededIds ?? [])
+    .filter((id) => declaredSupersessionIds.has(id));
+
+  const draftById = new Map(drafts.map((d) => [d.id, d]));
 
   const decisions = consolidated.map((c): PendingDecision => {
     // Remap LLM-produced domain names to spec-map ground truth using affectedFiles.
     // Falls back to LLM names if specMap is absent or files yield no match.
     const resolvedDomains = resolveDomainsFromFiles(c.affectedFiles, c.affectedDomains, specMap);
     const domain = resolvedDomains[0] ?? 'unknown';
-    // Prefer LLM-supplied ID when it matches a known existing decision — this is the
-    // traceability anchor that prevents duplicate IDs across consolidation runs.
+    // Reuse only the source draft's ID. A known durable ID from the context is
+    // never a replacement target unless an explicit draft supersession retires it.
     const id =
-      c.id && reusableIds.has(c.id)
+      c.id && draftIds.has(c.id)
         ? c.id
         : makeDecisionId(store.sessionId, domain, c.title);
+    // Preserve the author's words when the consolidator re-derived the wording.
+    // The served content stays `llm-extracted` — what changes is that the text
+    // the agent actually wrote is no longer discarded without trace.
+    const source = draftById.get(id);
+    const authorStatement = source && contentWasRewritten(source, {
+      ...source, title: c.title, rationale: c.rationale,
+    }) ? authorStatementOf(source) : undefined;
+    const authorScope = source?.authorScope && DECISION_SCOPES.has(source.authorScope)
+      ? source.authorScope
+      : undefined;
+
     return {
       id,
       status: 'consolidated',
@@ -178,16 +256,50 @@ export async function consolidateDrafts(
       proposedRequirement: c.proposedRequirement,
       affectedDomains: resolvedDomains,
       affectedFiles: c.affectedFiles,
-      scope: (c.scope as DecisionScope) ?? 'component',
+      // An author's explicit scope outranks the model's classification; the store is
+      // repo content, so it is honoured only when it is a known scope. (issue #512)
+      ...(authorScope ? { scope: authorScope, authorScope } : { scope: c.scope ?? 'component' }),
       confidence: 'medium',
+      contentOrigin: 'llm-extracted',
       sessionId: store.sessionId,
       recordedAt: now,
       consolidatedAt: now,
       syncedToSpecs: [],
+      ...(authorStatement ? { authorStatement } : {}),
+      ...(source?.constraints ? { constraints: source.constraints } : {}),
     };
   });
 
-  return { decisions, supersededIds: allSupersededIds };
+  const droppedConstrained = drafts
+    .filter((draft) => draft.constraints && !decisions.some((decision) => decision.id === draft.id))
+    .map((draft) => draft.id)
+    .sort();
+  if (droppedConstrained.length > 0) {
+    throw new Error(
+      `Consolidation cannot merge or omit constrained decision draft(s): ${droppedConstrained.join(', ')}. ` +
+      'Constraint identity must remain outside LLM authority.',
+    );
+  }
+
+  // One verdict per input draft — including the drafts the LLM did not return.
+  let dispositions = computeDraftDispositions({
+    drafts,
+    consolidated: decisions,
+    supersededIds: allSupersededIds,
+  });
+  if (malformedCount > 0) {
+    const directSurvivorIds = new Set(decisions.map((decision) => decision.id));
+    dispositions = dispositions.map((disposition) =>
+      directSurvivorIds.has(disposition.id) || disposition.reason === 'superseded-by-later-draft'
+      ? disposition
+      : {
+          id: disposition.id,
+          disposition: 'pending' as const,
+          reason: 'awaiting-consolidation' as const,
+        });
+  }
+
+  return { decisions, supersededIds: allSupersededIds, dispositions };
 }
 
 /**

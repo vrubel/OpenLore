@@ -7,9 +7,13 @@
  */
 
 import { readFile, readdir } from 'node:fs/promises';
+import { readSpecDomainEntries } from '../spec-sources/openspec.js';
 import { join, relative } from 'node:path';
+import { toRepositoryPath } from '../analyzer/file-walker.js';
+import { isConfinedPath } from '../../utils/path-confinement.js';
 import type { SpecMapping, SpecMap } from '../../types/index.js';
 import logger from '../../utils/logger.js';
+import { structuralMarkdownLines } from '../generator/openspec-compat.js';
 
 // ============================================================================
 // TYPES
@@ -78,6 +82,14 @@ export function parseSpecReferences(content: string): {
   const lines = content.split('\n');
   let inImplBlock = false;
   for (const line of lines) {
+    // The pre-anchor blockquote hint still names a real implementation file, so
+    // it contributes to the domain footprint regardless of its confidence.
+    const legacyMatch = line.match(LEGACY_IMPLEMENTATION_LINE);
+    if (legacyMatch) {
+      files.push(legacyMatch[2].trim());
+      inImplBlock = false;
+      continue;
+    }
     if (/\*\*Implementation\*\*:/.test(line)) {
       inImplBlock = true;
       // Extract backtick refs from this line
@@ -100,7 +112,7 @@ export function parseSpecReferences(content: string): {
   }
 
   // Extract requirement names: ### Requirement: Name
-  const reqMatches = content.matchAll(/^###\s+Requirement:\s*(.+)/gm);
+  const reqMatches = content.matchAll(/^###\s+Requirement:[ \t]*(.+)/gm);
   for (const match of reqMatches) {
     requirements.push(match[1].trim());
   }
@@ -119,12 +131,135 @@ export function parseSpecReferences(content: string): {
 }
 
 /**
+ * One `### Requirement:` block with the implementation anchors written inside it.
+ *
+ * Anchors are read ONLY from backtick-quoted tokens on an `**Implementation**:`
+ * line (and its indented continuation lines) inside the block. Requirement prose,
+ * scenario text, and inline code spans elsewhere in the block are never treated as
+ * anchors — the link index must not invent coverage from narrative.
+ */
+export interface SpecRequirementBlock {
+  /** Requirement name exactly as written after `### Requirement:`. */
+  name: string;
+  /** 1-based line of the requirement heading. */
+  line: number;
+  /** Raw anchor tokens, in document order, deduplicated. */
+  anchors: string[];
+}
+
+/** Split one backtick group into anchor tokens (`a.ts, b.ts` is a comma-joined list). */
+function splitAnchorGroup(group: string): string[] {
+  return group.split(',').map(token => token.trim()).filter(Boolean);
+}
+
+/** Backtick-quoted tokens on a line, minus the `**Implementation**` label itself. */
+function backtickAnchors(line: string): string[] {
+  const groups = line.match(/`([^`]+)`/g);
+  if (!groups) return [];
+  return groups
+    .map(group => group.replace(/`/g, '').trim())
+    .filter(group => group.length > 0 && group !== '**Implementation**')
+    .flatMap(splitAnchorGroup);
+}
+
+/**
+ * The implementation hint emitted by generators before the anchor contract:
+ *
+ *   `> Implementation: \`useAgent\` in \`ui/src/useAgent.ts\` · confidence: reviewed`
+ *
+ * Every previously generated spec carries this form, so ignoring it would leave
+ * the whole existing corpus unreadable to the link index and to overlap.
+ *
+ * Confidence decides how far it is trusted. `reviewed` and `llm` were an explicit
+ * claim (a human's, or a proposal the generator was told), so they become a
+ * `name::path` SYMBOL anchor — still verified against the graph before it counts
+ * as coverage. `semantic` and `heuristic` were similarity guesses, so only the
+ * FILE survives, as footprint evidence: honoring them as symbol anchors would
+ * reintroduce exactly the probabilistic coverage this contract removes.
+ */
+const LEGACY_IMPLEMENTATION_LINE =
+  /^>\s*Implementation:\s*(.+?)\s+in\s+`([^`]+)`(?:\s*·\s*confidence:\s*(\w+))?/i;
+
+const TRUSTED_LEGACY_CONFIDENCE = new Set(['reviewed', 'llm']);
+
+function legacyImplementationAnchors(line: string): string[] | null {
+  const match = line.match(LEGACY_IMPLEMENTATION_LINE);
+  if (!match) return null;
+  const [, symbols, file, confidence] = match;
+  if (!TRUSTED_LEGACY_CONFIDENCE.has((confidence ?? 'reviewed').toLowerCase())) return [file.trim()];
+  // A hint may name several symbols (`send` / `prompt`); each becomes its own anchor.
+  return symbols
+    .split('/')
+    .map(name => name.replace(/`/g, '').trim())
+    .filter(name => /^[A-Za-z_$][\w$.]*$/.test(name))
+    .map(name => `${name}::${file.trim()}`);
+}
+
+/**
+ * Parse every requirement block and its requirement-scoped implementation anchors.
+ *
+ * A block runs from its `### Requirement:` heading to the next `#`-level heading of
+ * the same or higher rank (`### ` / `## ` / `# `); `#### Scenario:` blocks stay inside
+ * their requirement.
+ */
+export function parseRequirementBlocks(content: string): SpecRequirementBlock[] {
+  const lines = structuralMarkdownLines(content);
+  const blocks: SpecRequirementBlock[] = [];
+  let current: SpecRequirementBlock | null = null;
+  let inImplBlock = false;
+
+  for (const [index, line] of lines.entries()) {
+    const requirementMatch = line.match(/^###\s+Requirement:\s*(.+)/);
+    if (requirementMatch) {
+      current = { name: requirementMatch[1].trim(), line: index + 1, anchors: [] };
+      blocks.push(current);
+      inImplBlock = false;
+      continue;
+    }
+    // Any heading of rank <= 3 that is not a requirement closes the current block.
+    if (/^#{1,3}\s/.test(line)) {
+      current = null;
+      inImplBlock = false;
+      continue;
+    }
+    if (!current) continue;
+
+    // Legacy generators emitted a blockquote hint instead of an anchor line.
+    const legacy = legacyImplementationAnchors(line);
+    if (legacy) {
+      current.anchors.push(...legacy);
+      inImplBlock = false;
+      continue;
+    }
+
+    if (/\*\*Implementation\*\*:/.test(line)) {
+      inImplBlock = true;
+      current.anchors.push(...backtickAnchors(line));
+      continue;
+    }
+    if (inImplBlock) {
+      // Continuation: an indented or list-item line that starts with a backtick token.
+      if (/^\s*[-*]?\s*`[^`]+`/.test(line) || /^\s+`[^`]+`/.test(line)) {
+        current.anchors.push(...backtickAnchors(line));
+      } else {
+        inImplBlock = false;
+      }
+    }
+  }
+
+  for (const block of blocks) {
+    block.anchors = [...new Set(block.anchors)];
+  }
+  return blocks;
+}
+
+/**
  * Try to infer a domain for a file path based on directory structure.
  * Uses word-boundary matching to avoid false positives (e.g., domain "auth"
  * should match "auth-service.ts" but not "authorize.ts").
  */
 export function inferDomainFromPath(filePath: string, knownDomains: string[]): string | null {
-  const normalizedPath = filePath.toLowerCase();
+  const normalizedPath = filePath.toLowerCase().replace(/\\/g, '/');
   const parts = normalizedPath.split('/');
 
   // Sort domains by length (longest first) so more specific names match first
@@ -171,7 +306,7 @@ export async function buildSpecMap(options: SpecMapperOptions): Promise<SpecMap>
   // Read all spec domain directories
   let entries;
   try {
-    entries = await readdir(specsDir, { withFileTypes: true });
+    entries = await readSpecDomainEntries(specsDir);
   } catch {
     logger.debug('No specs directory found');
     return { byDomain, byFile, domainCount: 0, totalMappedFiles: 0 };
@@ -182,12 +317,20 @@ export async function buildSpecMap(options: SpecMapperOptions): Promise<SpecMap>
   // because many projects legitimately have an api domain with source files.
   const skipDomains = new Set(['overview', 'architecture']);
 
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-
-    const domain = String(entry.name);
-    const specPath = join(specsDir, domain, 'spec.md');
-    const relativeSpecPath = relative(rootPath, specPath);
+  for (const { domain, specPath } of entries) {
+    // The mapping produced here becomes a WRITE target in the decision syncer, so a
+    // committed `spec.md -> ~/.zshrc` must be dropped at the source rather than
+    // mapped and later appended to.
+    if (!isConfinedPath(rootPath, specPath)) {
+      logger.debug(`Spec path escapes the project root, skipping: ${specPath}`);
+      continue;
+    }
+    // A repository-relative path OpenLore SERVES or persists is POSIX-separated on
+    // every platform (the same rule `toRepositoryPath` enforces for the walker's keys).
+    // On Windows `relative()` yields backslashes, which would make `modifiedSpecs`,
+    // spec keys, and the anchors written into a spec differ from the POSIX corpus for
+    // the same repository. Node accepts `/` on Windows, so re-joining still works.
+    const relativeSpecPath = toRepositoryPath(relative(rootPath, specPath));
 
     let content: string;
     try {
@@ -340,16 +483,20 @@ export interface ADRMap {
 /**
  * Parse the ## Related section from an ADR file to extract domains and layers.
  */
+/**
+ * The `**Domains**:` and `**Layers**:` lists of an ADR. The list must be on the same line: an empty
+ * `**Domains**:` line names no domain (before, the next line, such as `## Context`, was read as one).
+ */
 export function parseADRRelated(content: string): { domains: string[]; layers: string[] } {
   const domains: string[] = [];
   const layers: string[] = [];
 
-  const domainsMatch = content.match(/\*\*Domains\*\*:\s*(.+)/);
+  const domainsMatch = content.match(/\*\*Domains\*\*:[ \t]*(.+)/);
   if (domainsMatch) {
     domains.push(...domainsMatch[1].split(',').map(d => d.trim()).filter(Boolean));
   }
 
-  const layersMatch = content.match(/\*\*Layers\*\*:\s*(.+)/);
+  const layersMatch = content.match(/\*\*Layers\*\*:[ \t]*(.+)/);
   if (layersMatch) {
     layers.push(...layersMatch[1].split(',').map(l => l.trim()).filter(Boolean));
   }
@@ -366,7 +513,7 @@ function parseADRHeader(content: string): { id: string; title: string; status: s
   let status = 'accepted';
 
   // Parse title: # ADR-001: Some Title
-  const titleMatch = content.match(/^#\s+(ADR-\d+):\s*(.+)/m);
+  const titleMatch = content.match(/^#\s+(ADR-\d+):[ \t]*(.+)/m);
   if (titleMatch) {
     id = titleMatch[1];
     title = titleMatch[2].trim();
@@ -412,7 +559,7 @@ export async function buildADRMap(options: SpecMapperOptions): Promise<ADRMap | 
       if (status === 'superseded' || status === 'deprecated') continue;
 
       const { domains, layers } = parseADRRelated(content);
-      const adrPath = relative(options.rootPath, filePath);
+      const adrPath = toRepositoryPath(relative(options.rootPath, filePath));
 
       const mapping: ADRMapping = {
         id,

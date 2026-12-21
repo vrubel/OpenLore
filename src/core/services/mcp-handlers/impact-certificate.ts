@@ -27,18 +27,26 @@
  * problem degrades to a finding or a caveat, and the certificate is advisory.
  */
 
-import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join, basename } from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { validateDirectory, readCachedContext, safeJoin } from './utils.js';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join, basename, dirname } from 'node:path';
+import { validateDirectory, readCachedContext, diagnoseIndexUnservable, safeJoin } from './utils.js';
+import {
+  loadDynamicBoundaryReport,
+  dynamicBoundaryCrossing,
+} from './dynamic-boundary-disclosure.js';
+import type { KnownUnknowableCrossing } from './confidence-boundary.js';
 import { computeBlastRadius, type BlastRadiusBriefing } from './blast-radius.js';
 import { CallGraphBuilder, serializeCallGraph } from '../../analyzer/call-graph.js';
 import { detectLanguage } from '../../analyzer/signature-extractor.js';
 import { AnchorContext } from '../../decisions/anchor-adapter.js';
 import { memoryFreshness } from '../../decisions/anchor.js';
 import { readOpenLoreConfig } from '../config-manager.js';
+import { OPENLORE_DIR } from '../../../constants.js';
+import { gitPathArgs } from '../../../utils/git-args.js';
 import type { SerializedCallGraph, FunctionNode, CallEdge } from '../../analyzer/call-graph.js';
+import { execFileGit as execFileAsync } from '../../../utils/git-exec.js';
+import { fileAtRef } from '../../../utils/git-blobs.js';
+import { MESSAGE_TOPOLOGY_RULE } from '../../analyzer/message-topology.js';
 import { openloreReadTarget, openloreWriteTarget } from '../write-target.js';
 import { isPerimeterRefusal } from './root-allowlist.js';
 import type {
@@ -48,8 +56,8 @@ import type {
   CoveringSurfaceSeverity,
   ImpactCertificateConfig,
 } from '../../../types/index.js';
+import { confinedMkdirSync, confinedWriteFileSync } from '../../../utils/path-confinement.js';
 
-const execFileAsync = promisify(execFile);
 
 /** Where persisted certificates live in a repo (so the health check can re-fire them). */
 const CERT_SUBDIR = 'impact-certificates';
@@ -91,8 +99,16 @@ export interface NewlyOpenedPath {
   openingEdge: { from: string; to: string };
   /** The shortest opening path, as named symbols `A → B → surfaceMember`. */
   path: string[];
+  /** The same uncapped path by canonical graph node id, used for stable identity. */
+  pathIds: string[];
   /** The surface member the path lands on. */
   reaches: string;
+  /**
+   * The path crosses a message hop (a `message-topology` edge): a message reaches the surface, not a
+   * call. Such a path is reported but never raises the block signal — the hop is heuristic and its
+   * execution depends on the transport (change: add-message-topology-edges).
+   */
+  crossesMessageHop?: true;
 }
 
 export interface ResolvedSurfaceView {
@@ -111,6 +127,8 @@ export interface ImpactCertificate {
   /** The base ref the diff was computed against (post-fallback). */
   baseRef: string;
   resolvedBaseRef: string;
+  /** Present only when the requested base did not resolve and --allow-base-fallback accepted the fallback. */
+  baseRefFallback?: { requested: string; resolved: string };
   /** The change id, when assessed in a spec-store context; else 'working-tree'. */
   change: string;
   changed: { files: number; symbols: number };
@@ -131,6 +149,27 @@ export interface ImpactCertificate {
   highestSurfaceSeverity: CoveringSurfaceSeverity | 'none';
   posture: 'advisory';
   caveats: string[];
+  /**
+   * Dispatch sites in the changed files that the call graph cannot follow (change:
+   * disclose-dynamic-boundary-regions). The certificate's central claim is a NEGATIVE one — "this
+   * change opens no new path into a declared surface" — and a reflective, computed, or
+   * container-resolved dispatch in the diff is exactly the construct that can open one invisibly.
+   * The crossing names which site, so the qualification is specific rather than the standing caveat.
+   * Absent when the change touches no site.
+   */
+  dynamicBoundaries?: KnownUnknowableCrossing;
+  /**
+   * The certificate's negative claim — "this change opens no new path into any declared surface" —
+   * is NOT established, because a dispatch the call graph cannot follow sits in the changed files
+   * (change: disclose-dynamic-boundary-regions). Present only when the certificate actually made
+   * that claim (a declared surface exists and nothing newly opened) AND a site qualifies it: a
+   * certificate that already reports an opened path has no negative claim to qualify, and one over
+   * a repository with no declared surface never made the claim in the first place.
+   *
+   * This is what turns the disclosure into a QUALIFICATION rather than an informational note, and
+   * it is the condition under which the governance finding is emitted at all.
+   */
+  newPathClaimQualified?: true;
   headline: string;
 }
 
@@ -142,6 +181,11 @@ export interface ImpactCertificateInput {
   change?: string;
   /** Persist the certificate under `.openlore/impact-certificates/` for later decay re-checks. */
   persist?: boolean;
+  /**
+   * Certification is fatal on an unresolvable base by default (fix-cli-conclusion-honesty).
+   * Set this to accept the disclosed main → master → HEAD~1 fallback instead.
+   */
+  allowBaseFallback?: boolean;
 }
 
 const SEVERITY_RANK: Record<CoveringSurfaceSeverity, number> = { info: 1, warn: 2, critical: 3 };
@@ -242,24 +286,6 @@ export function resolveSurfaces(
 
 interface InFile { path: string; content: string; language: string }
 
-/** Content of a file at a git ref, or '' when it did not exist there. */
-async function fileAtRef(rootPath: string, ref: string, path: string): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync('git', ['show', `${ref}:${path}`], {
-      cwd: rootPath, maxBuffer: 32 * 1024 * 1024,
-    });
-    return stdout;
-  } catch {
-    return '';
-  }
-}
-
-/** The ref git actually diffs against once `baseRef` is resolved (main → master → HEAD~1 fallback). */
-async function resolveDiffBase(rootPath: string, baseRef: string): Promise<string | undefined> {
-  const { resolveBaseRef } = await import('../../drift/git-diff.js');
-  try { return await resolveBaseRef(rootPath, baseRef); } catch { return undefined; }
-}
-
 /**
  * The commit the OLD file content must be read from. `getChangedFiles` diffs against
  * the MERGE-BASE (three-dot `base...HEAD`), so the differential has to read old
@@ -299,10 +325,14 @@ export async function collectChangedFiles(rootPath: string, baseRef: string): Pr
   // Untracked files (git ls-files --others) are absent from `git diff`; fold them in
   // as additions so a new-file opening is never missed (best-effort enumeration).
   try {
-    const { stdout } = await execFileAsync('git', ['ls-files', '--others', '--exclude-standard'], {
+    const { stdout } = await execFileAsync('git', gitPathArgs('ls-files', '--others', '--exclude-standard'), {
       cwd: rootPath, maxBuffer: 16 * 1024 * 1024,
     });
     for (const path of stdout.split('\n').map(s => s.trim()).filter(Boolean)) {
+      // OpenLore's own analysis directory is never part of the change being certified. A
+      // repository that does not gitignore it had all 46 of those files counted as changed — and
+      // written as the certificate's own lease anchors — on a clean tree.
+      if (path === OPENLORE_DIR || path.startsWith(`${OPENLORE_DIR}/`)) continue;
       if (!seen.has(path)) { seen.add(path); out.push({ path, status: 'added' }); }
     }
   } catch { /* untracked enumeration is best-effort */ }
@@ -495,10 +525,11 @@ function reverse(fwd: Map<string, Set<string>>): Map<string, Set<string>> {
 /** All nodes that can reach any seed (backward BFS over a reverse adjacency). */
 function backwardReach(seeds: Iterable<string>, rev: Map<string, Set<string>>): Set<string> {
   const seen = new Set<string>(seeds);
+  // Drained with a head index, not Array.prototype.shift(): the frontier is graph-sized,
+  // and shift() re-indexes the whole array per node. (change: optimize-serving-hot-path-caches)
   const queue = [...seen];
-  while (queue.length) {
-    const id = queue.shift()!;
-    for (const caller of rev.get(id) ?? []) if (!seen.has(caller)) { seen.add(caller); queue.push(caller); }
+  for (let head = 0; head < queue.length; head++) {
+    for (const caller of rev.get(queue[head]) ?? []) if (!seen.has(caller)) { seen.add(caller); queue.push(caller); }
   }
   return seen;
 }
@@ -508,9 +539,10 @@ function shortestForwardPath(start: string, targets: Set<string>, fwd: Map<strin
   if (targets.has(start)) return [start];
   const prev = new Map<string, string>();
   const seen = new Set<string>([start]);
+  // Head-index drain, see backwardReach.
   const queue = [start];
-  while (queue.length) {
-    const id = queue.shift()!;
+  for (let head = 0; head < queue.length; head++) {
+    const id = queue[head];
     for (const next of fwd.get(id) ?? []) {
       if (seen.has(next)) continue;
       seen.add(next); prev.set(next, id);
@@ -541,6 +573,13 @@ export function detectNewlyOpenedPaths(
   if (delta.added.length === 0) return [];
   const base = forwardAdjacency(cg);
   const postFwd = applyDelta(base, delta.added, delta.removed);
+  // The same post-change graph without message hops, so an opening path that ALSO exists as plain
+  // calls is reported as one — never hidden behind a shorter path across a message hop, which would
+  // keep it out of the block signal (change: add-message-topology-edges).
+  const hasMessageEdges = cg.edges.some(e => e.synthesizedBy === MESSAGE_TOPOLOGY_RULE);
+  const postFwdCalls = hasMessageEdges
+    ? applyDelta(forwardAdjacency({ ...cg, edges: cg.edges.filter(e => e.synthesizedBy !== MESSAGE_TOPOLOGY_RULE) }), delta.added, delta.removed)
+    : postFwd;
   const preFwd = applyDelta(base, delta.removed, delta.added); // mirror: pre = base − added + removed
   const postRev = reverse(postFwd);
   const preRev = reverse(preFwd);
@@ -550,6 +589,10 @@ export function detectNewlyOpenedPaths(
   const nameById = new Map(cg.nodes.map(n => [n.id, n.name] as const));
   for (const n of postNodes) if (!nameById.has(n.id)) nameById.set(n.id, n.name);
   const nameOf = (id: string): string => nameById.get(id) ?? id.split('::').pop() ?? id;
+  const messageHops = new Set<string>();
+  for (const e of cg.edges) {
+    if (e.synthesizedBy === MESSAGE_TOPOLOGY_RULE && e.callerId && e.calleeId) messageHops.add(`${e.callerId}\u0000${e.calleeId}`);
+  }
 
   const out: NewlyOpenedPath[] = [];
   for (const surface of surfaces) {
@@ -567,7 +610,8 @@ export function detectNewlyOpenedPaths(
       const key = `${edge.from}\u0000${edge.to}`;
       if (seenEdge.has(key)) continue;
       seenEdge.add(key);
-      const tail = shortestForwardPath(edge.to, surface.ids, postFwd);
+      const tail = (hasMessageEdges ? shortestForwardPath(edge.to, surface.ids, postFwdCalls) : undefined)
+        ?? shortestForwardPath(edge.to, surface.ids, postFwd);
       if (!tail) continue;
       const idPath = [edge.from, ...tail];
       const reaches = nameOf(idPath[idPath.length - 1]);
@@ -577,7 +621,9 @@ export function detectNewlyOpenedPaths(
         surfaceSeverity: surface.severity,
         openingEdge: { from: nameOf(edge.from), to: nameOf(edge.to) },
         path: named.length > MAX_PATH_LEN ? [...named.slice(0, MAX_PATH_LEN - 1), '…', reaches] : named,
+        pathIds: idPath,
         reaches,
+        ...(idPath.some((id, i) => i > 0 && messageHops.has(`${idPath[i - 1]}\u0000${id}`)) ? { crossesMessageHop: true as const } : {}),
       });
     }
     // Shortest paths first, then a TOTAL order so the result is byte-for-byte
@@ -588,7 +634,8 @@ export function detectNewlyOpenedPaths(
       a.openingEdge.from.localeCompare(b.openingEdge.from) ||
       a.openingEdge.to.localeCompare(b.openingEdge.to) ||
       a.reaches.localeCompare(b.reaches) ||
-      a.path.join('\u0001').localeCompare(b.path.join('\u0001')));
+      a.path.join('\u0001').localeCompare(b.path.join('\u0001')) ||
+      a.pathIds.join('\u0001').localeCompare(b.pathIds.join('\u0001')));
     // No per-surface cap here — the caller bounds for presentation and reports the
     // true count + a truncation caveat (no-silent-truncation).
     out.push(...perSurface);
@@ -653,11 +700,11 @@ function certFileName(change: string): string {
 
 /** Persist a certificate under `.openlore/impact-certificates/` for later decay re-checks. */
 export function persistCertificate(absDir: string, cert: ImpactCertificate): void {
-  // Perimeter-derived: `certDir` is a lexical join and would follow a symlinked
-  // `.openlore` straight out of the granted root.
-  const dir = openloreWriteTarget(absDir, CERT_SUBDIR);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, certFileName(cert.change)), JSON.stringify(cert, null, 2), 'utf-8');
+  // Confined, file included: `writeFileSync` follows a symlink planted at the directory or the file.
+  safeJoin(absDir, join(OPENLORE_DIR, CERT_SUBDIR, certFileName(cert.change)));
+  const path = openloreWriteTarget(absDir, CERT_SUBDIR, certFileName(cert.change));
+  confinedMkdirSync(absDir, dirname(path), { recursive: true });
+  confinedWriteFileSync(absDir, path, JSON.stringify(cert, null, 2));
 }
 
 export interface CertificateLeaseStatus {
@@ -674,7 +721,7 @@ export interface CertificateLeaseStatus {
  * be treated as silently still-true (mcp-handlers: ImpactCertificateDecaysWithLease).
  */
 export function recheckCertificate(absDir: string, cert: ImpactCertificate): CertificateLeaseStatus {
-  let anchorCtx: ReturnType<typeof AnchorContext.open> = null;
+  let anchorCtx: ReturnType<typeof AnchorContext.open>;
   try { anchorCtx = AnchorContext.open(absDir); } catch { anchorCtx = null; }
   if (!anchorCtx) {
     // No graph to check against → cannot prove fresh; treat as stale (never silently current).
@@ -713,7 +760,7 @@ export function recheckPersistedCertificates(absDir: string): StaleCertificate[]
   const dir = certDir(absDir);
   if (!existsSync(dir)) return [];
   const out: StaleCertificate[] = [];
-  let entries: string[] = [];
+  let entries: string[];
   try { entries = readdirSync(dir).filter(f => f.endsWith('.json')); } catch { return []; }
   for (const file of entries) {
     let cert: ImpactCertificate;
@@ -776,7 +823,15 @@ function renderHeadline(cert: ImpactCertificate): string {
     const surfaces = [...new Set(cert.newlyOpenedPaths.map(p => p.surface))];
     parts.push(`${opened} new path(s) into ${surfaces.length} surface(s): ${surfaces.join(', ')}`);
   } else if (cert.surfaces.length > 0) {
-    parts.push('no new paths into any declared surface');
+    parts.push(cert.newPathClaimQualified
+      // The claim is withheld, not softened: a reflective dispatch in the diff can open a path
+      // without leaving an edge, so "no new paths" is not something this certificate established.
+      ? 'no new paths into any declared surface FOUND — not established: '
+        // "in the changed FILES", not "in the diff": the crossing counts every site in each changed
+        // file, including sites in hunks this change never touched.
+        + `${cert.dynamicBoundaries?.count ?? 0} dispatch site(s) in the changed file(s) are ones `
+        + 'the call graph cannot follow'
+      : 'no new paths into any declared surface');
   }
   if (cert.highestSurfaceSeverity === 'critical') parts.push('⛔ critical surface newly reached');
   const specs = 'willGoStale' in cert.specs ? cert.specs.willGoStale : 0;
@@ -791,17 +846,27 @@ function renderHeadline(cert: ImpactCertificate): string {
  */
 export async function computeImpactCertificate(
   input: ImpactCertificateInput,
-): Promise<ImpactCertificate | { error: string }> {
+): Promise<ImpactCertificate | { error: string; baseUnresolved?: boolean }> {
   const absDir = await validateDirectory(input.directory);
   const ctx = await readCachedContext(absDir);
-  if (!ctx) return { error: 'No analysis found. Run analyze_codebase first.' };
+  if (!ctx) return await diagnoseIndexUnservable(absDir);
   if (!ctx.callGraph) return { error: 'Call graph not available. Re-run analyze_codebase.' };
   const cg = ctx.callGraph as SerializedCallGraph;
   const baseRef = input.baseRef && input.baseRef.length > 0 ? input.baseRef : 'HEAD';
   const change = input.change && input.change.trim() ? input.change.trim() : 'working-tree';
 
+  // Certification is fatal on an unresolvable base (fix-cli-conclusion-honesty): a
+  // certificate against a base the caller did not ask for is not a certificate.
+  const { resolveBaseRefDisclosed } = await import('../../drift/git-diff.js');
+  let baseResolution: Awaited<ReturnType<typeof resolveBaseRefDisclosed>>;
+  try { baseResolution = await resolveBaseRefDisclosed(absDir, baseRef); }
+  catch (e) { return { error: `cannot resolve base ref: ${e instanceof Error ? e.message : String(e)}` }; }
+  if (baseResolution.fellBack && !input.allowBaseFallback) {
+    return { error: `base ref "${baseResolution.requested}" did not resolve — refusing to certify against a fallback base ("${baseResolution.resolved}"). Pass an existing ref, or --allow-base-fallback to accept the disclosed fallback.`, baseUnresolved: true };
+  }
+
   // ── 1. Declared surfaces config (additive; absent = nothing to assess against) ─
-  let surfaceCfg: CoveringSurfaceConfig[] = [];
+  let surfaceCfg: CoveringSurfaceConfig[];
   try {
     const cfg = await readOpenLoreConfig(absDir);
     surfaceCfg = surfacesFromConfig(cfg?.impactCertificate);
@@ -812,11 +877,11 @@ export async function computeImpactCertificate(
 
   // ── 3. Changed files → edge delta (the differential's authoritative input) ───
   let changedEntries: ChangedFileEntry[] = [];
-  let resolvedBaseRef = baseRef;
+  let resolvedBaseRef = baseResolution.resolved;
   let diffError: string | null = null;
   try {
     changedEntries = await collectChangedFiles(absDir, baseRef);
-    resolvedBaseRef = (await resolveDiffBase(absDir, baseRef)) ?? baseRef;
+    resolvedBaseRef = baseResolution.resolved;
   } catch (err) {
     diffError = err instanceof Error ? err.message : String(err);
   }
@@ -858,7 +923,9 @@ export async function computeImpactCertificate(
   // Severity from the uncapped set (`?? 0` so a stray non-enum severity can never make
   // the block signal NaN/undefined — defense beyond surfacesFromConfig's coercion).
   let highestRank = 0;
-  for (const p of allOpenedPaths) highestRank = Math.max(highestRank, SEVERITY_RANK[p.surfaceSeverity] ?? 0);
+  for (const p of allOpenedPaths) {
+    if (!p.crossesMessageHop) highestRank = Math.max(highestRank, SEVERITY_RANK[p.surfaceSeverity] ?? 0);
+  }
 
   const newlyOpenedPaths: NewlyOpenedPath[] = [];
   const truncatedSurfaces: Array<{ surface: string; shown: number; total: number }> = [];
@@ -867,13 +934,17 @@ export async function computeImpactCertificate(
     const shown = paths.slice(0, MAX_PATHS_PER_SURFACE);
     newlyOpenedPaths.push(...shown);
     if (paths.length > shown.length) truncatedSurfaces.push({ surface: name, shown: shown.length, total: paths.length });
+    // A surface reached only across message hops is reported, but never as critical.
+    const viaMessagesOnly = paths.every(p => p.crossesMessageHop);
+    const critical = sev === 'critical' && !viaMessagesOnly;
     findings.push({
-      code: sev === 'critical' ? 'surface-critical' : 'surface-newly-reached',
-      severity: sev === 'critical' ? 'error' : 'warn',
+      code: critical ? 'surface-critical' : 'surface-newly-reached',
+      severity: critical ? 'error' : 'warn',
       subject: name, surfaceSeverity: sev,
       message: `Change opens ${paths.length} new path(s) into surface "${name}"` +
         (paths.length > shown.length ? ` (showing ${shown.length})` : '') +
-        ` (e.g. ${paths[0].path.join(' → ')}).`,
+        ` (e.g. ${paths[0].path.join(' → ')}).` +
+        (viaMessagesOnly ? ' Every one crosses a message hop (a message, not a call), so it does not raise the block signal.' : ''),
       remediation: `Confirm the new reach into "${name}" is intended; if not, sever the opening edge ${paths[0].openingEdge.from} → ${paths[0].openingEdge.to}.`,
     });
   }
@@ -904,8 +975,24 @@ export async function computeImpactCertificate(
     'Newly-opened-path detection is over the static call graph: dynamic dispatch, reflection, and DI can hide a real opening (under-approximation) — verify rather than assume "no new reach".',
     'A surface is the declared boundary; symbols outside every declared surface are not assessed.',
   ];
+  // The caveat above states the posture for every certificate. When the change actually TOUCHES a
+  // recorded dynamic-boundary site, say which one (change: disclose-dynamic-boundary-regions): the
+  // structured crossing rides the certificate and the sentence is rendered from it, so the reader
+  // learns which construct could hide an opening rather than only that some construct might.
+  const dynamicCrossing = dynamicBoundaryCrossing(
+    await loadDynamicBoundaryReport(absDir),
+    changedFiles,
+  );
+  if (dynamicCrossing) caveats.push(dynamicCrossing.detail);
+  // The claim a site can invert is the NEGATIVE one: "nothing newly opened". A certificate that
+  // already reports an opened path, or one with no declared surface, made no such claim and is
+  // therefore not qualified — the crossing stays informational there.
+  const newPathClaimQualified = !!dynamicCrossing
+    && newlyOpenedPaths.length === 0
+    && surfaces.length > 0;
   if (diffError) caveats.push(`The change diff could not be read (base ${baseRef}): ${diffError}. Newly-opened paths were not computed.`);
-  if (resolvedBaseRef !== baseRef) caveats.push(`Requested base ref "${baseRef}" did not resolve; diffed against "${resolvedBaseRef}".`);
+  // Only reachable when --allow-base-fallback was set (an unresolvable base is otherwise fatal).
+  if (baseResolution.fellBack) caveats.push(`Requested base ref "${baseResolution.requested}" did not resolve; certified against "${resolvedBaseRef}" (--allow-base-fallback).`);
   if (unresolvedAdded.length > 10) caveats.push(`${unresolvedAdded.length} added calls had ambiguous callees and were not assessed (first 10 listed as findings).`);
   for (const t of truncatedSurfaces) {
     caveats.push(`Surface "${t.surface}" had ${t.total} newly-opened paths; the certificate lists the ${t.shown} shortest (count is authoritative in the finding).`);
@@ -921,6 +1008,7 @@ export async function computeImpactCertificate(
   const cert: ImpactCertificate = {
     kind: 'impact-certificate', version: 1,
     baseRef, resolvedBaseRef, change,
+    ...(baseResolution.fellBack ? { baseRefFallback: { requested: baseResolution.requested, resolved: resolvedBaseRef } } : {}),
     changed: { files: changedFiles.length, symbols: symbolCount },
     surfaces: surfaceViews,
     newlyOpenedPaths,
@@ -932,6 +1020,8 @@ export async function computeImpactCertificate(
     highestSurfaceSeverity: highestRank === 0 ? 'none' : (['', 'info', 'warn', 'critical'][highestRank] as CoveringSurfaceSeverity),
     posture: 'advisory',
     caveats,
+    ...(dynamicCrossing ? { dynamicBoundaries: dynamicCrossing } : {}),
+    ...(newPathClaimQualified ? { newPathClaimQualified: true as const } : {}),
     headline: '',
   };
   cert.headline = renderHeadline(cert);

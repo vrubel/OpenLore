@@ -24,7 +24,11 @@
 // Matches just the OPENING `<script ...>` tag. `[^>]*` stops at the first `>`,
 // which is a known limitation when an attribute value itself contains `>`
 // (rare; documented). Case-insensitive, global.
-const OPEN_SCRIPT_RE = /<script\b([^>]*)>/gi;
+// `[^<>]` (not `[^>]`): excluding `<` stops the scan at the next tag rather than at
+// EOF, so a file of repeated `<script ` with no `>` is linear, not quadratic. The
+// header above claims this class of blow-up was already fixed — it was fixed for the
+// body scan, and survived here in the opening-tag scan (measured 20s on 240KB).
+const OPEN_SCRIPT_RE = /<script\b([^<>]*)>/gi;
 const CLOSE_TAG = '</script';
 
 /** JS `type` values (besides "no type") that we treat as executable JavaScript. */
@@ -73,9 +77,11 @@ export function extractHtmlScripts(content: string): string | null {
     // Linear search for the matching close tag — no regex backtracking.
     const closeIdx = lower.indexOf(CLOSE_TAG, bodyStart);
     if (closeIdx === -1) {
-      // No close tag: malformed / not an inline body we can bound. The regex has
-      // already advanced lastIndex past this open tag, so the scan stays O(N).
-      continue;
+      // No close tag from here to EOF. `bodyStart` only increases across iterations,
+      // so no LATER open tag can have a close tag either — stop. (A `continue` here
+      // re-scans to EOF for every remaining open tag → O(N²) on a file full of
+      // unterminated `<script` tags; `break` keeps the whole pass O(N).)
+      break;
     }
 
     if (closeIdx > bodyStart && isInlineJsScript(attrs)) {

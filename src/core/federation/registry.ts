@@ -8,8 +8,9 @@
  * repo builds its own index independently) — never a global rebuild.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, resolve, basename } from 'node:path';
+import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
+import { confinedAtomicWriteFileSync } from '../../utils/path-confinement.js';
+import { isAbsolute, resolve, basename } from 'node:path';
 import {
   ARTIFACT_FINGERPRINT,
   OPENLORE_ANALYSIS_SUBDIR,
@@ -47,7 +48,7 @@ export function federationManifestPath(homeDir: string): string {
  * home-repo self-add guard, path de-dup, and remove-by-path all compare canonically.
  * Falls back to `resolve()` when the path does not exist (realpath would throw).
  */
-function canonicalize(p: string): string {
+export function canonicalize(p: string): string {
   const abs = resolve(p);
   try {
     return realpathSync(abs);
@@ -85,6 +86,8 @@ export function readRepoFingerprint(repoPath: string): string | null {
  * silently degrades to "no federation".
  */
 export function loadRegistry(homeDir: string): FederationRegistry {
+  // Confined: a committed symlink at the manifest or at `.openlore` must not make the registry
+  // read a file outside the repository (throws `Path escape blocked`, reported as unreadable).
   const manifest = federationManifestPath(homeDir);
   if (!existsSync(manifest)) {
     return { schemaVersion: FEDERATION_SCHEMA_VERSION, repos: [] };
@@ -93,7 +96,7 @@ export function loadRegistry(homeDir: string): FederationRegistry {
   try {
     parsed = JSON.parse(readFileSync(manifest, 'utf8'));
   } catch (err) {
-    throw new Error(`Federation manifest is not valid JSON (${manifest}): ${(err as Error).message}`);
+    throw new Error(`Federation manifest is not valid JSON (${manifest}): ${(err as Error).message}`, { cause: err });
   }
   if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as FederationRegistry).repos)) {
     throw new Error(`Federation manifest has an unexpected shape (${manifest}); expected { schemaVersion, repos[] }.`);
@@ -105,18 +108,13 @@ export function loadRegistry(homeDir: string): FederationRegistry {
   };
 }
 
-/** Persist the registry atomically (write-tmp-then-rename) under `.openlore/`. */
+/**
+ * Persist the registry atomically (write-tmp-then-rename) under `.openlore/`. The home repo is
+ * untrusted input: a committed symlink at `.openlore/` or at a temp path must not redirect the
+ * write out of the repository, so the write is confined (throws `Path escape blocked`).
+ */
 export function saveRegistry(homeDir: string, registry: FederationRegistry): void {
-  // Perimeter-derived (a no-op in CLI processes, which declare no allowlist and
-  // must keep working — `openlore federation add` is exactly that).
-  const manifest = openloreWriteTarget(homeDir, FEDERATION_MANIFEST_FILENAME);
-  // The APPROVED parent, not a second lexical derivation of the same directory: the
-  // two agreed today and would have diverged the moment `.openlore` became a link.
-  mkdirSync(dirname(manifest), { recursive: true });
-  const tmp = `${manifest}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(registry, null, 2)}\n`, 'utf8');
-  // rename is atomic on the same filesystem; avoids a torn manifest on crash.
-  renameSync(tmp, manifest);
+  confinedAtomicWriteFileSync(homeDir, openloreWriteTarget(homeDir, FEDERATION_MANIFEST_FILENAME), `${JSON.stringify(registry, null, 2)}\n`);
 }
 
 /**
@@ -209,25 +207,68 @@ export function evaluateRepoState(entry: FederationRepoEntry): RepoIndexState {
   if (!existsSync(entry.path)) return 'missing';
   const live = readRepoFingerprint(entry.path);
   if (live === null) return 'unindexed';
-  // An entry registered before its first analyze has an empty stored fingerprint;
-  // treat a now-present index as indexed (adopt the live hash on next refresh).
-  if (entry.fingerprint && live !== entry.fingerprint) return 'stale';
+  // An entry registered before its first analyze has an empty stored fingerprint.
+  // Without a baseline, staleness cannot be assessed, so a now-present index is
+  // 'unbaselined' — never a freshness-checked 'indexed'. A status/consult path
+  // adopts the live hash on observation (adoptEmptyFingerprints) so the next drift
+  // is detected as 'stale'.
+  if (!entry.fingerprint) return 'unbaselined';
+  if (live !== entry.fingerprint) return 'stale';
   return 'indexed';
+}
+
+/**
+ * Baseline any registered repo whose stored fingerprint is empty (registered
+ * before its first analyze) but now has a built index: adopt the live index hash
+ * as the stored baseline, persisted through the atomic registry write. Makes the
+ * "adopt the live hash on next refresh" promise true — once a baseline exists,
+ * subsequent index drift is detected as `stale` instead of reported `indexed`
+ * forever. Best-effort by design: a corrupt registry (nothing to adopt) or a
+ * read-only registry (write fails) is swallowed and the caller still reports the
+ * observed state honestly. Returns the names of the entries baselined (empty when
+ * none applied or the write could not be persisted).
+ */
+export function adoptEmptyFingerprints(homeDir: string): string[] {
+  let registry: FederationRegistry;
+  try {
+    registry = loadRegistry(homeDir);
+  } catch {
+    return []; // corrupt registry: the caller degrades it separately; nothing to adopt
+  }
+  const adopted: string[] = [];
+  for (const entry of registry.repos) {
+    if (entry.fingerprint) continue; // already baselined
+    const live = readRepoFingerprint(entry.path);
+    if (live === null) continue; // no index yet — adoption needs a live fingerprint
+    entry.fingerprint = live;
+    adopted.push(entry.name);
+  }
+  if (adopted.length === 0) return [];
+  try {
+    saveRegistry(homeDir, registry);
+  } catch {
+    return []; // read-only registry: report state honestly, never crash
+  }
+  return adopted;
 }
 
 /** Build a ConsultedRepo status record (consulted flag set by the caller). */
 export function repoStatus(entry: FederationRepoEntry, consulted: boolean): ConsultedRepo {
   const state = evaluateRepoState(entry);
   const reasons: Record<Exclude<RepoIndexState, 'indexed'>, string> = {
-    stale: `index fingerprint changed since registration — re-run "openlore analyze" in ${entry.path}`,
+    unbaselined: `index present but no fingerprint baseline yet — staleness not assessable until "openlore analyze" or re-registration in ${entry.path}`,
+    stale: `index changed since registration (fingerprint differs from the registry baseline) — re-baseline it: openlore federation add ${entry.path} --name ${entry.name}`,
     unindexed: `no .openlore index found — run "openlore analyze" in ${entry.path}`,
     missing: `repo path no longer exists: ${entry.path}`,
   };
+  // An unbaselined repo has a live index, so it is consultable — its freshness just
+  // cannot be assessed; the caveat is disclosed via `reason` even while consulted.
+  const consultable = state === 'indexed' || state === 'unbaselined';
   return {
     name: entry.name,
     path: entry.path,
     state,
-    consulted: consulted && state === 'indexed',
+    consulted: consulted && consultable,
     reason: state === 'indexed' ? undefined : reasons[state],
   };
 }

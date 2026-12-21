@@ -58,7 +58,16 @@ const spawnWitness = (): number => {
 };
 
 const isAlive = (pid: number): boolean => {
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+  try { process.kill(pid, 0); } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+  // A killed parent cannot reap its child. On Linux the orphan may be a zombie
+  // until the test runner's subreaper waits for it. It cannot hold an open port.
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat[stat.lastIndexOf(')') + 2] !== 'Z';
+    } catch (e) { return (e as NodeJS.ErrnoException).code !== 'ENOENT'; }
+  }
+  return true;
 };
 
 const exited = (child: ChildProcess, ms: number): Promise<boolean> => new Promise((res) => {

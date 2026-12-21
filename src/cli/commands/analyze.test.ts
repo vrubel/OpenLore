@@ -3,12 +3,12 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { analyzeCommand, runAnalysis } from './analyze.js';
-import { DEFAULT_MAX_FILES } from '../../constants.js';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { agentSetupTip, analyzeCommand, defaultSpecsDir, formatIndexedFunctionPopulation, formatSpecIndexFailure, runAnalysis } from './analyze.js';
 import { ARTIFACT_FINGERPRINT } from '../../constants.js';
 
 // ============================================================================
@@ -29,12 +29,47 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     access:    vi.fn().mockResolvedValue(undefined),
     stat:      vi.fn().mockResolvedValue({ mtime: new Date() }),
-    mkdir:     vi.fn().mockResolvedValue(undefined),
+    realpath:  vi.fn(actual.realpath),
     readdir:   vi.fn(actual.readdir),
+    mkdir:     vi.fn().mockResolvedValue(undefined),
     readFile:  vi.fn().mockResolvedValue('{}'),
     writeFile: vi.fn().mockResolvedValue(undefined),
-    // Atomic writes rename the temporary file the mocked writeFile never created.
-    rename:    vi.fn().mockResolvedValue(undefined),
+    // `mkdir` above is stubbed, so nothing real exists to open. These cover the streaming
+    // artifact writer (`json-stream.ts`), which writes via a temp file handle + rename rather
+    // than `writeFile` — without them analyze aborts at the artifact write and never reaches
+    // what these cases actually assert.
+    // `mkdir`/`writeFile` are stubbed, so no artifact ever reaches disk. The bounded artifact
+    // reader (`bounded-artifact-read.ts`) opens with a NUMERIC read-only flag set and then
+    // stats and reads that descriptor — where the old `readFile` stub sufficed, it now needs a
+    // handle-shaped stand-in, or generation publication fails on artifacts these cases never
+    // meant to exercise.
+    lstat: vi.fn().mockResolvedValue({ isSymbolicLink: () => false, ino: 1n, dev: 1n }),
+    open: vi.fn().mockImplementation((path, flags) => {
+      if (typeof flags === 'number' && (flags & 0o3) === 0) {
+        let drained = false;
+        const stat = async () => ({ isFile: () => true, size: 2n, dev: 1n, ino: 1n, mtimeNs: 1n, ctimeNs: 1n });
+        return Promise.resolve({
+          stat,
+          read: async (buffer: Buffer) => {
+            if (drained) return { bytesRead: 0 };
+            drained = true;
+            return { bytesRead: buffer.write('{}', 0, 'utf8') };
+          },
+          close: async () => {},
+        });
+      }
+      return flags === 'r'
+      ? actual.open(path, flags)
+      : Promise.resolve({
+        write: vi.fn().mockResolvedValue({ bytesWritten: 0 }),
+        writeFile: vi.fn().mockResolvedValue(undefined),
+        sync: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+      });
+    }),
+    rename: vi.fn().mockResolvedValue(undefined),
+    link: vi.fn().mockResolvedValue(undefined),
+    unlink: vi.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -62,19 +97,21 @@ vi.mock('../../core/analyzer/dependency-graph.js', () => ({
 
 vi.mock('../../core/analyzer/artifact-generator.js', () => ({
   AnalysisArtifactGenerator: vi.fn().mockImplementation(function(this: unknown) {
+    const artifacts = {
+      repoStructure: {
+        architecture: { pattern: 'unknown' },
+        domains: [],
+        uiComponents: [],
+        schemas: [],
+        routeInventory: { total: 0, byMethod: {}, byFramework: {}, routes: [] },
+        middleware: [],
+        envVars: [],
+      },
+      llmContext: { callGraph: null },
+    };
     Object.assign(this as object, {
-      generateAndSave: vi.fn().mockResolvedValue({
-        repoStructure: {
-          architecture: { pattern: 'unknown' },
-          domains: [],
-          uiComponents: [],
-          schemas: [],
-          routeInventory: { total: 0, byMethod: {}, byFramework: {}, routes: [] },
-          middleware: [],
-          envVars: [],
-        },
-        llmContext: { callGraph: null },
-      }),
+      generate: vi.fn().mockResolvedValue(artifacts),
+      generateAndSave: vi.fn().mockResolvedValue(artifacts),
     });
   }),
   repoStructureToRepoMap: vi.fn().mockReturnValue({}),
@@ -107,18 +144,68 @@ vi.mock('../../core/analyzer/ai-config-generator.js', () => ({
 
 vi.mock('../../core/services/config-manager.js', () => ({
   readOpenLoreConfig: vi.fn(),
+  retargetPrimaryConfigRoot: vi.fn(() => () => {}),
 }));
+
+vi.mock('../../core/decisions/atomic-store.js', async (orig) => {
+  const actual = await orig<typeof import('../../core/decisions/atomic-store.js')>();
+  return { ...actual, atomicWriteFile: vi.fn().mockResolvedValue(undefined) };
+});
+
+vi.mock('../../core/runtime/analysis-generation.js', async (orig) => {
+  const actual = await orig<typeof import('../../core/runtime/analysis-generation.js')>();
+  return {
+    ...actual,
+    readGenerationSnapshot: vi.fn(async (_dir: string, _required: string[], read: () => Promise<unknown>) => ({
+      state: 'ok', value: await read(), generationId: 'test-generation', compatibility: 'manifest', coherence: 'full',
+    })),
+  };
+});
 
 // Partial-mock utils: keep everything real except isCacheFresh, so the action-handler
 // tests can drive the source-unchanged (skip) vs source-changed (re-analyze) decision
 // directly — the skip is now fingerprint-gated, not a wall-clock TTL.
 vi.mock('../../core/services/mcp-handlers/utils.js', async (orig) => {
   const actual = await orig<typeof import('../../core/services/mcp-handlers/utils.js')>();
-  return { ...actual, isCacheFresh: vi.fn().mockResolvedValue(true) };
+  return {
+    ...actual,
+    isCacheFresh: vi.fn().mockResolvedValue(true),
+    computeProjectFingerprint: vi.fn().mockResolvedValue('test-fingerprint'),
+  };
 });
-import { isCacheFresh } from '../../core/services/mcp-handlers/utils.js';
+vi.mock('../../core/analyzer/analysis-core.js', async (orig) => {
+  const actual = await orig<typeof import('../../core/analyzer/analysis-core.js')>();
+  return {
+    ...actual,
+    isAnalysisCacheFresh: vi.fn(async (rootPath: string) => {
+      const { isCacheFresh } = await import('../../core/services/mcp-handlers/utils.js');
+      return isCacheFresh(rootPath);
+    }),
+  };
+});
+import { computeProjectFingerprint, isCacheFresh } from '../../core/services/mcp-handlers/utils.js';
+import { readGenerationSnapshot } from '../../core/runtime/analysis-generation.js';
 
 describe('analyze command', () => {
+  describe('indexed function population disclosure', () => {
+    it('uses the call-graph count when there are no additional indexed symbols', () => {
+      expect(formatIndexedFunctionPopulation({
+        total: 5,
+        productionFunctions: 5,
+        testFunctions: 0,
+        signatureOnlySymbols: 0,
+      })).toBe('5 functions');
+    });
+
+    it('names every additional indexed population when counts differ', () => {
+      expect(formatIndexedFunctionPopulation({
+        total: 8,
+        productionFunctions: 5,
+        testFunctions: 2,
+        signatureOnlySymbols: 1,
+      })).toBe('5 call-graph functions + 2 test functions + 1 signature-only symbols; 8 indexed repo symbols');
+    });
+  });
   describe('command configuration', () => {
     it('should have correct name and description', () => {
       expect(analyzeCommand.name()).toBe('analyze');
@@ -131,17 +218,12 @@ describe('analyze command', () => {
       expect(outputOption?.defaultValue).toBe('.openlore/analysis/');
     });
 
-    it('should have --max-files option WITHOUT a commander default', () => {
-      // The default must stay unset here, or an explicit flag becomes
-      // indistinguishable from the fallback and analysis.maxFiles in the config
-      // can never win — which is exactly why that config field used to be a
-      // silent no-op. Precedence (CLI > config > built-in) is resolved in the
-      // action instead; the description still tells the user the effective value.
+    it('leaves --max-files unset so analysis.maxFiles can supply the default', () => {
       const maxFilesOption = analyzeCommand.options.find(o => o.long === '--max-files');
       expect(maxFilesOption).toBeDefined();
       expect(maxFilesOption?.defaultValue).toBeUndefined();
       expect(maxFilesOption?.description).toContain('analysis.maxFiles');
-      expect(maxFilesOption?.description).toContain(String(DEFAULT_MAX_FILES));
+      expect(maxFilesOption?.description).toContain('100000');
     });
 
     it('should have --include option (repeatable)', () => {
@@ -156,14 +238,96 @@ describe('analyze command', () => {
       expect(excludeOption?.description).toContain('repeatable');
     });
 
-    it('should have --force option', () => {
+    it('should have --force option, described by what it actually does', () => {
       const forceOption = analyzeCommand.options.find(o => o.long === '--force');
       expect(forceOption).toBeDefined();
-      expect(forceOption?.description).toContain('Force');
+      // Since the Pass-1 fact memo (change: optimize-hash-keyed-analyze), an ordinary
+      // analyze already re-runs; what `--force` uniquely buys is a full re-extraction, so
+      // that is what the help must promise.
+      expect(forceOption?.description).toMatch(/re-extract/i);
+    });
+
+    it('should have --reanalyze: re-run without re-extracting', () => {
+      const option = analyzeCommand.options.find(o => o.long === '--reanalyze');
+      expect(option).toBeDefined();
+      expect(option?.description).toMatch(/reuse cached extraction/i);
+    });
+
+    /**
+     * The action handler rebuilds its options object from an explicit WHITELIST, so a flag
+     * that is declared but not listed there parses fine, shows up in `--help`, and is then
+     * silently dropped — the failure has no symptom until someone notices the behavior never
+     * changed. Bind every declared flag to that list.
+     */
+    it('every declared flag survives the handler’s option whitelist', () => {
+      const declared = analyzeCommand.options
+        .map(o => o.attributeName())
+        .filter(name => name !== 'help');
+      const handler = readFileSync(
+        join(dirname(fileURLToPath(import.meta.url)), 'analyze.ts'),
+        'utf-8',
+      );
+      const mapped = handler.slice(handler.indexOf('.action(async (options'));
+      for (const name of declared) {
+        expect(mapped, `--${name} is declared but never read from \`options\``)
+          .toMatch(new RegExp(`options\\.${name}\\b`));
+      }
     });
   });
 
   describe('helper function tests', () => {
+    it('presents a freshly created empty spec directory as optional normal state', () => {
+      const line = formatSpecIndexFailure(
+        'Spec directory /repo/openspec/specs exists but contains no spec.md files',
+        true,
+      );
+      expect(line).toContain('ℹ No specs yet');
+      expect(line).toContain('optional');
+      expect(line).toContain('requires an LLM provider');
+      expect(line).not.toContain('⚠');
+    });
+
+    // The discriminator is WHOSE directory it is, not when it appeared. Requiring
+    // `freshSpecDirectory` meant every run after the one that created it warned about a
+    // directory OpenLore had made itself (change: fix-self-inflicted-spec-warning).
+    it('presents the default empty spec directory as normal state on every later run too', () => {
+      const specs = defaultSpecsDir('/repo');
+      const line = formatSpecIndexFailure(
+        `Spec directory ${specs} exists but contains no spec.md files — run 'openlore generate'`,
+        false,
+        specs,
+      );
+      expect(line).toContain('ℹ No specs yet');
+      expect(line).not.toContain('⚠');
+    });
+
+    // Compared as a PATH, not as a slash pattern over the prose: the old regex never matched a
+    // Windows `C:\repo\openspec\specs` (so the distinction was inert there) and DID match any
+    // configured path ending in those two segments, which is the user's directory, not ours
+    // (change: fix-spec-skip-path-comparison).
+    it.each([
+      ['a path the user configured elsewhere', '/repo/docs/my-specs'],
+      ['a vendored path ending in openspec/specs', '/repo/vendor/openspec/specs'],
+      ['a documentation path ending in openspec/specs', '/repo/docs/openspec/specs'],
+    ])('still warns for %s', (_label, dir) => {
+      const line = formatSpecIndexFailure(
+        `Spec directory ${dir} exists but contains no spec.md files`,
+        false,
+        defaultSpecsDir('/repo'),
+      );
+      expect(line).toContain('⚠ Spec index skipped');
+    });
+
+    it('recognizes the default directory on a Windows-style root', () => {
+      const specs = defaultSpecsDir('C:\\repo');
+      const line = formatSpecIndexFailure(
+        `Spec directory ${specs} exists but contains no spec.md files`,
+        false,
+        specs,
+      );
+      expect(line).toContain('ℹ No specs yet');
+    });
+
     describe('collect function', () => {
       it('should collect multiple values', () => {
         const collect = (value: string, previous: string[]): string[] => {
@@ -257,6 +421,20 @@ describe('analyze command', () => {
     });
   });
 
+  describe('agent setup tip (change: trim-standing-agent-instructions)', () => {
+    it('is one line that names install and the digest path, with no tool table', () => {
+      const tip = agentSetupTip('.openlore/analysis/');
+      expect(tip.split('\n')).toHaveLength(1);
+      expect(tip).toContain('openlore install');
+      expect(tip).toContain('.openlore/analysis/CODEBASE.md');
+      expect(tip).not.toMatch(/\|/);
+      expect(agentSetupTip('build/out')).toContain('build/out/CODEBASE.md');
+      for (const tool of ['search_code', 'get_subgraph', 'orient', 'suggest_insertion_points', 'check_spec_drift', 'search_specs']) {
+        expect(tip).not.toContain(tool);
+      }
+    });
+  });
+
   describe('runAnalysis function', () => {
     it('should be exported', () => {
       expect(runAnalysis).toBeDefined();
@@ -345,6 +523,18 @@ describe('analyze command', () => {
         expect.arrayContaining(['dist/**'])
       );
     });
+
+    it('refuses to publish when the same dirty source file changes during analysis', async () => {
+      let fingerprintCall = 0;
+      await vi.mocked(computeProjectFingerprint).withImplementation(
+        async () => fingerprintCall++ === 0 ? 'dirty-file-before' : 'dirty-file-after',
+        async () => {
+          await expect(runAnalysis('/fake/root', '/fake/root/.openlore/analysis', {
+            maxFiles: 100000, include: [], exclude: [],
+          })).rejects.toThrow('Source files changed during analysis');
+        },
+      );
+    });
   });
 
   describe('runAnalysis — includePatterns from config', () => {
@@ -374,6 +564,12 @@ describe('analyze command', () => {
       return ((calls[calls.length - 1][1] as { includePatterns?: string[] })?.includePatterns) ?? [];
     }
 
+    function getMapperRestrictedIncludePatterns(): string[] {
+      const calls = MockRepositoryMapper.mock.calls;
+      expect(calls.length).toBeGreaterThan(0);
+      return ((calls[calls.length - 1][1] as { restrictedIncludePatterns?: string[] })?.restrictedIncludePatterns) ?? [];
+    }
+
     it('passes config includePatterns to RepositoryMapper when caller passes none', async () => {
       readOpenLoreConfig.mockResolvedValue(makeConfig(['*.graphql', '*.prisma']));
 
@@ -381,9 +577,10 @@ describe('analyze command', () => {
         maxFiles: 100000, include: [], exclude: [],
       });
 
-      expect(getMapperIncludePatterns()).toEqual(
+      expect(getMapperRestrictedIncludePatterns()).toEqual(
         expect.arrayContaining(['*.graphql', '*.prisma'])
       );
+      expect(getMapperIncludePatterns()).toEqual([]);
     });
 
     it('merges config includePatterns with caller-supplied include patterns', async () => {
@@ -393,9 +590,8 @@ describe('analyze command', () => {
         maxFiles: 100000, include: ['*.proto'], exclude: [],
       });
 
-      expect(getMapperIncludePatterns()).toEqual(
-        expect.arrayContaining(['*.graphql', '*.proto'])
-      );
+      expect(getMapperRestrictedIncludePatterns()).toEqual(['*.graphql']);
+      expect(getMapperIncludePatterns()).toEqual(['*.proto']);
     });
 
     it('deduplicates include patterns present in both config and caller', async () => {
@@ -407,6 +603,7 @@ describe('analyze command', () => {
 
       const patterns = getMapperIncludePatterns();
       expect(patterns.filter(p => p === '*.graphql')).toHaveLength(1);
+      expect(getMapperRestrictedIncludePatterns()).toEqual([]);
     });
   });
 
@@ -466,7 +663,10 @@ describe('analyze command', () => {
       // Default: source unchanged since the last analysis (the common skip case).
       vi.mocked(isCacheFresh).mockReset().mockResolvedValue(true);
 
-      cwdSpy     = vi.spyOn(process, 'cwd').mockReturnValue('/fake/root');
+      // resolve(): the command joins this against its own paths and hands the result to a
+      // confinement check, so a POSIX-absolute literal lands on another drive on Windows and
+      // every downstream mock stops being called.
+      cwdSpy     = vi.spyOn(process, 'cwd').mockReturnValue(resolve('/fake/root'));
       consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       process.exitCode = undefined;
     });
@@ -482,6 +682,33 @@ describe('analyze command', () => {
 
       await analyzeCommand.parseAsync([], { from: 'user' });
 
+      expect(process.exitCode).toBe(1);
+    });
+
+    it('--directory analyzes that repository instead of the current directory', async () => {
+      const cfgMod = await import('../../core/services/config-manager.js');
+      const fsMod = await import('node:fs/promises');
+      // The OS-canonical spelling is what a run from inside the repo sees as cwd.
+      const other = resolve('/other/repo');
+      vi.mocked(fsMod.realpath as any).mockImplementationOnce(async () => other);
+      mockStat.mockResolvedValue({ isDirectory: () => true });
+      mockReadOpenLoreConfig.mockResolvedValue(null);
+
+      await analyzeCommand.parseAsync(['--directory', resolve('/link/to/repo')], { from: 'user' });
+
+      expect(mockReadOpenLoreConfig).toHaveBeenCalledWith(other);
+      expect(vi.mocked(cfgMod.retargetPrimaryConfigRoot)).toHaveBeenCalledWith(other);
+    });
+
+    it('--directory that is not a directory fails before reading any config', async () => {
+      const loggerMod = await import('../../utils/logger.js');
+      const fsMod = await import('node:fs/promises');
+      vi.mocked(fsMod.realpath as any).mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+
+      await analyzeCommand.parseAsync(['--directory', resolve('/missing')], { from: 'user' });
+
+      expect(vi.mocked(loggerMod.logger.error)).toHaveBeenCalledWith(expect.stringContaining('--directory is not a directory'));
+      expect(mockReadOpenLoreConfig).not.toHaveBeenCalled();
       expect(process.exitCode).toBe(1);
     });
 
@@ -514,6 +741,18 @@ describe('analyze command', () => {
       await analyzeCommand.parseAsync([], { from: 'user' });
 
       // The change must force a full re-analysis even within the freshness window.
+      expect(vi.mocked(mapperMod.RepositoryMapper)).toHaveBeenCalled();
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it('re-analyzes when source is unchanged but the cached generation fails manifest validation', async () => {
+      mockReadOpenLoreConfig.mockResolvedValue(FAKE_CONFIG);
+      mockStat.mockResolvedValue({ mtime: new Date(Date.now() - 30 * 60_000) });
+      vi.mocked(isCacheFresh).mockResolvedValue(true);
+      vi.mocked(readGenerationSnapshot).mockResolvedValueOnce({ state: 'analysis-unavailable' });
+      const mapperMod = await import('../../core/analyzer/repository-mapper.js');
+      vi.mocked(mapperMod.RepositoryMapper).mockClear();
+      await analyzeCommand.parseAsync([], { from: 'user' });
       expect(vi.mocked(mapperMod.RepositoryMapper)).toHaveBeenCalled();
       expect(process.exitCode).toBeUndefined();
     });
@@ -611,7 +850,7 @@ describe('analyze command', () => {
   });
 
   // Producer side of the confidence-boundary staleness marker: analyze must capture
-  // the HEAD commit into fingerprint.json so the marker can name the index's
+  // the full HEAD commit into fingerprint.json so the marker can name the index's
   // build commit. The consumer (computeStaleness/buildStalenessMarker) is unit-tested
   // separately; this guards that the field is always written and degrades to null off
   // a git repo, never silently dropped. (spec: add-confidence-boundary-disclosure)
@@ -622,33 +861,46 @@ describe('analyze command', () => {
       const fsMod = await import('node:fs/promises');
       writeFileMock = vi.mocked(fsMod.writeFile);
       writeFileMock.mockClear();
+      // `--max-files input validation` leaves `mkdir` rejecting with "Permission denied", and these
+      // cases run a real analysis. Nothing here reset it, which was harmless only while the
+      // artifact writes went through the mocked `writeFile`; the streaming writer calls `mkdir`.
+      vi.mocked(fsMod.mkdir).mockReset().mockResolvedValue(undefined);
       const cfgMod = await import('../../core/services/config-manager.js');
       vi.mocked(cfgMod.readOpenLoreConfig).mockResolvedValue(null as never);
     });
 
-    function fingerprint(): { algorithm: string; hash: string | null; commit: string | null } {
-      // The fingerprint is written to a temporary file and then renamed into place.
+    function fingerprint(): { hash: string; commit: string | null; sourceTreeState: 'clean' | 'dirty' | 'unknown' } {
       const call = writeFileMock.mock.calls.find(c => basename(String(c[0])).startsWith(ARTIFACT_FINGERPRINT + '.'));
       expect(call, 'fingerprint.json was written').toBeDefined();
       return JSON.parse(String((call as unknown[])[1]));
     }
 
-    it('records the full HEAD and a portable content hash when analyzing a git repo', async () => {
+    it('records the full HEAD commit when analyzing a git repo', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'ol-analyze-git-'));
-      const git = (...a: string[]) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { cwd: dir });
+      const git = (...a: string[]) => execFileSync(
+        'git',
+        ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...a],
+        { cwd: dir },
+      );
       try {
         git('init', '-q');
         writeFileSync(join(dir, 'a.ts'), 'export const x = 1;\n');
-        git('add', 'a.ts');
+        writeFileSync(join(dir, '.gitignore'), '.openlore/\n');
+        git('add', 'a.ts', '.gitignore');
         git('commit', '-q', '-m', 'init');
-        const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir }).toString().trim();
+        const head = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: dir }).toString().trim();
 
-        await runAnalysis(dir, join(dir, '.openlore', 'analysis'), { maxFiles: 100000, include: [], exclude: [] });
+        const actualUtils = await vi.importActual<typeof import('../../core/services/mcp-handlers/utils.js')>('../../core/services/mcp-handlers/utils.js');
+        await vi.mocked(computeProjectFingerprint).withImplementation(
+          actualUtils.computeProjectFingerprint,
+          () => runAnalysis(dir, join(dir, '.openlore', 'analysis'), { maxFiles: 100000, include: [], exclude: [] }),
+        );
         expect(fingerprint()).toMatchObject({
           algorithm: 'sha256-path-content-v1', hash: expect.stringMatching(/^[a-f0-9]{64}$/), commit: head,
         });
+        expect(fingerprint().sourceTreeState).toBe('clean');
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }
     });
 
@@ -657,6 +909,7 @@ describe('analyze command', () => {
       const fp = fingerprint();
       expect('commit' in fp).toBe(true);
       expect(fp.commit).toBeNull();
+      expect(fp.sourceTreeState).toBe('unknown');
     });
 
     it('allows a scan with an unreadable subtree but never publishes a partial hash', async () => {

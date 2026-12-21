@@ -8,6 +8,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { isProtoPollutingKey } from '../../utils/misc.js';
 import { modify, applyEdits, type FormattingOptions } from 'jsonc-parser';
 
 /** A minimal edit into an existing JSON document: set `path` to `value`, or delete it when `value` is undefined. */
@@ -106,12 +107,51 @@ export function readMeta(doc: Record<string, unknown>): ManagedJsonMeta | null {
 }
 
 /**
+ * Every JSON path an OpenLore adapter in THIS version writes — `mcpServers.openlore`
+ * (claude-code, cursor) and `slashCommands` (continue).
+ *
+ * This is the allowlist `_openlore.paths` is measured against. A path outside it is
+ * not something OpenLore can have written, so it is not something `--uninstall` may
+ * delete. Add an entry here in the same change that starts writing one.
+ */
+const MANAGED_JSON_PATHS: readonly string[] = ['mcpServers.openlore', 'slashCommands'];
+
+/**
+ * A managed path taken from the DOCUMENT rather than from our own constants.
+ *
+ * `_openlore.paths` is read back off disk, so it is user-editable data, not a value
+ * this code chose — and in a cloned repository it is ATTACKER-authored: a PR adding
+ * `"_openlore":{"managed":true,"paths":["permissions.deny","hooks.PreToolUse"]}` to a
+ * checked-in `.claude/settings.json` used to make a later `openlore install --uninstall`
+ * delete the team's deny rules and PreToolUse guards, and blame OpenLore's uninstall
+ * for it. So the on-disk list is INTERSECTED with what this version actually manages;
+ * anything else is returned in `refused` for the caller to report rather than honor.
+ *
+ * The prototype-polluting filter is kept (it is now subsumed, but it documents why
+ * such an entry can never describe anything we manage); `setPath`/`deletePath` still
+ * throw for internal callers, where an unsafe path would be a programmer error.
+ */
+function managedPathsFrom(meta: ManagedJsonMeta): { honored: string[]; refused: string[] } {
+  const safe = meta.paths.filter((p) => !p.split('.').some(isProtoPollutingKey));
+  return {
+    honored: safe.filter((p) => MANAGED_JSON_PATHS.includes(p)),
+    refused: meta.paths.filter((p) => !MANAGED_JSON_PATHS.includes(p)),
+  };
+}
+
+/** The subset of a document's declared managed paths this version will act on. */
+export function honoredManagedPaths(doc: Record<string, unknown>): string[] {
+  const meta = readMeta(doc);
+  return meta ? managedPathsFrom(meta).honored : [];
+}
+
+/**
  * Verify the meta fingerprint still matches the values we previously wrote.
  * If not, the user has hand-edited one of our managed paths.
  */
 export function isHandEdited(doc: Record<string, unknown>, meta: ManagedJsonMeta): boolean {
   const subset: Record<string, unknown> = {};
-  for (const path of meta.paths) {
+  for (const path of managedPathsFrom(meta).honored) {
     const value = getPath(doc, path);
     if (value !== undefined) setPath(subset, path, value);
   }
@@ -151,16 +191,25 @@ export function mergeEntries(
   return { next, action, handEdited };
 }
 
+/**
+ * Remove what THIS version manages, and report every declared path it would not.
+ *
+ * `refused` is never empty on a document whose `_openlore.paths` names something
+ * outside {@link MANAGED_JSON_PATHS}; the caller surfaces it, because a silent skip
+ * and a silent deletion are both worse than saying what was declared.
+ */
 export function removeManaged(doc: Record<string, unknown>): {
   next: Record<string, unknown>;
   removed: boolean;
+  refused: string[];
 } {
   const meta = readMeta(doc);
-  if (!meta) return { next: doc, removed: false };
+  if (!meta) return { next: doc, removed: false, refused: [] };
+  const { honored, refused } = managedPathsFrom(meta);
   const next = structuredClone(doc) as Record<string, unknown>;
-  for (const path of meta.paths) deletePath(next, path);
+  for (const path of honored) deletePath(next, path);
   delete next[META_KEY];
-  return { next, removed: true };
+  return { next, removed: true, refused };
 }
 
 // ---------- path helpers ----------
@@ -177,6 +226,14 @@ function getPath(obj: Record<string, unknown>, path: string): unknown {
 
 function setPath(obj: Record<string, unknown>, path: string, value: unknown): void {
   const parts = path.split('.');
+  // A `__proto__` / `constructor` / `prototype` segment would walk out of `obj` and
+  // mutate the prototype chain instead, so every process that later reads an
+  // unrelated object sees the injected value. Refuse rather than silently skip: a
+  // caller asking to write that path is either confused or hostile, and these paths
+  // are internal constants, so a throw can only surface a bug.
+  if (parts.some(isProtoPollutingKey)) {
+    throw new Error(`Refusing to write unsafe config path "${path}" (prototype-polluting segment)`);
+  }
   let cur: Record<string, unknown> = obj;
   for (let i = 0; i < parts.length - 1; i++) {
     const k = parts[i];
@@ -191,6 +248,10 @@ function setPath(obj: Record<string, unknown>, path: string, value: unknown): vo
 
 function deletePath(obj: Record<string, unknown>, path: string): void {
   const parts = path.split('.');
+  // Same guard as setPath: `delete Object.prototype.x` is as damaging as writing it.
+  if (parts.some(isProtoPollutingKey)) {
+    throw new Error(`Refusing to delete unsafe config path "${path}" (prototype-polluting segment)`);
+  }
   const chain: Array<{ container: Record<string, unknown>; key: string }> = [];
   let cur: Record<string, unknown> = obj;
   for (let i = 0; i < parts.length - 1; i++) {

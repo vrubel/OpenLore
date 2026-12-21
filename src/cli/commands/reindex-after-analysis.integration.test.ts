@@ -51,7 +51,14 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-it.each([true, false])('refreshes README text without adding it to the graph (graph-only API %s)', async graphBuild => {
+it('publishes the updated text immediately on a full API build', async () => {
+  writeFileSync(join(root, 'README.md'), '# currentjasper\n');
+  await openloreAnalyze({ rootPath: root, force: true });
+  expect(await TextLineIndex.searchText(output, 'currentjasper', { filePath: 'README.md' })).toHaveLength(1);
+  expect(existsSync(join(output, 'reindex-pending.json'))).toBe(false);
+});
+
+it.each([true, false])('refreshes README text without adding it to the graph (graph-only pass %s)', async graphBuild => {
   const readme = join(root, 'README.md');
   const search = (term: string) => TextLineIndex.searchText(output, term, { filePath: 'README.md' });
   expect(await search('obsoletequartz')).toHaveLength(1);
@@ -60,7 +67,7 @@ it.each([true, false])('refreshes README text without adding it to the graph (gr
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'README');
   const pending = join(output, 'reindex-pending.json');
   if (graphBuild) {
-    await openloreAnalyze({ rootPath: root, force: true });
+    await graphOnly();
     expect(JSON.parse(readFileSync(pending, 'utf8')).dirty).toContain('README.md');
   }
   expect(await search('obsoletequartz')).toHaveLength(1);
@@ -111,7 +118,7 @@ it('rebuilds the text index when root ignore rules hide or reveal an unchanged R
   cli('analyze', '--force', '--no-embed');
   writeFileSync(rules, '.openlore/\nREADME.md\n');
   commitAll('hide README again');
-  await openloreAnalyze({ rootPath: root, force: true });
+  await graphOnly();
   expect(JSON.parse(readFileSync(join(output, 'reindex-pending.json'), 'utf8')).searchRebuildRequired).toBeUndefined();
   expect(await search()).toHaveLength(1);
   expect(update()).toMatchObject({ rebuilt: ['text'] });
@@ -175,10 +182,10 @@ it.each(['rules', 'baseline', 'dirty'])('skips an unreadable file in the text in
   const dir = join(root, 'notes');
   mkdirSync(dir);
   const secret = join(dir, cause === 'baseline' ? 'out.ts' : 'secret.md');
-  if (cause !== 'dirty') writeFileSync(join(dir, '.gitignore'), basename(secret) + '\n');
+  if (cause !== 'dirty') writeFileSync(join(root, '.git', 'info', 'exclude'), 'notes/' + basename(secret) + '\n');
   writeFileSync(secret, cause === 'baseline' ? 'export const secretword = 1;\n' : 'secretword\n');
   commitAll('notes');
-  if (cause !== 'dirty') chmodSync(secret, 0);
+  if (cause === 'baseline') chmodSync(secret, 0);
   try {
     cli('analyze', '--force', '--no-embed');
     if (cause === 'baseline') {
@@ -189,7 +196,7 @@ it.each(['rules', 'baseline', 'dirty'])('skips an unreadable file in the text in
       writeFileSync(join(root, '.gitignore'), '.openlore/\n*.log\n');
       commitAll('ignore logs');
     }
-    if (cause === 'dirty') chmodSync(secret, 0);
+    if (cause !== 'baseline') chmodSync(secret, 0);
     edit('bazQux');
     const run = spawnSync(process.execPath, [
       '--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../index.ts', import.meta.url)), 'reindex', '--no-embed', '--json',
@@ -209,11 +216,11 @@ it.each(['rules', 'baseline', 'dirty'])('skips an unreadable file in the text in
 });
 
 it.each([false, true])('reads a file again on the next reindex after a text rebuild could not read it (graph-only build between %s)', async between => {
-  // Git ignores notes/doc.md by a nested rule, so no Git delta names it later.
+  // Git ignores notes/doc.md through .git/info/exclude, so no Git delta names it later.
   const dir = join(root, 'notes');
   const doc = join(dir, 'doc.md');
   mkdirSync(dir);
-  writeFileSync(join(dir, '.gitignore'), 'doc.md\n');
+  writeFileSync(join(root, '.git', 'info', 'exclude'), 'notes/doc.md\n');
   writeFileSync(doc, 'firstword\n');
   commitAll('notes');
   cli('analyze', '--force', '--no-embed');
@@ -246,7 +253,7 @@ it('keeps a skipped file pending while its directory cannot be read', async () =
   const dir = join(root, 'notes');
   const doc = join(dir, 'doc.md');
   mkdirSync(dir);
-  writeFileSync(join(dir, '.gitignore'), 'doc.md\n');
+  writeFileSync(join(root, '.git', 'info', 'exclude'), 'notes/doc.md\n');
   writeFileSync(doc, 'firstword\n');
   commitAll('notes');
   cli('analyze', '--force', '--no-embed');
@@ -279,11 +286,11 @@ it('keeps a skipped file pending while its directory cannot be read', async () =
 });
 
 it('sends an edited graph source to the graph after a text rebuild could not read it', async () => {
-  // Git ignores gen/out.ts by a nested rule. Only the source stamps reveal its edit.
+  // Git ignores gen/out.ts through .git/info/exclude. Only the source stamps reveal its edit.
   const dir = join(root, 'gen');
   const source = join(dir, 'out.ts');
   mkdirSync(dir);
-  writeFileSync(join(dir, '.gitignore'), 'out.ts\n');
+  writeFileSync(join(root, '.git', 'info', 'exclude'), 'gen/out.ts\n');
   writeFileSync(source, 'export function genOld() { return 1; }\n');
   commitAll('gen');
   cli('analyze', '--force', '--no-embed');
@@ -304,13 +311,13 @@ it('sends an edited graph source to the graph after a text rebuild could not rea
   };
   expect(update()).not.toHaveProperty('upToDate');
   expect(nodes()).toEqual(['genNew']);
-  expect(await TextLineIndex.searchText(output, 'genNew')).toHaveLength(1);
-  expect(await TextLineIndex.searchText(output, 'genOld')).toHaveLength(0);
+  expect((await TextLineIndex.searchText(output, 'genNew', { filePath: 'gen/out.ts' })).map(row => row.text))
+    .toEqual(['export function genNew() { return 2; }']);
   expect(update()).toMatchObject({ upToDate: true });
   expect(nodes()).toEqual(['genNew']);
 });
 
-it.each(['nested', 'exclude'])('updates a source the walker indexes but Git ignores (%s rule)', async mode => {
+it.each(['nested', 'exclude'])('uses the same ignore scope as analyze on a Git-ignored source (%s rule)', async mode => {
   mkdirSync(join(root, 'sub'));
   const generated = join(root, 'sub', 'gen.ts');
   if (mode === 'nested') writeFileSync(join(root, 'sub', '.gitignore'), 'gen.ts\n');
@@ -318,12 +325,14 @@ it.each(['nested', 'exclude'])('updates a source the walker indexes but Git igno
   commitAll('rules');
   writeFileSync(generated, 'export function subGenOld() { return 1; }\n');
   cli('analyze', '--force', '--no-embed');
-  expect(await TextLineIndex.searchText(output, 'subGenOld')).toHaveLength(1);
+  const indexed = async () => (await TextLineIndex.searchText(output, 'subGen', { filePath: 'sub/gen.ts' })).map(row => row.text);
+  // Nested .gitignore is honored by the 3.11 walker. Repository-local Git
+  // excludes are not project rules and must not hide an indexed edit.
+  expect(await indexed()).toEqual(mode === 'nested' ? [] : ['export function subGenOld() { return 1; }']);
   writeFileSync(generated, 'export function subGenNew() { return 2; }\n');
   expect(git('status', '--porcelain').toString()).toBe('');
-  expect(update()).toMatchObject({ changed: 1 });
-  expect(await TextLineIndex.searchText(output, 'subGenOld')).toHaveLength(0);
-  expect(await TextLineIndex.searchText(output, 'subGenNew')).toHaveLength(1);
+  expect(update()).toMatchObject(mode === 'nested' ? { upToDate: true } : { changed: 1 });
+  expect(await indexed()).toEqual(mode === 'nested' ? [] : ['export function subGenNew() { return 2; }']);
 });
 
 it('resolves the saved base with a Git that predates --end-of-options', () => {

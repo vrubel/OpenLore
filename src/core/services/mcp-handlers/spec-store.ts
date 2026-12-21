@@ -23,6 +23,7 @@ import { listRepos, evaluateRepoState } from '../../federation/registry.js';
 import { recheckPersistedCertificates } from './impact-certificate.js';
 import type { SpecStoreConfig } from '../../../types/index.js';
 import type { FederationRepoEntry, RepoIndexState } from '../../federation/types.js';
+import type { ServedContentProvenance } from '../served-content.js';
 
 /** Stable finding codes — part of the agent-facing `--json` contract. */
 export type SpecStoreFindingCode =
@@ -33,7 +34,8 @@ export type SpecStoreFindingCode =
   | 'target-unresolved'   // a declared target name is not in the federation registry
   | 'target-missing'      // a resolved target's registered path no longer exists
   | 'index-missing'       // a resolved target has no built `.openlore` index
-  | 'index-stale'         // a resolved target's index is stale vs its working tree
+  | 'index-unbaselined'   // a resolved target has an index but no fingerprint baseline (staleness unassessable)
+  | 'index-stale'         // a resolved target's index changed since its registry baseline
   | 'reference-missing'   // a declared reference is unresolved or its path is gone
   | 'certificate-stale'   // a target has a persisted impact certificate whose anchored symbols moved
   | 'store-out-of-perimeter'; // specStore.path points outside this server's root allowlist
@@ -49,6 +51,7 @@ export interface SpecStoreFinding {
   message: string;
   /** A pasteable remediation. */
   remediation: string;
+  provenance?: ServedContentProvenance;
 }
 
 interface ResolvedRepoStatus {
@@ -56,11 +59,13 @@ interface ResolvedRepoStatus {
   resolved: boolean;
   state?: RepoIndexState;
   path?: string;
+  provenance?: ServedContentProvenance;
 }
 
 export interface SpecStoreStatusReport {
+  provenance: 'local-unreviewed';
   bound: boolean;
-  store?: { name: string; path: string };
+  store?: { name: string; path: string; provenance: 'local-unreviewed' };
   targets: ResolvedRepoStatus[];
   references: ResolvedRepoStatus[];
   findings: SpecStoreFinding[];
@@ -219,11 +224,21 @@ function resolveTarget(
       remediation: `Build it: (cd ${entry.path} && openlore analyze)`,
     } };
   }
+  if (state === 'unbaselined') {
+    return { status, finding: {
+      code: 'index-unbaselined', severity: 'warn', subject: name,
+      message: `Target "${name}" has an index but no fingerprint baseline yet (registered before its first analyze); staleness cannot be assessed until it is baselined.`,
+      remediation: `Baseline it: run "openlore federation status" to adopt the live hash, or (cd ${entry.path} && openlore analyze) then re-run "openlore federation add".`,
+    } };
+  }
   if (state === 'stale') {
     return { status, finding: {
       code: 'index-stale', severity: 'warn', subject: name,
-      message: `Target "${name}" index is stale relative to its working tree.`,
-      remediation: `Refresh it: (cd ${entry.path} && openlore analyze)`,
+      // The registry stores the index fingerprint it saw at registration; a different live one means
+      // the target was re-analyzed since. Re-analyzing again cannot clear that — re-registering
+      // (which refreshes the entry in place) is what records the new baseline.
+      message: `Target "${name}" index changed since it was registered (its fingerprint no longer matches the registry baseline).`,
+      remediation: `If the target's current index is the one to use, re-baseline it: openlore federation add ${entry.path} --name ${name}`,
     } };
   }
   return { status };
@@ -264,6 +279,7 @@ export async function handleSpecStoreStatus(directory: string): Promise<SpecStor
 
   if (!binding) {
     return {
+      provenance: 'local-unreviewed',
       bound: false,
       targets: [],
       references: [],
@@ -271,6 +287,7 @@ export async function handleSpecStoreStatus(directory: string): Promise<SpecStor
         code: 'no-binding', severity: 'info', subject: basename(absDir),
         message: 'No spec-store binding is configured; single-repository behavior is unchanged.',
         remediation: 'Add a "specStore" block to .openlore/config.json to bind an external spec store.',
+        provenance: 'local-unreviewed',
       }],
       sound: true,
       summary: 'No spec-store binding configured.',
@@ -332,7 +349,7 @@ export async function handleSpecStoreStatus(directory: string): Promise<SpecStor
     // nothing for repos that never opted into certificates. An expired certificate is
     // surfaced as a finding so it is never trusted past the state it was computed against.
     if (status.resolved && status.state === 'indexed' && status.path) {
-      let stales: ReturnType<typeof recheckPersistedCertificates> = [];
+      let stales: ReturnType<typeof recheckPersistedCertificates>;
       // Hard no-throw boundary: a target repo's corrupt anchor graph / certificate
       // must never break this read-only health check (handler contract: never throws).
       try { stales = recheckPersistedCertificates(status.path); } catch { stales = []; }
@@ -367,11 +384,12 @@ export async function handleSpecStoreStatus(directory: string): Promise<SpecStor
     : `Binding "${storeName}" has ${errors} blocking issue(s) and ${warns} warning(s); see findings.`;
 
   return {
+    provenance: 'local-unreviewed',
     bound: true,
-    store: { name: storeName, path: storePath },
-    targets,
-    references,
-    findings,
+    store: { name: storeName, path: storePath, provenance: 'local-unreviewed' },
+    targets: targets.map(t => ({ ...t, provenance: 'local-unreviewed' })),
+    references: references.map(r => ({ ...r, provenance: 'local-unreviewed' })),
+    findings: findings.map(f => ({ ...f, provenance: 'local-unreviewed' })),
     sound,
     summary,
   };

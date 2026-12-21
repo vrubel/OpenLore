@@ -6,10 +6,10 @@
  * to produce spec-snapshot.json.
  */
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { readFile, stat, readdir, writeFile } from 'node:fs/promises';
+import { readFile, stat, readdir } from 'node:fs/promises';
+import { confinedWriteFile } from '../../utils/path-confinement.js';
 import { join, relative } from 'node:path';
+import { ANALYSIS_ARTIFACT_MAX_BYTES, readArtifactBounded } from '../../utils/bounded-artifact-read.js';
 import {
   OPENLORE_ANALYSIS_SUBDIR,
   ARTIFACT_LLM_CONTEXT,
@@ -24,8 +24,8 @@ import type { MappingArtifact } from '../generator/mapping-generator.js';
 import type { SerializedCallGraph, FunctionNode } from './call-graph.js';
 import { attachCallGraphFromStore } from '../services/call-graph-loader.js';
 import { openloreReadTarget, openloreWriteTarget } from '../services/write-target.js';
+import { execFileGit as execFileAsync } from '../../utils/git-exec.js';
 
-const execFileAsync = promisify(execFile);
 
 // ============================================================================
 // GIT HELPERS
@@ -141,26 +141,16 @@ export class SpecSnapshotGenerator {
     private readonly openspecRelPath: string = OPENSPEC_DIR,
   ) {}
 
-  /**
-   * Build the snapshot — and, unless told otherwise, persist it.
-   *
-   * `save` is not a convenience switch. This generator ran unconditionally from
-   * `audit_spec_coverage`, a tool published to clients as read-only and absent from
-   * `WRITING_TOOLS`, so a server holding a repository on READ alone still had
-   * `spec-snapshot.json` appear inside it. A caller that has no write grant asks for
-   * `save: false` and gets the value without the file.
-   */
-  async generate(opts: { save?: boolean } = {}): Promise<SpecSnapshot> {
-    const save = opts.save ?? true;
-    // Read side goes through the perimeter too: `<root>/.openlore` may be a symlink,
-    // and a lexical join here reads the artifacts of whatever it points at.
+  async generate(options: { persist?: boolean; save?: boolean } = {}): Promise<SpecSnapshot> {
     const analysisDir = openloreReadTarget(this.rootPath, OPENLORE_ANALYSIS_SUBDIR);
     const openspecPath = join(this.rootPath, this.openspecRelPath);
 
     // Load artifacts in parallel
     const [llmContextRaw, mappingRaw, git, specDomains] = await Promise.all([
-      readFile(join(analysisDir, ARTIFACT_LLM_CONTEXT), 'utf-8').catch(() => null),
-      readFile(join(analysisDir, ARTIFACT_MAPPING), 'utf-8').catch(() => null),
+      // Bounded reads: these are repository-controlled files, so a committed FIFO must not hang
+      // the generator and a symlink must not redirect the read out of the analysis directory.
+      readArtifactBounded(join(analysisDir, ARTIFACT_LLM_CONTEXT), ANALYSIS_ARTIFACT_MAX_BYTES).then(r => r?.text ?? null),
+      readArtifactBounded(join(analysisDir, ARTIFACT_MAPPING), ANALYSIS_ARTIFACT_MAX_BYTES).then(r => r?.text ?? null),
       getGitState(this.rootPath),
       discoverSpecDomains(openspecPath, this.rootPath),
     ]);
@@ -240,9 +230,11 @@ export class SpecSnapshotGenerator {
       hubs,
     };
 
-    // Persist — only when the caller holds a write grant for this root.
-    if (save) {
-      await writeFile(
+    if (options.persist ?? options.save ?? true) {
+      // Confined: a committed symlink at the snapshot (or its directory) that leaves the
+      // repository is refused, not written through.
+      await confinedWriteFile(
+        this.rootPath,
         openloreWriteTarget(this.rootPath, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_SPEC_SNAPSHOT),
         JSON.stringify(snapshot, null, 2),
       );

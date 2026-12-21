@@ -11,14 +11,20 @@
  * weighted traversal (weightedBfs) from add-call-distance-scoping.
  */
 
+import { isModuleCaller } from '../../analyzer/call-graph-types.js';
+import { resolveQualifiedSymbol } from './symbol-query.js';
 import { relative, isAbsolute } from 'node:path';
-import { validateDirectory, readCachedContext } from './utils.js';
+import { isProjectedLanguage } from '../../analyzer/projected-language.js';
+import { validateDirectory, readCachedContext, notReadyResult } from './utils.js';
 import { resolveFederationScope, locateSymbolProducers } from '../../federation/resolver.js';
-import { buildAdjacency, buildWeightedAdjacency, weightedBfs } from './graph.js';
+import { buildWeightedAdjacency, weightedBfs } from './graph.js';
+import { loadTraversalIndex, traversalIndexFor } from './traversal.js';
+import type { TraversalIndex, TraversalFilter } from '../../analyzer/condensation.js';
 import type { WeightedReach } from './graph.js';
-import { assembleBoundary, buildPairEdgeIndex, computeStaleness, edgeBasisForChains } from './confidence-boundary.js';
+import { assembleBoundary, buildPairEdgeIndex, computeStaleness, edgeBasisForChains, hopVia } from './confidence-boundary.js';
 import { SUBGRAPH_MAX_DEPTH_LIMIT } from '../../../constants.js';
 import type { SerializedCallGraph, FunctionNode } from '../../analyzer/call-graph.js';
+import { notFoundMessage } from '../../analyzer/skipped-source.js';
 
 export const MAX_ALTERNATES = 3;
 /** Cost budget for the call-distance traversal (a path beyond this is "too far"). */
@@ -39,9 +45,12 @@ export interface ResolvedEndpoint {
 export function resolveEndpoint(
   spec: string,
   cg: SerializedCallGraph,
-  forward: Map<string, Set<string>>,
+  traversal: TraversalIndex,
+  filter?: TraversalFilter,
 ): ResolvedEndpoint {
-  const real = (ns: FunctionNode[]) => ns.filter(n => !n.isExternal && !n.isTest);
+  // A projected declaration is never a `role:` endpoint: "find the path from a hub" must not
+  // resolve to a manifest stanza (change: fix-projection-integrity).
+  const real = (ns: FunctionNode[]) => ns.filter(n => !n.isExternal && !n.isTest && !isModuleCaller(n) && !isProjectedLanguage(n.language));
 
   if (spec.startsWith('role:')) {
     const role = spec.slice(5);
@@ -49,7 +58,7 @@ export function resolveEndpoint(
     if (role === 'hub') return { kind: 'role:hub', nodes: real(cg.hubFunctions) };
     if (role === 'sink') {
       // A called leaf: terminates an internal call chain and has at least one caller.
-      const nodes = real(cg.nodes).filter(n => (n.fanIn ?? 0) >= 1 && (forward.get(n.id)?.size ?? 0) === 0);
+      const nodes = real(cg.nodes).filter(n => (n.fanIn ?? 0) >= 1 && traversal.degree(n.id, 'forward', filter) === 0);
       return { kind: 'role:sink', nodes };
     }
     return { kind: 'error', nodes: [] };
@@ -64,6 +73,8 @@ export function resolveEndpoint(
     const p = spec.slice(5).replace(/^\/+/, '').toLowerCase();
     return { kind: 'file', nodes: real(cg.nodes).filter(n => n.filePath.toLowerCase().includes(p)) };
   }
+  const qualified = resolveQualifiedSymbol(spec.replace(/^name:/, ''), name => real(cg.nodes).filter(n => n.name === name), id => real(cg.nodes).find(n => n.id === id));
+  if (qualified) return { kind: 'name', nodes: qualified };
   // exact / fuzzy name (case-insensitive substring, like trace_execution_path)
   const low = spec.toLowerCase();
   return { kind: 'name', nodes: real(cg.nodes).filter(n => n.name.toLowerCase().includes(low)) };
@@ -79,10 +90,22 @@ export interface PathResult {
   reached: number;
 }
 
-/** Convert a node->Set adjacency to unit-cost weighted adjacency (distance == hops). */
-function unitAdjacency(forward: Map<string, Set<string>>): Map<string, Array<{ to: string; cost: number }>> {
+/**
+ * Unit-cost weighted adjacency (distance == hops) read off the precomputed
+ * traversal structure. Only the `useCallDistance: false` branch needs it; the
+ * default call-distance branch uses {@link buildWeightedAdjacency}, a different
+ * structure (per-edge call-distance weights), which is deliberately outside the
+ * reachability index — it is not a reachability question.
+ */
+function unitAdjacency(
+  traversal: TraversalIndex,
+  filter?: TraversalFilter,
+): Map<string, Array<{ to: string; cost: number }>> {
   const out = new Map<string, Array<{ to: string; cost: number }>>();
-  for (const [k, set] of forward) out.set(k, [...set].map(to => ({ to, cost: 1 })));
+  for (let i = 0; i < traversal.nodeCount; i++) {
+    const id = traversal.idAt(i);
+    out.set(id, traversal.neighborIds(id, 'forward', filter).map(to => ({ to, cost: 1 })));
+  }
   return out;
 }
 
@@ -105,10 +128,10 @@ export function findCheapestPath(
   cg: SerializedCallGraph,
   fromSeeds: string[],
   toSeeds: string[],
-  opts: { useCallDistance?: boolean; maxDistance?: number; forward?: Map<string, Set<string>> } = {},
+  opts: { useCallDistance?: boolean; maxDistance?: number; traversal?: TraversalIndex; filter?: TraversalFilter } = {},
 ): PathResult {
   const adjacency = opts.useCallDistance === false
-    ? unitAdjacency(opts.forward ?? buildAdjacency(cg).forward)
+    ? unitAdjacency(opts.traversal ?? traversalIndexFor(cg), opts.filter)
     : buildWeightedAdjacency(cg).forward;
   const maxDistance = opts.useCallDistance === false
     ? SUBGRAPH_MAX_DEPTH_LIMIT
@@ -126,6 +149,36 @@ export function findCheapestPath(
   return { found: true, best: hits[0], alternates: hits.slice(1, 1 + MAX_ALTERNATES), reached: reach.size };
 }
 
+/**
+ * The hint on a no-path answer (change: never-claim-complete-beside-a-refusal).
+ *
+ * A bounded search that found nothing has three causes it cannot tell apart: the endpoints
+ * are genuinely unconnected, the only path is longer than the bound, or a name matched
+ * several functions and the resolver bound an intermediate hop to a different same-named
+ * callee. The hint names them instead of asserting the first one.
+ */
+export function noPathHint(
+  from: string,
+  to: string,
+  fromMatches: number,
+  toMatches: number,
+  useCallDistance: boolean,
+): string {
+  const bound = useCallDistance ? `call-distance ${PATH_MAX_DISTANCE}` : `depth ${SUBGRAPH_MAX_DEPTH_LIMIT}`;
+  const ambiguous = [
+    ...(fromMatches > 1 ? [`"${from}" matched ${fromMatches} functions`] : []),
+    ...(toMatches > 1 ? [`"${to}" matched ${toMatches} functions`] : []),
+  ];
+  const tail = `This search was bounded at ${bound}, so "no path" means "none within the bound" — `
+    + 'the endpoints may be unconnected, or linked only by a longer chain. '
+    + 'Not a proof that no path exists.';
+  return ambiguous.length > 0
+    ? `${ambiguous.join(' and ')} (see resolvedFrom / resolvedTo), so a same-name collision may have bound an `
+      + `intermediate hop to a different function of that name. Disambiguate with name::path before concluding `
+      + `the endpoints are unconnected. ${tail}`
+    : tail;
+}
+
 export async function handleFindPath(
   directory: string,
   from: string,
@@ -134,7 +187,7 @@ export async function handleFindPath(
 ): Promise<unknown> {
   const absDir = await validateDirectory(directory);
   const ctx = await readCachedContext(absDir);
-  if (!ctx?.callGraph) return { error: 'No call graph. Run analyze_codebase first.' };
+  if (!ctx?.callGraph) return notReadyResult('No call graph. Run analyze_codebase first.', 'index-absent');
   const rawCg = ctx.callGraph as SerializedCallGraph;
   // Strict mode: drop synthesized dynamic-dispatch edges so both the unit and the
   // weighted adjacency built below rest only on directly-resolved edges
@@ -142,17 +195,28 @@ export async function handleFindPath(
   const cg = opts.directResolvedOnly
     ? { ...rawCg, edges: rawCg.edges.filter(e => e.confidence !== 'synthesized') }
     : rawCg;
-  const { nodeMap, forward } = buildAdjacency(cg);
+  const nodeMap = new Map(cg.nodes.map(n => [n.id, n]));
+  // The traversal structure precomputed for this generation, replacing the
+  // per-call adjacency rebuild (change: optimize-reachability-precompute). Strict
+  // mode filters `cg.edges` above into a fresh object, so the index is loaded for
+  // the ORIGINAL graph (the generation's identity) and the filter is applied at
+  // traversal time — the two are equivalent, and only this way is it memoizable.
+  const traversal = await loadTraversalIndex(absDir, rawCg);
+  const filtered: TraversalFilter | undefined = opts.directResolvedOnly ? { directResolvedOnly: true } : undefined;
   // Confidence boundary: the returned path's edges are the basis; the staleness
   // marker is shared by every exit. (spec: add-confidence-boundary-disclosure)
   const staleness = await computeStaleness(absDir);
   const pairIndex = buildPairEdgeIndex(cg.edges);
 
-  const fromRes = resolveEndpoint(from, cg, forward);
-  const toRes = resolveEndpoint(to, cg, forward);
+  const fromRes = resolveEndpoint(from, cg, traversal, filtered);
+  const toRes = resolveEndpoint(to, cg, traversal, filtered);
   const SELECTOR_HELP = 'Use a function name, landmark:<id>, role:entrypoint|hub|sink, or file:<path>.';
-  if (fromRes.kind === 'error') return { error: `Unknown "from" selector "${from}". ${SELECTOR_HELP}` };
-  if (toRes.kind === 'error') return { error: `Unknown "to" selector "${to}". ${SELECTOR_HELP}` };
+  if (fromRes.kind === 'error') {
+    return { error: await notFoundMessage(absDir, [from], `Unknown "from" selector "${from}". ${SELECTOR_HELP}`) };
+  }
+  if (toRes.kind === 'error') {
+    return { error: await notFoundMessage(absDir, [to], `Unknown "to" selector "${to}". ${SELECTOR_HELP}`) };
+  }
 
   const describe = (r: ResolvedEndpoint, selector: string) => ({
     selector, kind: r.kind, matched: r.nodes.length, sample: r.nodes.slice(0, 5).map(n => n.name),
@@ -203,7 +267,9 @@ export async function handleFindPath(
   }
   const withFed = <T extends Record<string, unknown>>(obj: T): T => (federationBlock ? { ...obj, federation: federationBlock } : obj);
 
-  if (fromRes.nodes.length === 0) return withFed({ error: `"${from}" resolved to no functions.` });
+  if (fromRes.nodes.length === 0) {
+    return withFed({ error: await notFoundMessage(absDir, [from], `"${from}" resolved to no functions.`) });
+  }
   if (toRes.nodes.length === 0) {
     // `to` isn't in the home graph. When federation locates it in another repo,
     // answer with the cross-repo location + bridge instead of a bare error.
@@ -226,7 +292,7 @@ export async function handleFindPath(
         note,
       });
     }
-    return withFed({ error: `"${to}" resolved to no functions.` });
+    return withFed({ error: await notFoundMessage(absDir, [to], `"${to}" resolved to no functions.`) });
   }
 
   // Same-endpoint query: every resolved target is also a source — no traversal needed.
@@ -235,20 +301,26 @@ export async function handleFindPath(
     return withFed({
       from, to, resolvedFrom, resolvedTo, path: null,
       note: 'from and to resolve to the same function(s) — no path to compute.',
-      confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains([], pairIndex), staleness }),
+      confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains([], pairIndex), staleness, integrity: ctx?.integrity }),
     });
   }
 
   const useCallDistance = opts.useCallDistance !== false;
-  const result = findCheapestPath(cg, fromRes.nodes.map(n => n.id), toRes.nodes.map(n => n.id), { useCallDistance, forward });
+  const result = findCheapestPath(cg, fromRes.nodes.map(n => n.id), toRes.nodes.map(n => n.id), { useCallDistance, traversal, filter: filtered });
   // Call-graph node paths are already repo-relative (e.g. "src/app.ts"); only an
   // absolute path needs relativizing. The bare `relative(absDir, …)` mis-resolved a
   // repo-relative path against process.cwd(), emitting "../../…/abs/cwd/src/app.ts"
   // garbage whenever the MCP server's cwd differed from the analyzed directory (the
   // normal case) — it only looked right when cwd happened to equal absDir.
   const displayFile = (filePath: string): string => (isAbsolute(filePath) ? relative(absDir, filePath) : filePath);
+  // A hop that only a synthesized edge realizes names its rule on the node it reaches, so a message
+  // or event hop never reads as a call (change: add-message-topology-edges).
   const toChain = (p: { ids: string[]; hops: number; distance: number }) => ({
-    chain: p.ids.map(id => { const n = nodeMap.get(id); return { name: n?.name ?? id, file: n ? displayFile(n.filePath) : '' }; }),
+    chain: p.ids.map((id, i) => {
+      const n = nodeMap.get(id);
+      const via = i > 0 ? hopVia(pairIndex.get(p.ids[i - 1] + '\x00' + id)) : undefined;
+      return { name: n?.name ?? id, file: n ? displayFile(n.filePath) : '', ...(via ? { via } : {}) };
+    }),
     hops: p.hops,
     distance: useCallDistance ? p.distance : undefined,
   });
@@ -259,9 +331,17 @@ export async function handleFindPath(
       noPath: {
         reason: `No call path from "${from}" to "${to}" within ${useCallDistance ? `call-distance ${PATH_MAX_DISTANCE}` : `depth ${SUBGRAPH_MAX_DEPTH_LIMIT}`}.`,
         reachedNodes: result.reached,
-        hint: 'The endpoints may be in different connected components, or only linked by a longer path — try the other endpoint kinds.',
+        // The old hint ASSERTED "different connected components" — a cause this search
+        // cannot tell apart from a path beyond its own bound, or from an endpoint name
+        // that matched several functions (change: never-claim-complete-beside-a-refusal).
+        // It now names the causes it actually cannot distinguish, ambiguity first when
+        // ambiguity is live, and never claims the endpoints are unconnected.
+        hint: noPathHint(from, to, fromRes.nodes.length, toRes.nodes.length, useCallDistance),
+        ...(fromRes.nodes.length > 1 || toRes.nodes.length > 1
+          ? { ambiguousEndpoints: { from: fromRes.nodes.length, to: toRes.nodes.length } }
+          : {}),
       },
-      confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains([], pairIndex), staleness }),
+      confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains([], pairIndex), staleness, integrity: ctx?.integrity }),
     });
   }
 
@@ -274,6 +354,6 @@ export async function handleFindPath(
     reason: useCallDistance
       ? `Cheapest by call-distance (cost ${best.distance}, ${best.hops} hops); ${result.alternates.length} alternate(s).`
       : `Fewest hops (${best.hops}); ${result.alternates.length} alternate(s).`,
-    confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains(chainIds, pairIndex), staleness }),
+    confidenceBoundary: assembleBoundary({ basis: edgeBasisForChains(chainIds, pairIndex), staleness, integrity: ctx?.integrity }),
   });
 }

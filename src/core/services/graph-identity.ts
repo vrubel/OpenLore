@@ -1,6 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { lstatSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import {
+  confinedMkdirSync, confinedRenameSync, confinedRmSync, confinedWriteFileSync, outputWriteRoot,
+} from '../../utils/path-confinement.js';
 
 // The identifier moves with the index. Keep it outside analysis, which a full
 // rebuild can replace. The graph itself is stored only in PostgreSQL.
@@ -28,15 +31,16 @@ export function bindGraphKey(dir: string, key = randomBytes(32).toString('hex'))
   // Publish a complete, nonempty directory. A concurrent rename cannot
   // overwrite the winner; no hard links or advisory file locks are needed.
   const path = marker(dir);
-  const staging = mkdtempSync(path + '-');
+  const root = outputWriteRoot(dirname(path));
+  const staging = path + '-' + randomBytes(16).toString('hex');
+  confinedMkdirSync(root, staging, { mode: 0o700 });
   const id = join(staging, key);
-  writeFileSync(id, '', { flag: 'wx' });
   try {
-    renameSync(staging, path);
+    confinedWriteFileSync(root, id, '', { flag: 'wx' });
+    confinedRenameSync(root, staging, path);
     return key;
   } catch (error) {
-    unlinkSync(id);
-    rmdirSync(staging);
+    confinedRmSync(root, staging, { recursive: true, force: true });
     const winner = savedGraphKey(dir);
     if (!winner) throw error;
     return winner;

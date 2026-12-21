@@ -10,11 +10,14 @@
  */
 
 import type Parser from 'tree-sitter';
-import { detectLanguage } from './code-shaper.js';
+import { importGrammar } from './grammar-entry.js';
+import { detectLanguage, usesTsxGrammar } from './language-detection.js';
+import { parseWithBudget, type BudgetableParser } from './extraction-budget.js';
 
 // ── Lazy parser singletons (one per language, created on first use) ─────────
 
 let _tsParser: Parser | undefined;
+let _tsxParser: Parser | undefined;
 let _pyParser: Parser | undefined;
 let _goParser: Parser | undefined;
 let _rustParser: Parser | undefined;
@@ -35,15 +38,25 @@ async function loadNativeParser(): Promise<typeof Parser | null> {
   return _NativeParser;
 }
 
-async function getParserForLanguage(lang: string): Promise<Parser | null> {
+async function getParserForLanguage(lang: string, filePath?: string): Promise<Parser | null> {
   try {
     const NP = await loadNativeParser();
     if (!NP) return null;
     switch (lang.toLowerCase()) {
       case 'typescript':
       case 'javascript': {
+        if (usesTsxGrammar(filePath)) {
+          if (!_tsxParser) {
+            const m = await importGrammar('tree-sitter-typescript');
+            _tsxParser = new NP();
+            _tsxParser.setLanguage(
+              ((m.default ?? m) as { tsx: object }).tsx as Parser.Language
+            );
+          }
+          return _tsxParser!;
+        }
         if (!_tsParser) {
-          const m = await import('tree-sitter-typescript');
+          const m = await importGrammar('tree-sitter-typescript');
           _tsParser = new NP();
           _tsParser.setLanguage(
             ((m.default ?? m) as { typescript: object }).typescript as Parser.Language
@@ -53,7 +66,7 @@ async function getParserForLanguage(lang: string): Promise<Parser | null> {
       }
       case 'python': {
         if (!_pyParser) {
-          const m = await import('tree-sitter-python');
+          const m = await importGrammar('tree-sitter-python');
           _pyParser = new NP();
           _pyParser.setLanguage((m.default ?? m) as Parser.Language);
         }
@@ -61,7 +74,7 @@ async function getParserForLanguage(lang: string): Promise<Parser | null> {
       }
       case 'go': {
         if (!_goParser) {
-          const m = await import('tree-sitter-go');
+          const m = await importGrammar('tree-sitter-go');
           _goParser = new NP();
           _goParser.setLanguage((m.default ?? m) as Parser.Language);
         }
@@ -69,7 +82,7 @@ async function getParserForLanguage(lang: string): Promise<Parser | null> {
       }
       case 'rust': {
         if (!_rustParser) {
-          const m = await import('tree-sitter-rust');
+          const m = await importGrammar('tree-sitter-rust');
           _rustParser = new NP();
           _rustParser.setLanguage((m.default ?? m) as Parser.Language);
         }
@@ -77,7 +90,7 @@ async function getParserForLanguage(lang: string): Promise<Parser | null> {
       }
       case 'ruby': {
         if (!_rubyParser) {
-          const m = await import('tree-sitter-ruby');
+          const m = await importGrammar('tree-sitter-ruby');
           _rubyParser = new NP();
           _rubyParser.setLanguage((m.default ?? m) as Parser.Language);
         }
@@ -85,7 +98,7 @@ async function getParserForLanguage(lang: string): Promise<Parser | null> {
       }
       case 'java': {
         if (!_javaParser) {
-          const m = await import('tree-sitter-java');
+          const m = await importGrammar('tree-sitter-java');
           _javaParser = new NP();
           _javaParser.setLanguage((m.default ?? m) as Parser.Language);
         }
@@ -176,12 +189,16 @@ export async function astChunkContent(
   if (content.length <= maxChars) return [content];
 
   const language = detectLanguage(filePath);
-  const parser = await getParserForLanguage(language);
+  const parser = await getParserForLanguage(language, filePath);
   if (!parser) return blankLineChunk(content, maxChars, overlapLines);
 
   let tree: Parser.Tree;
   try {
-    tree = parser.parse(content);
+    // Bounded like every other parse (change: fix-analyze-native-abort-and-file-cost-budget). This
+    // one only runs on content ALREADY over the chunk size, so it is exactly where a pathological
+    // file shows up; on the budget it falls through to the blank-line chunker below, which needs
+    // no grammar. Degraded chunking, never a stalled run.
+    tree = parseWithBudget(parser as unknown as BudgetableParser<Parser.Tree>, content);
   } catch {
     return blankLineChunk(content, maxChars, overlapLines);
   }

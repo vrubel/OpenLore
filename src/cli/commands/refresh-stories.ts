@@ -7,12 +7,26 @@
  */
 
 import { Command } from 'commander';
-import { mkdir, readFile, writeFile, chmod, readdir } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { logger } from '../../utils/logger.js';
 import { fileExists } from '../../utils/command-helpers.js';
+import { gitPathArgs } from '../../utils/git-args.js';
+import { execFileGitSync } from '../../utils/git-exec.js';
 import { handleAnnotateStory } from '../../core/services/mcp-handlers/change.js';
+import { configuredSpecRoot, isUnderSpecRoot } from '../../core/services/mcp-handlers/spec-paths.js';
+import { OPENSPEC_DIR } from '../../constants.js';
+import {
+  displayHookPath,
+  hookUninstallRefusal,
+  hookManagerWarning,
+  isResolvedGitRepository,
+  resolveGitHookTarget,
+  resolveTrustedHookLauncher,
+  renderTrustedHookCommand,
+  insertHookBlock,
+  updateHookFile,
+} from '../git-hooks.js';
 
 // ============================================================================
 // HOOK MANAGEMENT
@@ -20,73 +34,82 @@ import { handleAnnotateStory } from '../../core/services/mcp-handlers/change.js'
 
 const HOOK_MARKER = '# openlore-refresh-hook';
 
-const HOOK_CONTENT = `
+const renderHookContent = (command: string) => `
 ${HOOK_MARKER}
 # Automatically refresh stale risk_context in story files after structural changes.
 # Installed by: openlore refresh-stories --install-hook
 
-npx --yes openlore refresh-stories 2>/dev/null || true
+${command} 2>/dev/null || true
 # end-openlore-refresh-hook
 `.trimStart();
 
-async function installPostCommitHook(rootPath: string): Promise<void> {
-  const hooksDir = join(rootPath, '.git', 'hooks');
-  const hookPath = join(hooksDir, 'post-commit');
+export async function installPostCommitHook(rootPath: string): Promise<void> {
+  const target = await resolveGitHookTarget(rootPath, 'post-commit');
+  const hookPath = target.hookPath;
 
-  if (!(await fileExists(join(rootPath, '.git')))) {
+  if (!(await isResolvedGitRepository(rootPath, target))) {
     logger.error('Not a git repository. Cannot install hook.');
     process.exitCode = 1;
     return;
   }
-
-  await mkdir(hooksDir, { recursive: true });
-
-  let existingContent = '';
-  if (await fileExists(hookPath)) {
-    existingContent = await readFile(hookPath, 'utf-8');
-
-    if (existingContent.includes(HOOK_MARKER)) {
-      logger.success('Post-commit hook is already installed.');
-      return;
-    }
-
-    logger.discovery('Existing post-commit hook found. Appending openlore refresh check.');
-    const newContent = existingContent.trimEnd() + '\n\n' + HOOK_CONTENT;
-    await writeFile(hookPath, newContent, 'utf-8');
-  } else {
-    const newContent = '#!/bin/sh\n\n' + HOOK_CONTENT;
-    await writeFile(hookPath, newContent, 'utf-8');
+  if (!target.canInstall) {
+    logger.warning(hookManagerWarning(target, 'openlore refresh-stories'));
+    return;
   }
-
-  await chmod(hookPath, 0o755);
-  logger.success('Post-commit hook installed at .git/hooks/post-commit');
+  const launcher = await resolveTrustedHookLauncher(rootPath);
+  if (!launcher) { logger.error('Cannot pin an OpenLore installation outside this repository. Install OpenLore globally and retry.'); process.exitCode = 1; return; }
+  const hookContent = renderHookContent(renderTrustedHookCommand(launcher, ['refresh-stories']));
+  let alreadyInstalled = false;
+  let appended = false;
+  const result = await updateHookFile(rootPath, hookPath, (existing) => {
+    if (existing?.includes(HOOK_MARKER)) { alreadyInstalled = true; const refreshed = existing.replace(/# openlore-refresh-hook[\s\S]*?# end-openlore-refresh-hook/, hookContent.trimEnd()); return refreshed === existing ? null : refreshed; }
+    appended = existing !== null;
+    return insertHookBlock(existing, hookContent);
+  });
+  if (result.status === 'unavailable') {
+    logger.warning(`Cannot install the refresh-stories hook at ${displayHookPath(hookPath)}: ${result.reason}`);
+    return;
+  }
+  if (alreadyInstalled) {
+    logger.success('Post-commit hook is already installed.');
+    return;
+  }
+  if (appended) logger.discovery('Existing post-commit hook found. Appending openlore refresh check.');
+  logger.success(`Post-commit hook installed at ${displayHookPath(hookPath)}`);
   logger.discovery('Story risk_context will be refreshed after each commit that touches source files.');
 }
 
-async function uninstallPostCommitHook(rootPath: string): Promise<void> {
-  const hookPath = join(rootPath, '.git', 'hooks', 'post-commit');
-
-  if (!(await fileExists(hookPath))) {
+export async function uninstallPostCommitHook(rootPath: string): Promise<void> {
+  const target = await resolveGitHookTarget(rootPath, 'post-commit');
+  const refusal = hookUninstallRefusal(target);
+  if (refusal) {
+    logger.warning(refusal);
+    return;
+  }
+  const { hookPath } = target;
+  let found = false;
+  let blockFound = false;
+  let deleted = false;
+  const result = await updateHookFile(rootPath, hookPath, (existing) => {
+    if (existing === null) return null;
+    found = true;
+    if (!existing.includes(HOOK_MARKER)) return null;
+    blockFound = true;
+    const cleaned = existing
+      .replace(/\n*# openlore-refresh-hook[\s\S]*?# end-openlore-refresh-hook\n*/g, '')
+      .trim();
+    if (!cleaned || cleaned === '#!/bin/sh') { deleted = true; return undefined; }
+    return cleaned + '\n';
+  });
+  if (result.status === 'unavailable') {
+    logger.warning(`Cannot uninstall the refresh-stories hook at ${displayHookPath(hookPath)}: ${result.reason}`);
+  } else if (!found) {
     logger.warning('No post-commit hook found.');
-    return;
-  }
-
-  const content = await readFile(hookPath, 'utf-8');
-  if (!content.includes(HOOK_MARKER)) {
+  } else if (!blockFound) {
     logger.warning('Post-commit hook does not contain openlore refresh check.');
-    return;
-  }
-
-  const newContent = content
-    .replace(/\n*# openlore-refresh-hook[\s\S]*?# end-openlore-refresh-hook\n*/g, '')
-    .trim();
-
-  if (!newContent || newContent === '#!/bin/sh') {
-    const { unlink } = await import('node:fs/promises');
-    await unlink(hookPath);
+  } else if (deleted) {
     logger.success('Post-commit hook removed (file deleted — was only openlore).');
   } else {
-    await writeFile(hookPath, newContent + '\n', 'utf-8');
     logger.success('OpenLore refresh check removed from post-commit hook.');
   }
 }
@@ -98,7 +121,7 @@ async function uninstallPostCommitHook(rootPath: string): Promise<void> {
 /** Files changed in the last commit (HEAD~1..HEAD). */
 function getLastCommitChangedFiles(rootPath: string): string[] {
   try {
-    const output = execFileSync('git', ['diff', 'HEAD~1', 'HEAD', '--name-only'], {
+    const output = execFileGitSync('git', gitPathArgs('diff', 'HEAD~1', 'HEAD', '--name-only'), {
       cwd: rootPath,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -110,7 +133,7 @@ function getLastCommitChangedFiles(rootPath: string): string[] {
   } catch {
     // Might be the first commit or a shallow clone — fall back to HEAD only
     try {
-      const output = execFileSync('git', ['diff-tree', '--no-commit-id', '-r', '--name-only', 'HEAD'], {
+      const output = execFileGitSync('git', gitPathArgs('diff-tree', '--no-commit-id', '-r', '--name-only', 'HEAD'), {
         cwd: rootPath,
         encoding: 'utf-8',
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -209,6 +232,24 @@ function extractStoryDescription(content: string): string {
 // COMMAND
 // ============================================================================
 
+/**
+ * Whether a changed file is source code a story can be refreshed for: not docs, stories, or the
+ * spec corpus at `specRoot` (the configured `openspecPath`, repository-relative).
+ */
+export function isStorySourceChange(file: string, specRoot: string): boolean {
+  const lower = file.toLowerCase();
+  return (
+    !isUnderSpecRoot(file, specRoot) &&
+    !lower.startsWith(`${OPENSPEC_DIR}/`) &&
+    !lower.startsWith('bmad/') &&
+    !lower.startsWith('docs/') &&
+    !lower.endsWith('.md') &&
+    !lower.endsWith('.json') &&
+    !lower.endsWith('.yaml') &&
+    !lower.endsWith('.yml')
+  );
+}
+
 export const refreshStoriesCommand = new Command('refresh-stories')
   .description('Refresh stale risk_context in story files after code changes')
   .option(
@@ -289,18 +330,8 @@ Examples:
       changedFiles = getLastCommitChangedFiles(rootPath);
 
       // Filter to source files only (skip docs, specs, stories themselves)
-      changedFiles = changedFiles.filter(f => {
-        const lower = f.toLowerCase();
-        return (
-          !lower.startsWith('openspec/') &&
-          !lower.startsWith('bmad/') &&
-          !lower.startsWith('docs/') &&
-          !lower.endsWith('.md') &&
-          !lower.endsWith('.json') &&
-          !lower.endsWith('.yaml') &&
-          !lower.endsWith('.yml')
-        );
-      });
+      const specRoot = (await configuredSpecRoot(rootPath, { readOnly: true })).relative;
+      changedFiles = changedFiles.filter(f => isStorySourceChange(f, specRoot));
 
       if (changedFiles.length === 0) {
         logger.discovery('No source file changes in last commit. Nothing to refresh.');

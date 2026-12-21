@@ -48,25 +48,25 @@ src/cli/
 
 ### API Layer (`src/api/`)
 
-The API layer provides a programmatic interface for external consumers (like OpenSpec CLI). Each CLI command has a corresponding API function that returns typed results without side effects.
+The API layer provides a programmatic interface for external consumers (like OpenSpec CLI). Its analysis and generation entry points are facades over the same core pipelines used by the CLI, so configuration, artifacts, indexes, provider resolution, and cache semantics cannot drift between front ends.
 
 ```
 src/api/
 ├── index.ts           # Barrel export — public API surface
 ├── types.ts           # Option and result type definitions
 ├── init.ts            # openloreInit() — project detection, config creation
-├── analyze.ts         # openloreAnalyze() — static analysis pipeline
-├── generate.ts        # openloreGenerate() — LLM spec generation
+├── analyze.ts         # openloreAnalyze() — shared analysis-core facade
+├── generate.ts        # openloreGenerate() — shared generation-core facade
 ├── verify.ts          # openloreVerify() — spec accuracy testing
 ├── drift.ts           # openloreDrift() — spec-to-code drift detection
 └── run.ts             # openloreRun() — full pipeline orchestration
 ```
 
 **Design Principles:**
-- No `process.exit`, `console.log`, or `process.chdir` — pure library code
+- No `process.exit` or `process.chdir`; logger output is request-scoped and muted by default
 - Progress callbacks (`onProgress`) instead of terminal output
-- Errors are thrown, not swallowed into exit codes
-- All functions return typed result objects
+- Stable `OpenLoreError` codes at public failure boundaries
+- Typed cache/degradation markers and discriminated dry-run results
 - Optional dependencies on LLM providers (only imported when needed)
 
 **Package exports:** `import { openloreAnalyze } from 'openlore'` imports the API; the CLI is available at `openlore/cli`.
@@ -266,6 +266,107 @@ Score = NameScore (0-30) + PathScore (0-25) +
 - Handle config.yaml merging
 - Support existing OpenSpec setups
 
+## Component map
+
+How the CLI, the programmatic API, the core phases and the outputs connect.
+
+```mermaid
+graph TD
+    subgraph CLI["CLI Layer"]
+        CMD[openlore commands]
+    end
+
+    subgraph API["Programmatic API"]
+        API_INIT[openloreInit]
+        API_ANALYZE[openloreAnalyze]
+        API_GENERATE[openloreGenerate]
+        API_VERIFY[openloreVerify]
+        API_DRIFT[openloreDrift]
+        API_RUN[openloreRun]
+        API_DECISIONS[openloreConsolidateDecisions / openloreSyncDecisions]
+    end
+
+    subgraph Core["Core Layer"]
+        direction TB
+
+        subgraph Init["Init"]
+            PD[Project Detector]
+            CM[Config Manager]
+        end
+
+        subgraph Analyze["Analyze -- no API key"]
+            FW[File Walker] --> SS[Significance Scorer]
+            SS --> IP[Import Parser]
+            IP --> DG[Dependency Graph]
+            SS --> HR[HTTP Route Parser]
+            HR -->|cross-language edges| DG
+            DG --> RM[Repository Mapper]
+            RM --> AG[Artifact Generator]
+        end
+
+        subgraph Generate["Generate -- API key required"]
+            SP[Spec Pipeline] --> FF[OpenSpec Formatter]
+            FF --> OW[OpenSpec Writer]
+            SP --> ADR[ADR Generator]
+        end
+
+        subgraph Verify["Verify -- API key required"]
+            VE[Verification Engine]
+        end
+
+        subgraph Drift["Drift -- no API key"]
+            GA[Git Analyzer] --> SM[Spec Mapper]
+            SM --> DD[Drift Detector]
+            DD -.->|optional| LE[LLM Enhancer]
+        end
+
+        subgraph Decisions["Decisions -- LLM optional"]
+            DR[Decision Recorder]
+            DR --> DC[Consolidator]
+            DC -.->|LLM consolidate| DV[Verifier]
+            DV --> DS[Syncer]
+            GA -.->|fallback extractor| DC
+        end
+
+        LLM[LLM Service -- Anthropic / OpenAI / Compatible]
+    end
+
+    CMD --> API_INIT & API_ANALYZE & API_GENERATE & API_VERIFY & API_DRIFT & API_DECISIONS
+    API_RUN --> API_INIT & API_ANALYZE & API_GENERATE
+
+    API_INIT --> Init
+    API_ANALYZE -->|shared core| Analyze
+    API_GENERATE -->|shared core| Generate
+    API_VERIFY --> Verify
+    API_DRIFT --> Drift
+    API_DECISIONS --> Decisions
+
+    Generate --> LLM
+    Verify --> LLM
+    LE -.-> LLM
+    DC -.-> LLM
+    DV -.-> LLM
+
+    MCP([MCP / Agent]) -.->|record_decision| DR
+
+    AG -->|analysis artifacts| SP
+    AG -->|analysis artifacts| VE
+
+    subgraph Output["Output"]
+        SPECS[openspec/specs/*.md]
+        ADRS[openspec/decisions/*.md]
+        ANALYSIS[.openlore/analysis/]
+        REPORT[Drift Report]
+    end
+
+    OW --> SPECS
+    ADR --> ADRS
+    AG --> ANALYSIS
+    DD --> REPORT
+    DS --> SPECS
+    DS --> ADRS
+```
+
 ## Data Flow
 
 ### Full Pipeline
@@ -348,10 +449,15 @@ interface LLMServiceOptions {
   sslVerify?: boolean;   // SSL certificate verification (default: true)
   maxRetries?: number;
   timeout?: number;
-  logDir?: string;
+  logDir?: string;       // Explicit trusted path, or a path confined by logRoot
+  logRoot?: string;      // Canonical project-root boundary for OpenLore-owned logs
   enableLogging?: boolean;
 }
 ```
+
+When logging is enabled, OpenLore-owned callers always pair their repository-derived
+`logDir` with `logRoot`. Embedders may omit `logRoot` only when they supply an explicit,
+trusted `logDir`; enabling logging with neither boundary nor an explicit path is rejected.
 
 **Supported Providers:**
 - Anthropic Claude (primary, used when `ANTHROPIC_API_KEY` is set)

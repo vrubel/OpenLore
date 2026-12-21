@@ -78,7 +78,7 @@ describe('openlore mcp (stdio): корневой периметр', () => {
   it('дефолтный периметр = cwd: чужой каталог отбивается, свой обслуживается', async () => {
     const home = mk('home');
     const neighbour = mk('nb');
-    client = await connect([], home);          // ни одного флага — как запускают редакторы
+    client = await connect(['--preset', 'federation'], home); // default perimeter, explicit federation surface
 
     const denied = await call(client, 'federation_status', { directory: neighbour });
     expect(denied.isError, 'stdio-сервер обслужил чужой каталог').toBe(true);

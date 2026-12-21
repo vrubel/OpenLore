@@ -11,11 +11,24 @@ openlore view
 
 # Options
 openlore view --port 4000          # custom port (default: 5173)
-openlore view --host 0.0.0.0       # expose on LAN
+openlore view --host 127.0.0.1     # bind host (default loopback)
 openlore view --no-open            # don't open browser automatically
 openlore view --analysis <path>    # custom analysis dir (default: .openlore/analysis/)
-openlore view --spec <path>        # custom spec dir (default: ./openspec/specs/)
+openlore view --spec <path>        # custom spec dir (default: <openspecPath>/specs/, openspec/specs/ when unset)
 ```
+
+### The entry link
+
+The viewer prints a URL containing a `?token=`. Opening it exchanges that token for a
+session cookie and redirects to the clean URL, so the token does not stay in your address
+bar or history. `--no-open` prints the link instead of launching a browser — paste it into
+whichever browser you want. The link stays usable while the viewer is running (so you can
+open a second browser); restarting issues a fresh one and invalidates the old.
+
+**Treat the link as a password.** Every route, including the page itself, requires it: the
+viewer exposes a chat endpoint that spends your LLM API key and can read the analyzed repo,
+so anyone who can reach the port *and* has the link can use both. Without the link they get
+a 401. If you lose it, stop and re-run `openlore view` for a fresh one.
 
 ### Views
 
@@ -72,16 +85,28 @@ The viewer auto-loads all available data on startup:
 | `/api/skeleton?file=` | Source file on disk | No |
 | `/api/search?q=` | `.openlore/analysis/vector-index/` | No (`--embed`) |
 
-Run `openlore generate` to produce `mapping.json` and the spec files. Once present, the **Spec** tab shows the full requirement body for each selected file.
+The **Spec** tab reads OpenSpec-format specs (written by hand, or by `openlore generate`) and `mapping.json` (`openlore mapping refresh` rebuilds it from the specs). Once present, the tab shows the full requirement body for each selected file.
+
+### Freshness and file safety
+
+Every analysis-artifact response includes its generated time and freshness status. When
+recorded and assessable, it also includes the analyzed and current commit. If tracked or
+untracked source files changed after analysis, the viewer
+shows a dismissible **STALE ANALYSIS** banner; run `openlore analyze` before relying on the
+graph. When freshness cannot be assessed, the API reports `unassessable` instead of
+claiming the graph is current.
+
+Viewer file reads use the same symlink-aware project-root confinement as MCP tools.
+Spec traversal skips symlinks and stops at 2 MB of Markdown; `/api/spec` reports whether
+that ceiling truncated its response.
 
 ### View Options
 
 ```bash
 openlore view [options]
   --analysis <path>    Analysis directory (default: .openlore/analysis/)
-  --spec <path>        Spec files directory (default: ./openspec/specs/)
+  --spec <path>        Spec files directory (default: <openspecPath>/specs/, openspec/specs/ when unset)
   --port <n>           Port (default: 5173)
-  --host <host>        Bind host (default: 127.0.0.1; use 0.0.0.0 for LAN)
+  --host <host>        Bind host (default: 127.0.0.1)
   --no-open            Skip automatic browser open
 ```
-

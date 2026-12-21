@@ -6,12 +6,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('./utils.js', () => ({
+  notReadyResult: (error: string, reason: string) => ({ error, notReady: true, reason, remedy: 'openlore analyze' }),
   validateDirectory: vi.fn(async (dir: string) => dir),
   readCachedContext: vi.fn(async () => null),
 }));
 
 import { resolveEndpoint, findCheapestPath, handleFindPath } from './pathfind.js';
-import { buildAdjacency } from './graph.js';
+import { buildTraversalIndex } from '../../analyzer/condensation.js';
 import { readCachedContext } from './utils.js';
 import { TOOL_PRESETS } from '../../../cli/commands/mcp.js';
 import { TOOL_OUTPUT_CLASS, assertConclusionShape } from './tool-contract.js';
@@ -41,28 +42,28 @@ describe('resolveEndpoint', () => {
   const sink = node({ id: 'b.ts::writeDb', fanIn: 3, fanOut: 0 });   // called leaf
   const orphan = node({ id: 'b.ts::orphanLeaf', fanIn: 0, fanOut: 0 }); // uncalled leaf
   const cg = graph([entry, hub, sink, orphan], [edgeC(hub.id, sink.id, 'import')], { entryPoints: [entry], hubFunctions: [hub] });
-  const { forward } = buildAdjacency(cg);
+  const traversal = buildTraversalIndex(cg);
 
   it('resolves role:entrypoint / role:hub from existing classifiers', () => {
-    expect(resolveEndpoint('role:entrypoint', cg, forward).nodes.map(n => n.name)).toEqual(['main']);
-    expect(resolveEndpoint('role:hub', cg, forward).nodes.map(n => n.name)).toEqual(['hubFn']);
+    expect(resolveEndpoint('role:entrypoint', cg, traversal).nodes.map(n => n.name)).toEqual(['main']);
+    expect(resolveEndpoint('role:hub', cg, traversal).nodes.map(n => n.name)).toEqual(['hubFn']);
   });
 
   it('resolves role:sink as a called leaf (fan-in >= 1, no outgoing) and excludes uncalled leaves', () => {
-    const names = resolveEndpoint('role:sink', cg, forward).nodes.map(n => n.name);
+    const names = resolveEndpoint('role:sink', cg, traversal).nodes.map(n => n.name);
     expect(names).toContain('writeDb');     // called leaf
     expect(names).not.toContain('orphanLeaf'); // uncalled leaf — not a sink
     expect(names).not.toContain('main');    // has an outgoing edge → not a leaf
   });
 
   it('resolves file: and fuzzy name selectors', () => {
-    expect(resolveEndpoint('file:b.ts', cg, forward).nodes.map(n => n.name).sort()).toEqual(['orphanLeaf', 'writeDb']);
-    expect(resolveEndpoint('hub', cg, forward).nodes.map(n => n.name)).toEqual(['hubFn']);
-    expect(resolveEndpoint('landmark:a.ts::hubFn', cg, forward).nodes.map(n => n.name)).toEqual(['hubFn']);
+    expect(resolveEndpoint('file:b.ts', cg, traversal).nodes.map(n => n.name).sort()).toEqual(['orphanLeaf', 'writeDb']);
+    expect(resolveEndpoint('hub', cg, traversal).nodes.map(n => n.name)).toEqual(['hubFn']);
+    expect(resolveEndpoint('landmark:a.ts::hubFn', cg, traversal).nodes.map(n => n.name)).toEqual(['hubFn']);
   });
 
   it('returns an error kind for an unknown role', () => {
-    expect(resolveEndpoint('role:bogus', cg, forward).kind).toBe('error');
+    expect(resolveEndpoint('role:bogus', cg, traversal).kind).toBe('error');
   });
 });
 
@@ -172,6 +173,37 @@ describe('handleFindPath', () => {
     expect(r.path).not.toBeNull();
     expect(r.confidenceBoundary.complete).toBe(false);
     expect(r.confidenceBoundary.knownUnknowable.some(c => c.rule === 'callback-registration')).toBe(true);
+  });
+
+  it('labels the hop a synthesized edge realizes, and only that hop (change: add-message-topology-edges)', async () => {
+    const mid = node({ id: 'srv/handler.ts::handleRestart' });
+    const synthCg = graph([entry, mid, writer], [
+      { ...edgeC(entry.id, mid.id, 'synthesized'), synthesizedBy: 'message-topology' },
+      edgeC(mid.id, writer.id, 'import'),
+    ], { entryPoints: [entry] });
+    mockCtx.mockResolvedValue({ callGraph: synthCg } as never);
+    const r = await handleFindPath('/p', 'role:entrypoint', 'file:db/writer.ts') as { path: { chain: Array<{ name: string; via?: string }> } };
+    expect(r.path.chain.map(h => h.via)).toEqual([undefined, 'message-topology', undefined]);
+  });
+
+  it('never echoes a rule name that is not rule-shaped', async () => {
+    const mid = node({ id: 'srv/handler.ts::handleRestart' });
+    const synthCg = graph([entry, mid, writer], [
+      { ...edgeC(entry.id, mid.id, 'synthesized'), synthesizedBy: '\u001b[31mforged\nline' },
+      edgeC(mid.id, writer.id, 'import'),
+    ], { entryPoints: [entry] });
+    mockCtx.mockResolvedValue({ callGraph: synthCg } as never);
+    const r = await handleFindPath('/p', 'role:entrypoint', 'file:db/writer.ts') as { path: { chain: Array<{ via?: string }> } };
+    expect(r.path.chain[1].via).toBe('synthesized');
+  });
+
+  it('hopVia names a synthesized hop and never a direct one (change: label-synthesized-hops)', async () => {
+    const { hopVia } = await import('./confidence-boundary.js');
+    expect(hopVia(undefined)).toBeUndefined();
+    expect(hopVia({ confidence: 'import' })).toBeUndefined();
+    expect(hopVia({ confidence: 'synthesized', synthesizedBy: 'event-channel' })).toBe('event-channel');
+    expect(hopVia({ confidence: 'synthesized' })).toBe('synthesized');
+    expect(hopVia({ confidence: 'synthesized', synthesizedBy: 'Bad Rule' })).toBe('synthesized');
   });
 
   it('attaches a confidenceBoundary on the no-path answer', async () => {

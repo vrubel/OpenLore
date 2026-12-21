@@ -9,7 +9,9 @@ import {
   OPENLORE_CONFIG_REL_PATH,
 } from '../constants.js';
 
-export type ErrorCode =
+export type ApiErrorCode = 'no-config' | 'no-analysis' | 'no-api-key' | 'pipeline-failed';
+
+export type ErrorCode = ApiErrorCode
   | 'NO_API_KEY'
   | 'NOT_A_REPOSITORY'
   | 'OPENSPEC_EXISTS'
@@ -26,6 +28,8 @@ export type ErrorCode =
   | 'FILE_READ_ERROR'
   | 'DRIFT_DETECTED'
   | 'NO_SPECS_FOUND'
+  | 'SERVE_REFUSED'
+  | 'SERVE_ALREADY_RUNNING'
   | 'UNKNOWN_ERROR';
 
 /**
@@ -35,9 +39,10 @@ export class OpenLoreError extends Error {
   constructor(
     message: string,
     public code: ErrorCode,
-    public suggestion?: string
+    public suggestion?: string,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = 'OpenLoreError';
     // Maintains proper stack trace for where error was thrown
     Error.captureStackTrace?.(this, this.constructor);
@@ -68,6 +73,42 @@ export class OpenLoreError extends Error {
  * Error factory functions with predefined messages and suggestions
  */
 export const errors = {
+  noConfig(path?: string, cause?: unknown): OpenLoreError {
+    return new OpenLoreError(
+      `No openlore configuration found${path ? ` at ${path}` : ''}`,
+      'no-config',
+      `Run 'openlore init' to create a configuration file.`,
+      { cause },
+    );
+  },
+
+  noAnalysis(path?: string, cause?: unknown): OpenLoreError {
+    return new OpenLoreError(
+      `No openlore analysis found${path ? ` at ${path}` : ''}`,
+      'no-analysis',
+      `Run 'openlore analyze' before generating specifications.`,
+      { cause },
+    );
+  },
+
+  apiNoApiKey(cause?: unknown): OpenLoreError {
+    return new OpenLoreError(
+      'No API key found for LLM provider',
+      'no-api-key',
+      `Configure an API key or select a supported keyless provider.`,
+      { cause },
+    );
+  },
+
+  pipelineFailed(reason: string, cause?: unknown): OpenLoreError {
+    return new OpenLoreError(
+      reason,
+      'pipeline-failed',
+      `Inspect the underlying cause and retry the pipeline.`,
+      { cause },
+    );
+  },
+
   noApiKey(): OpenLoreError {
     return new OpenLoreError(
       'No API key found for LLM provider',
@@ -152,8 +193,8 @@ Try running 'openlore analyze' first, then 'openlore generate'.`
     return new OpenLoreError(
       `Verification failed: ${reason}`,
       'VERIFICATION_FAILED',
-      `Ensure specs exist in openspec/specs/ directory.
-Run 'openlore generate' first if you haven't already.`
+      `This check reads OpenSpec-format specs only, from the spec root (openspec/specs/ by default).
+With no OpenSpec corpus there is nothing to verify.`
     );
   },
 
@@ -202,7 +243,7 @@ Use 'openlore drift --verbose' for detailed issue descriptions.`
     return new OpenLoreError(
       'No OpenSpec specifications found',
       'NO_SPECS_FOUND',
-      `Run 'openlore generate' to create specifications from your codebase.`
+      `This command reads OpenSpec-format specs only. OpenLore needs no spec corpus: code answers work without one.`
     );
   },
 

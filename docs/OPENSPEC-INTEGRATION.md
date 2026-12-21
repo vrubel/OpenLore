@@ -1,6 +1,6 @@
 # OpenSpec Integration Guide
 
-This document details how openlore integrates with the OpenSpec ecosystem.
+This document details how openlore integrates with the OpenSpec ecosystem. OpenSpec is supported and first-class (OpenLore is built with it), but it is optional: OpenLore's structural analysis, orientation, memory, and decision tools also work in repos that use another spec framework or no specs at all.
 
 ## Overview
 
@@ -178,6 +178,16 @@ context: |
   Detected domains: user, order, product, payment, notification
   Key patterns: Repository pattern, Dependency injection
 ```
+
+## Spec kinds `openlore generate` writes
+
+All three use the file format above. OpenSpec owns that format; `openspec validate` is the judge.
+
+| Spec | Path | Sections beyond Purpose / Requirements / Technical Notes |
+|------|------|-----------------------------------------------------------|
+| Overview | `overview/spec.md` | `## Domains` — a table that links every domain spec |
+| Domain | `{domain}/spec.md` | `## Entities` — one `###` per entity, with its fields and relationships |
+| Architecture | `architecture/spec.md` | `## Architecture Style` and `## Layers` — one `###` per layer, with its responsibility and allowed dependencies |
 
 ## OpenSpec CLI Compatibility
 
@@ -431,6 +441,27 @@ If files are grouped wrong:
 1. Review dependency graph: `.openlore/analysis/dependency-graph.json`
 2. Check for missing imports in source code
 3. Manually specify domains: `openlore generate --domains user,order,auth`
+
+## Running alongside OpenSpec
+
+### Node-version guard
+
+OpenLore requires **Node ≥22.22** (the supported dependency floor where the built-in `node:sqlite` is available
+without runtime flags); OpenSpec requires only ≥20.19. When another tool spawns `openlore` under an
+unsupported Node, OpenLore **fails fast at runtime**: one legible stderr line naming the required and
+actual versions, and a stable exit code **78** — never a stack trace or a partial run.
+
+### Config-key ownership
+
+OpenLore writes **only** the `openlore` key in
+`openspec/config.yaml`. When OpenSpec already created the config (host-owned keys such as `version`,
+`profile`, `delivery`, `workflows`, `featureFlags`, `plugins` are present), OpenLore splices in only
+its own block and leaves every other key and comment **byte-for-byte unchanged** — CRLF line endings,
+inline-comment spacing, and folded scalars are all preserved, because the write is a top-level-block
+text splice, not a YAML re-serialization. It never introduces or overwrites a host-owned key, and it
+skips context auto-injection (the host owns `context`). A host config that is not valid YAML is
+**refused with a clear error, never clobbered**. When no config exists, standalone OpenLore is the
+legitimate creator and may seed `schema`/`context` as before.
 
 ## Best Practices
 

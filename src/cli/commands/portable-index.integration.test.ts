@@ -26,6 +26,14 @@ it('navigates and updates a relocated index like a clean build', async () => {
   };
   const results = (cwd: string, task: string) => JSON.parse(run(cwd, 'orient', '--json', '--task', task))
     .relevantFunctions.map((f: { name: string; filePath: string }) => f.filePath + ':' + f.name);
+  // Incremental writes invalidate the mined vocabulary until the next full
+  // analysis. Compare the same lexical retrieval mode across both builds.
+  const initialize = (cwd: string) => {
+    run(cwd, 'init', '--force');
+    const path = join(cwd, '.openlore/config.json');
+    const config = JSON.parse(readFileSync(path, 'utf8'));
+    writeFileSync(path, JSON.stringify({ ...config, retrieval: { vocabularyExpansion: false } }));
+  };
   const analyze = (cwd: string) => run(cwd, 'analyze', '--force', '--no-embed');
   const update = () => JSON.parse(run(receiver, 'reindex', '--no-embed', '--json'));
   try {
@@ -37,12 +45,12 @@ it('navigates and updates a relocated index like a clean build', async () => {
     writeFileSync(join(original, '.gitignore'), '.openlore/\n');
     git(original, 'add', '.');
     git(original, 'commit', '-qm', 'Исходное состояние');
-    run(original, 'init', '--force');
+    initialize(original);
     analyze(original);
     const before = results(original, 'invoiceTotal');
     expect(before).toContain('billing.ts:invoiceTotal');
     git(root, 'clone', '-q', '--no-local', original, receiver);
-    run(receiver, 'init', '--force');
+    initialize(receiver);
     cpSync(join(original, '.openlore/analysis'), join(receiver, '.openlore/analysis'), { recursive: true });
     renameSync(original, join(root, 'offline'));
     utimesSync(join(receiver, 'entry.ts'), 1000, 1000);

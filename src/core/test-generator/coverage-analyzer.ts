@@ -17,7 +17,10 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileExists } from '../../utils/command-helpers.js';
 import { isTestFile } from '../analyzer/test-file.js';
-import { parseScenarios } from './scenario-parser.js';
+import { TEST_SCAN_SKIP_DIRECTORIES } from '../../utils/skip-directories.js';
+import { hasSpecFiles, parseScenarios } from './scenario-parser.js';
+import { anchorOnlyFields, anchorOnlyState } from '../spec-sources/anchor-state.js';
+import { readOpenLoreConfig } from '../services/config-manager.js';
 import type {
   ParsedScenario,
   TestCoverageReport,
@@ -27,6 +30,7 @@ import type {
 } from '../../types/test-generator.js';
 import type { LLMService } from '../services/llm-service.js';
 import type { DriftResult } from '../../types/index.js';
+import { protectPrompt } from '../../utils/prompt-boundary.js';
 
 // ============================================================================
 // FILE WALKING
@@ -44,8 +48,8 @@ async function walkTestFiles(dir: string, rootPath: string): Promise<string[]> {
       return;
     }
     for (const entry of entries) {
-      // Skip common non-test directories
-      if (['node_modules', '.git', 'dist', 'build', '.openlore'].includes(entry)) continue;
+      // Skip common non-test directories (the one shared rule; no git file list here)
+      if (TEST_SCAN_SKIP_DIRECTORIES.has(entry)) continue;
 
       const fullPath = join(current, entry);
       // Check if it looks like a test file (canonical cross-language predicate)
@@ -177,12 +181,13 @@ async function discoverWithLlm(
     'Only include matches with similarity >= 0.75. ' +
     'Do not include any prose or explanation.';
 
-  const userPrompt =
+  const untrustedContent =
     `Scenarios:\n${scenarioDescriptions.join('\n')}\n\n` +
     `Test titles:\n${titleList}`;
+  const prompts = protectPrompt(systemPrompt, untrustedContent);
 
   try {
-    const response = await llm.complete({ systemPrompt, userPrompt, maxTokens: 2048 });
+    const response = await llm.complete({ ...prompts, maxTokens: 2048 });
     // Extract JSON array from response
     const jsonMatch = response.content.match(/\[[\s\S]*\]/);
     if (!jsonMatch) return discovered;
@@ -337,9 +342,9 @@ export async function analyzeTestCoverage(opts: {
   }
 
   // ── 7. Per-domain breakdown ──────────────────────────────────────────────
-  const byDomain: Record<string, DomainCoverage> = {};
+  const byDomain: Record<string, DomainCoverage> = Object.create(null);
   for (const s of allScenarios) {
-    if (!byDomain[s.domain]) {
+    if (!Object.prototype.hasOwnProperty.call(byDomain, s.domain)) {
       byDomain[s.domain] = {
         total: 0,
         covered: 0,
@@ -365,12 +370,19 @@ export async function analyzeTestCoverage(opts: {
   const coveredScenarios = allCovered.length;
   const taggedScenarios = allCovered.filter((c) => c.discoveredBy === 'tag').length;
   const discoveredScenarios = allCovered.filter((c) => c.discoveredBy === 'semantic').length;
+  // No spec source: nothing to cover, so the percentage is not computed (never a 0% that reads as
+  // "untested"), and no threshold can be failed.
+  const noSource = totalScenarios === 0 && !(await hasSpecFiles(rootPath));
   const coveragePercent =
-    totalScenarios === 0
-      ? 0
-      : Math.round((coveredScenarios / totalScenarios) * 1000) / 10;
+    noSource
+      ? null
+      : totalScenarios === 0
+        ? 0
+        : Math.round((coveredScenarios / totalScenarios) * 1000) / 10;
   const belowThreshold =
-    minCoverage !== undefined && coveragePercent < minCoverage;
+    minCoverage !== undefined && coveragePercent !== null && coveragePercent < minCoverage;
+  // The sources found and looked for; a source with no code anchor is not assessed (task 12.1).
+  const sourceState = noSource ? await anchorOnlyState(rootPath, await readOpenLoreConfig(rootPath).catch(() => null)) : undefined;
 
   return {
     timestamp: new Date().toISOString(),
@@ -379,6 +391,7 @@ export async function analyzeTestCoverage(opts: {
     discoveredScenarios,
     coveredScenarios,
     coveragePercent,
+    ...(sourceState ? { ...anchorOnlyFields(sourceState), note: sourceState.text } : {}),
     byDomain,
     covered: allCovered,
     uncovered,

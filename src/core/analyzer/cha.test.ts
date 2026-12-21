@@ -154,6 +154,18 @@ describe('CHA — virtual-dispatch edges', () => {
     expect(b.edges.some(e => e.synthesizedBy?.startsWith('cha-') && e.calleeId === methodId(b, 'Widget', 'render'))).toBe(false);
   });
 
+  it('A super call is never fanned out by name (it binds statically to the base)', async () => {
+    // A `class HeaderMap extends Map` calling `super.get(...)`: the base is the external
+    // `Map`, yet name-only CHA wired it to every in-repo `get`, closing false `get ↔ get` cycles.
+    const b = await build(`
+      class HeaderMap extends Map<string, string> {
+        get(key: string) { return super.get(key.toLowerCase()); }
+      }
+      class Cache { get(key: string) { return key; } }
+    `);
+    expect(b.edges.some(e => e.synthesizedBy?.startsWith('cha-') && e.calleeId === methodId(b, 'Cache', 'get'))).toBe(false);
+  });
+
   it('Precise and over-approximating dispatch are distinguishable', async () => {
     const b = await build(`
       class Shape { area() { return 0; } }
@@ -454,5 +466,75 @@ describe('arityFromSignature', () => {
     expect(arityFromSignature('public void f(Map<K, V> m, int n)')).toBe(2); // generic comma not counted
     expect(arityFromSignature(undefined)).toBeUndefined();
     expect(arityFromSignature('noParens')).toBeUndefined();
+  });
+
+  it('skips the Go receiver group and counts the actual method parameters', () => {
+    expect(arityFromSignature('func (s *Server) handle(w http.ResponseWriter, r *http.Request)')).toBe(2);
+    expect(arityFromSignature('func (s Server) ready() bool')).toBe(0);
+    expect(arityFromSignature('func /* receiver */ (s Server) ready() bool')).toBe(0);
+    expect(arityFromSignature('func /* one */ /* two */ (s Server) ready() bool')).toBe(0);
+    expect(arityFromSignature('func(a int)')).toBe(1);
+    expect(arityFromSignature('func()')).toBe(0);
+  });
+
+  it('filters arity-mismatched Go embed overrides while keeping matching ones', async () => {
+    const b = await new CallGraphBuilder().build([{ path: 'server.go', language: 'Go', content: `package server
+      type Base struct{}
+      func (b Base) Handle(w int, r int) {}
+      func (b Base) Ready() bool { return true }
+      type Derived struct { Base }
+      func (d Derived) Handle(w int) {}
+      func (d Derived) Ready() bool { return false }
+    ` }]);
+    const overrides = new Set(b.edges.filter(e => e.synthesizedBy === 'override').map(e => `${e.callerId}->${e.calleeId}`));
+
+    expect(overrides.has('server.go::Base.Handle->server.go::Derived.Handle')).toBe(false);
+    expect(overrides.has('server.go::Base.Ready->server.go::Derived.Ready')).toBe(true);
+  });
+});
+
+// `abstract class` is its own tree-sitter-typescript node type. Missing it, an abstract class's
+// methods lost their class (two such classes' same-named methods collapsed into one node, keeping
+// the second span) and its inheritance went unrecorded (found dogfooding socket.io's
+// cluster-adapter.ts, whose two adapters are both abstract).
+describe('TypeScript abstract classes', () => {
+  it('qualifies abstract-class methods so same-named methods in one file stay distinct', async () => {
+    const b = await build(`
+      export abstract class ClusterAdapter { onMessage(m: unknown) { return 1; } }
+      export abstract class ClusterAdapterWithHeartbeat extends ClusterAdapter { onMessage(m: unknown) { return 2; } }
+      export function onMessage() { return 3; }
+    `);
+    const ids = [...b.nodes.values()].filter(n => n.name === 'onMessage').map(n => [n.id, n.className]).sort();
+    expect(ids).toEqual([
+      ['src/shapes.ts::ClusterAdapter.onMessage', 'ClusterAdapter'],
+      ['src/shapes.ts::ClusterAdapterWithHeartbeat.onMessage', 'ClusterAdapterWithHeartbeat'],
+      ['src/shapes.ts::onMessage', undefined],
+    ]);
+  });
+
+  it('dispatches through an abstract method signature like an interface method', async () => {
+    const b = await build(`
+      abstract class Sh { abstract area(): number; }
+      class Sq extends Sh { area() { return 1; } }
+      function tot(s: Sh) { return s.area(); }
+    `);
+    expect(methodId(b, 'Sh', 'area')).toBe('src/shapes.ts::Sh.area');
+    expect(b.inheritanceEdges.some(e => e.parentId.endsWith('::Sh') && e.childId.endsWith('::Sq'))).toBe(true);
+    expect(synthEdges(b).some(e => e.callerId === methodId(b, 'Sh', 'area') && e.calleeId === methodId(b, 'Sq', 'area'))).toBe(true);
+  });
+
+  it('records an abstract class\'s extends and implements', async () => {
+    const b = await build(`
+      interface Handler { handle(): number; }
+      abstract class Base implements Handler { handle() { return 1; } }
+      abstract class Mid extends Base { handle() { return 2; } }
+      class Leaf extends Mid { handle() { return 3; } }
+      function run(h: Base) { return h.handle(); }
+    `);
+    const has = (parent: string, child: string): boolean =>
+      b.inheritanceEdges.some(e => e.parentId.endsWith(`::${parent}`) && e.childId.endsWith(`::${child}`));
+    expect(has('Base', 'Mid')).toBe(true);
+    expect(has('Mid', 'Leaf')).toBe(true);
+    expect(has('Handler', 'Base')).toBe(true);
   });
 });

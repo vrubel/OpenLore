@@ -1,4 +1,5 @@
-import { validateDirectory, readCachedContext } from './utils.js';
+import { callerLabel } from '../../analyzer/call-graph-types.js';
+import { validateDirectory, readCachedContext, diagnoseIndexUnservable } from './utils.js';
 import type { SerializedCallGraph, FunctionNode } from '../../analyzer/call-graph.js';
 
 const DEFAULT_LIMIT = 15;
@@ -16,7 +17,7 @@ export interface GetSurprisingConnectionsInput {
 export async function handleGetSurprisingConnections(input: GetSurprisingConnectionsInput): Promise<unknown> {
   const absDir = await validateDirectory(input.directory);
   const ctx = await readCachedContext(absDir);
-  if (!ctx) return { error: 'No analysis found. Run analyze_codebase first.' };
+  if (!ctx) return await diagnoseIndexUnservable(absDir);
   if (!ctx.callGraph) return { error: 'Call graph not available. Re-run analyze_codebase.' };
 
   const limit = Math.max(1, Math.min(input.limit ?? DEFAULT_LIMIT, 50));
@@ -66,7 +67,7 @@ export async function handleGetSurprisingConnections(input: GetSurprisingConnect
     }
 
     if (score === 0) continue;
-    edgeResults.push({ from: src.name, fromFile: src.filePath, to: tgt.name, toFile: tgt.filePath, score: Math.round(score * 100) / 100, reasons });
+    edgeResults.push({ from: callerLabel(src), fromFile: src.filePath, to: tgt.name, toFile: tgt.filePath, score: Math.round(score * 100) / 100, reasons });
   }
 
   // Group by target: multiple callers reaching the same surprising target is one finding.

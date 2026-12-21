@@ -25,13 +25,17 @@
  */
 
 import { existsSync, realpathSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { resolve, join, basename } from 'node:path';
+import { resolve, join, basename, relative } from 'node:path';
+import { readFileConfined } from '../../../utils/path-confinement.js';
 import { validateDirectory, safeJoin } from './utils.js';
 import { isPathAllowed } from './root-allowlist.js';
 import { handleSpecStoreStatus, type SpecStoreStatusReport } from './spec-store.js';
 import { handleOrient, orientUnavailableReason, withSearchLanes } from './orient.js';
+import { configuredSpecRoot } from './spec-paths.js';
 import { applyTokenBudget, omissionNote } from './progressive.js';
+import { estimateTokens } from '../llm-service.js';
+import type { ServedContentProvenance } from '../served-content.js';
+import { comparePushPriority, reconcileInjectionNote, type InjectedMemory, type StaleTriggeredMemory } from './memory-triggers.js';
 import type { IndexCapability } from '../../analyzer/index-capabilities.js';
 
 /** Default token budget for the whole merged briefing when none is supplied. */
@@ -65,6 +69,7 @@ export interface WorkingSetFinding {
 export interface WorkingSetItem {
   /** The target repository this symbol lives in (per-target attribution). */
   target: string;
+  provenance: ServedContentProvenance;
   name: string;
   filePath: string;
   score: number;
@@ -81,6 +86,7 @@ export interface WorkingSetItem {
 export interface AnchoredIntent {
   id: string;
   title: string;
+  provenance: ServedContentProvenance;
   /** The decision's status (e.g. 'verified', 'approved'). An 'approved' entry may be
    *  surfaced for sync-awareness rather than strict scope — see briefTargetFromOrient. */
   status: string;
@@ -102,6 +108,13 @@ export interface WorkingSetTargetBrief {
   specDomains: string[];
   /** In-scope anchored decisions/constraints with a freshness verdict. */
   anchoredIntent: AnchoredIntent[];
+  /**
+   * Notes this target's orientation pushed by trigger or `pinned`, with their receipts; orphaned
+   * ones listed apart (change: add-memory-trigger-predicates). Absent when none fired.
+   */
+  injectedMemories?: InjectedMemory[];
+  staleTriggeredMemories?: StaleTriggeredMemory[];
+  injectedMemoriesNote?: string;
 }
 
 export interface WorkingSetContextReport {
@@ -134,6 +147,7 @@ interface OrientFnView {
   score: number;
   expand: string;
   signature?: string;
+  provenance?: ServedContentProvenance;
 }
 export interface OrientView {
   error?: string;
@@ -141,7 +155,7 @@ export interface OrientView {
   indexes?: { functions?: IndexCapability | null };
   relevantFunctions?: OrientFnView[];
   callPaths?: Array<{ function: string; filePath: string; callers?: Array<{ name: string }> }>;
-  specDomains?: Array<{ domain: string }>;
+  specDomains?: Array<{ domain: string; provenance?: ServedContentProvenance }>;
   insertionPoints?: Array<{ name: string; filePath: string; strategy: string }>;
   // Orient's task-relevant authoritative anchored decisions, each carrying a freshness
   // verdict. Orient EXCLUDES orphaned anchors from this set (they go to
@@ -149,7 +163,11 @@ export interface OrientView {
   // with `freshness: 'drifted'` / `verify: true`. The single source of anchored intent:
   // it withholds orphaned by construction and flags drifted. (Also includes any
   // `approved`-status decisions orient surfaces for sync-awareness — see briefTargetFromOrient.)
-  pendingDecisions?: Array<{ id: string; title: string; status?: string; freshness?: string; verify?: boolean }>;
+  pendingDecisions?: Array<{ id: string; title: string; status?: string; freshness?: string; verify?: boolean; provenance?: ServedContentProvenance }>;
+  // Orient's triggered/pinned memories, evaluated against this target's touched set.
+  injectedMemories?: InjectedMemory[];
+  staleTriggeredMemories?: StaleTriggeredMemory[];
+  injectedMemoriesNote?: string;
 }
 
 /**
@@ -184,6 +202,7 @@ export function briefTargetFromOrient(
 
   const items: WorkingSetItem[] = (orient.relevantFunctions ?? []).map(fn => ({
     target: targetName,
+    provenance: fn.provenance ?? 'source-derived',
     name: fn.name,
     filePath: fn.filePath,
     score: fn.score,
@@ -196,6 +215,7 @@ export function briefTargetFromOrient(
   const anchoredIntent: AnchoredIntent[] = (orient.pendingDecisions ?? []).map(d => ({
     id: d.id,
     title: d.title,
+    provenance: d.provenance ?? 'local-unreviewed',
     status: d.status ?? 'unknown',
     verdict: d.freshness === 'drifted' || d.verify ? 'drifted' as const : 'current' as const,
   }));
@@ -210,6 +230,9 @@ export function briefTargetFromOrient(
       })),
       specDomains: fnDomains,
       anchoredIntent,
+      ...(orient.injectedMemories?.length ? { injectedMemories: orient.injectedMemories } : {}),
+      ...(orient.staleTriggeredMemories?.length ? { staleTriggeredMemories: orient.staleTriggeredMemories } : {}),
+      ...(orient.injectedMemoriesNote ? { injectedMemoriesNote: orient.injectedMemoriesNote } : {}),
     },
   };
 }
@@ -228,6 +251,40 @@ export function rankAndBudget(items: WorkingSetItem[], budget: number): { kept: 
     a.name.localeCompare(b.name) ||
     a.filePath.localeCompare(b.filePath));
   return applyTokenBudget(sorted, budget);
+}
+
+/**
+ * Bound the targets' pushed memories by `remaining` tokens, so the merged briefing keeps one budget
+ * (change: add-memory-trigger-predicates). Notes compete across targets by the same specificity
+ * order each target ranked them by (ties keep target order), so a broad note in one target cannot
+ * crowd out a precise hit in another. Returns how many were dropped; each drop is counted in its own
+ * target's `injectedMemoriesNote`, never silently removed.
+ */
+export function budgetInjectedMemories(targets: WorkingSetTargetBrief[], remaining: number): number {
+  const all = targets.flatMap((t, ti) => (t.injectedMemories ?? []).map((m, mi) => ({ t, ti, mi, m })));
+  all.sort((a, b) => comparePushPriority(a.m.firedPredicate, b.m.firedPredicate) || a.ti - b.ti || a.mi - b.mi);
+  const keep = new Set<InjectedMemory>();
+  let left = remaining;
+  for (const { m } of all) {
+    const cost = estimateTokens(JSON.stringify(m));
+    if (cost > left) continue;
+    keep.add(m);
+    left -= cost;
+  }
+  let droppedTotal = 0;
+  for (const t of targets) {
+    if (!t.injectedMemories?.length) continue;
+    const kept = t.injectedMemories.filter(m => keep.has(m));
+    const dropped = t.injectedMemories.length - kept.length;
+    if (dropped === 0) continue;
+    droppedTotal += dropped;
+    const note = `${dropped} pushed memor${dropped === 1 ? 'y' : 'ies'} omitted to fit the working-set token budget — raise tokenBudget or call recall in ${t.target}.`;
+    const prior = reconcileInjectionNote(t.injectedMemoriesNote, kept, t.staleTriggeredMemories);
+    t.injectedMemoriesNote = prior ? `${prior} ${note}` : note;
+    if (kept.length > 0) t.injectedMemories = kept;
+    else delete t.injectedMemories;
+  }
+  return droppedTotal;
 }
 
 /**
@@ -286,6 +343,11 @@ export function extractIntent(proposalText: string, changeId: string): string {
   return sliced;
 }
 
+/** The store's `changes/` folder, store-relative, under the spec root its own config names. */
+async function storeChangesRel(storeDir: string): Promise<string> {
+  return join((await configuredSpecRoot(storeDir)).relative, 'changes');
+}
+
 /** Find the change directory under a store path; returns its proposal text + declared scope. */
 async function readChange(
   storeDir: string,
@@ -298,7 +360,8 @@ async function readChange(
   // caught and degraded to "no such change under the store" (change-not-found).
   let changeDir: string;
   try {
-    changeDir = safeJoin(storeDir, join('openspec', 'changes', changeId));
+    // The store's own `openspecPath` says where its changes live (default `openspec/`).
+    changeDir = safeJoin(storeDir, join(await storeChangesRel(storeDir), changeId));
   } catch {
     return null;
   }
@@ -306,7 +369,9 @@ async function readChange(
   if (!existsSync(proposalPath)) return null;
   let proposal: string;
   try {
-    proposal = await readFile(proposalPath, 'utf-8');
+    // Confined read: the change directory is confined above, but proposal.md itself may be a
+    // symlink to any file the user can read, which this tool would then return to the agent.
+    proposal = await readFileConfined(storeDir, relative(storeDir, proposalPath));
   } catch {
     return null;
   }
@@ -422,7 +487,7 @@ export async function handleWorkingSetContext(
     findings.push({
       code: 'change-not-found', severity: 'error', subject: id,
       message: `No proposal found for change "${id}" under the spec store.`,
-      remediation: `Expected ${join(storeDir, 'openspec', 'changes', id, 'proposal.md')}; check the change id and the store path.`,
+      remediation: `Expected ${join(storeDir, await storeChangesRel(storeDir).catch(() => join('openspec', 'changes')), id, 'proposal.md')}; check the change id and the store path.`,
     });
     return {
       bound: true, store, change: { id, intent: '' },
@@ -433,8 +498,11 @@ export async function handleWorkingSetContext(
 
   const intent = extractIntent(change.proposal, id);
 
-  // Briefable = resolved AND indexed. Everything else is reported but skipped.
-  const briefable = status.targets.filter(t => t.resolved && t.state === 'indexed' && t.path);
+  // Briefable = resolved AND consultable (indexed, or unbaselined — index present,
+  // staleness unassessable). Everything else is reported but skipped.
+  const briefable = status.targets.filter(
+    t => t.resolved && (t.state === 'indexed' || t.state === 'unbaselined') && t.path,
+  );
   const targets: WorkingSetTargetBrief[] = [];
   const allItems: WorkingSetItem[] = [];
   // Orient's code lane per oriented target — for telemetry, beside the report (D11).
@@ -489,6 +557,8 @@ export async function handleWorkingSetContext(
 
   // Rank the merged briefing by structural relevance, then bound it to budget.
   const { kept, omitted } = rankAndBudget(allItems, budget);
+  // Pushed memories share the same budget: what the ranked items left over, spent by push priority.
+  const droppedMemories = budgetInjectedMemories(targets, budget - estimateTokens(JSON.stringify(kept)));
 
   const briefedCount = targets.filter(t => t.briefed).length;
   if (briefedCount === 0) {
@@ -504,7 +574,8 @@ export async function handleWorkingSetContext(
   const summary = briefedCount > 0
     ? `Working set for change "${id}" on store "${store.name}": ` +
       `${kept.length} item(s) across ${briefedCount}/${status.targets.length} target(s)` +
-      (omitted > 0 ? `, ${omitted} omitted to fit budget` : '') + '.'
+      (omitted > 0 ? `, ${omitted} omitted to fit budget` : '') +
+      (droppedMemories > 0 ? `, ${droppedMemories} pushed memor${droppedMemories === 1 ? 'y' : 'ies'} omitted to fit budget` : '') + '.'
     : `Working set for change "${id}" on store "${store.name}": no briefable targets` +
       (errors ? `, ${errors} blocking issue(s)` : '') + '.';
 

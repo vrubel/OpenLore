@@ -43,7 +43,7 @@ import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
 import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vector-index.js';
 import { configuredEmbedder } from '../../core/analyzer/index-capabilities.js';
 import { IndexUnavailable } from '../../core/analyzer/vector-store.js';
-import { computeProjectFingerprint } from '../../core/services/mcp-handlers/utils.js';
+import { computePortableFingerprint } from '../../core/services/mcp-handlers/utils.js';
 import {
   McpWatcher, SOURCE_EXTENSIONS, HTML_EXTENSIONS, isIgnoredRelPath, skipUnreadableText,
 } from '../../core/services/mcp-watcher.js';
@@ -148,15 +148,11 @@ export const reindexCommand = new Command('reindex')
         process.exitCode = 1;
         return;
       }
-      // A call-graph SCHEMA bump wipes the DB the first time it is opened. An
-      // incremental pass on a wiped store would apply nothing (the partial-graph
-      // guard in handleBatch) — so fail loud here rather than silently "succeed"
-      // and advance the marker over an unindexed delta. Opening is what triggers
-      // the reset, so this both detects it and leaves a clean (empty) store the
-      // full analyze will rebuild.
+      // A read never migrates a stale schema. An incremental update cannot
+      // repopulate missing rows, so leave the marker and request a full build.
       {
         const store = EdgeStore.open(EdgeStore.dbPath(outputPath));
-        const wasReset = store.wasReset;
+        const wasReset = store.wasReset || store.notReady;
         store.close();
         if (wasReset) {
           logger.error('The call-graph index schema was upgraded — the incremental graph is stale. Run "openlore analyze --force" to rebuild before reindexing.');
@@ -259,7 +255,7 @@ export const reindexCommand = new Command('reindex')
         const delta = new Set(changed);
         const analysed = walked ?? await FileWalker.pathFilter(rootPath);
         const outside: string[] = [];
-        verifiedHash = await computeProjectFingerprint(rootPath, (path, stamp) => {
+        verifiedHash = await computePortableFingerprint(rootPath, (path, stamp) => {
           const abs = join(rootPath, path);
           if (!fp.sourceStamps || untouched.has(stamp) || delta.has(abs) || !analysed(path)) return;
           if (isIndexable(path)) outside.push(abs);

@@ -3,9 +3,7 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": [
-      "ES2022"
-    ],
+    "lib": ["ES2022"],
     "outDir": "dist",
     "rootDir": "src",
     "strict": true,
@@ -17,23 +15,10 @@
     "declarationMap": true,
     "sourceMap": true,
     "paths": {
-      "@/*": [
-        "./src/*"
-      ]
+      "@/*": ["./src/*"]
     },
     "baseUrl": "."
   },
-  "include": [
-    "src/**/*"
-  ],
-  "exclude": [
-    "node_modules",
-    "dist",
-    "test",
-    "src/pi/**/*",
-    "src/viewer/**/*",
-    "!src/viewer/**/*.test.ts",
-    "src/core/scip/fixtures/**/*",
-    "src/core/analyzer/iac/fixtures/**/*"
-  ]
+  "include": ["src/**/*"],
+  "exclude": ["node_modules", "dist", "test", "src/viewer/**/*", "!src/viewer/**/*.test.ts", "src/core/scip/fixtures/**/*", "src/core/analyzer/iac/fixtures/**/*"]
 }

@@ -70,9 +70,66 @@ describe.runIf(process.env.PDLC_TRANSPORT === 'distributed')('PostgreSQL graph w
     try { await graph.run({ key, op: 'write', tables: {} }); }
     finally { await graph.close(); }
     const r = new GraphSnapshot(file, true);
-    expect(savedGraphKey(dir)).toBe(key);
+    expect(savedGraphKey(dir)).toBeUndefined();
     expect(r.countNodes()).toBe(0);
     r.close();
+    const w = new GraphSnapshot(file, false);
+    w.setFileHash('a.ts', 'hash');
+    expect(savedGraphKey(dir)).toBe(key);
+    w.close();
+  });
+
+  it('commits async analysis, file digests and deferred regions as one generation', async () => {
+    const w = new GraphSnapshot(file, false);
+    const r = new GraphSnapshot(file, true);
+    await w.transactionAsync(async () => {
+      w.insertNodes([node]);
+      w.setFileHash('a.ts', 'v1');
+      w.setFactDigest('a.ts', 'v1', 'digest', 'stamp');
+      await Promise.resolve();
+      expect(r.countNodes()).toBe(0);
+      w.markFilesStale(['a.ts']);
+    });
+    expect(r.getNode(node.id)).toEqual(node);
+    expect(r.getFactDigest('a.ts')).toBe('digest');
+    expect(r.getStaleFiles()).toEqual(['a.ts']);
+    await expect(w.transactionAsync(async () => {
+      w.clearFilesStale(['a.ts']);
+      w.setFileHash('a.ts', 'v2');
+      await Promise.resolve();
+      throw new Error('interrupted');
+    })).rejects.toThrow('interrupted');
+    expect(r.getFactDigest('a.ts')).toBe('digest');
+    expect(r.isFileStale('a.ts')).toBe(true);
+    w.setFileHash('a.ts', 'v2');
+    expect(r.getFactDigest('a.ts')).toBeNull();
+    w.close(); r.close();
+  });
+
+  it('probes a published snapshot without an on-disk graph and preserves refreshed ranks', async () => {
+    const { EdgeStore } = await import('./edge-store.js');
+    const { readPublishedStoreFault } = await import('../../cli/commands/analyze.js');
+    expect(await readPublishedStoreFault(dir)).toBeNull();
+    expect(readdirSync(dir)).toEqual([]);
+    const w = EdgeStore.openForAnalyze(file);
+    await w.transactionAsync(async () => {
+      w.insertNodes([node]);
+      w.setGraphMeta('stats', { totalNodes: 1 });
+      w.insertEdges([{
+        callerId: 'a.test.ts::check', calleeId: node.id, calleeName: node.name, confidence: 'import',
+      }], () => true);
+      w.recomputeStructuralMetrics();
+      w.refreshGraphRankings();
+    });
+    w.close();
+    expect(await readPublishedStoreFault(dir)).toBeNull();
+    const r = EdgeStore.openReadOnly(file);
+    expect(r.getAllEdges()).toHaveLength(1);
+    expect(r.getAllProductionEdges()).toHaveLength(0);
+    expect(r.materializeCallGraph()?.entryPoints.map(n => n.id)).toEqual([]);
+    expect(r.getNode(node.id)?.communityId).toEqual(node.id);
+    r.close();
+    expect(readdirSync(dir)).toEqual(['.graph-id']);
   });
 
   it('rolls back a failed write and preserves large Unicode records', () => {

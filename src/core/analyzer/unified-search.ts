@@ -14,11 +14,12 @@
  */
 
 import { join } from 'node:path';
-import type { EmbeddingService } from './embedding-service.js';
+import type { Embedder } from './embedding-service.js';
 import type { SearchResult as CodeSearchResult } from './vector-index.js';
 import type { SpecSearchResult } from './spec-vector-index.js';
 import { searchWithStatus, type IndexCapability } from './index-capabilities.js';
 import type { IndexTable } from './vector-store.js';
+import { requireMatchEvidence, type MatchEvidence } from './retrieval-evidence.js';
 
 // ============================================================================
 // TYPES
@@ -30,6 +31,7 @@ export interface UnifiedSearchResult {
   score: number;
   baseScore: number;
   mappingBoost: number;
+  matchEvidence: MatchEvidence;
   source: {
     filePath?: string;
     functionName?: string;
@@ -241,7 +243,7 @@ export class UnifiedSearch {
   static async unifiedSearch(
     outputDir: string,
     query: string,
-    embedSvc: EmbeddingService | null | undefined,
+    embedSvc: Embedder | null | undefined,
     opts: {
       limit?: number;
       language?: string;
@@ -249,9 +251,10 @@ export class UnifiedSearch {
       section?: string;
       config?: Partial<CrossScoringConfig>;
       status?: (table: IndexTable, capability: IndexCapability) => void;
+      vocabularyExpansion?: boolean;
     } = {}
   ): Promise<UnifiedSearchResult[]> {
-    const { limit = 10, language, domain, section, config = {} } = opts;
+    const { limit = 10, language, domain, section, config = {}, vocabularyExpansion = true } = opts;
     const scoringConfig = { ...DEFAULT_CONFIG, ...config };
 
     // Import index classes dynamically
@@ -275,8 +278,8 @@ export class UnifiedSearch {
 
     const svc = embedSvc ?? null;
     const [code, specs] = await Promise.all([
-      searchWithStatus(status => VectorIndex.search(outputDir, query, svc, { limit: limit * 3, language, status })),
-      searchWithStatus(status => SpecVectorIndex.search(outputDir, query, svc, { limit: limit * 3, domain, section, status })),
+      searchWithStatus(status => VectorIndex.search(outputDir, query, svc, { limit: limit * 3, language, vocabularyExpansion, status })),
+      searchWithStatus(status => SpecVectorIndex.search(outputDir, query, svc, { limit: limit * 3, domain, section, vocabularyExpansion, status })),
     ]);
     if (code.index) opts.status?.('functions', code.index);
     if (specs?.index) opts.status?.('specs', specs.index);
@@ -303,6 +306,7 @@ export class UnifiedSearch {
           score: finalScore,
           baseScore: result.score,
           mappingBoost,
+          matchEvidence: requireMatchEvidence(result.matchEvidence),
           source: extractSourceMetadata(result),
           linkedArtifacts,
         },
@@ -323,6 +327,7 @@ export class UnifiedSearch {
           score: finalScore,
           baseScore: result.score,
           mappingBoost,
+          matchEvidence: requireMatchEvidence(result.matchEvidence),
           source: extractSourceMetadata(result),
           linkedArtifacts,
         },

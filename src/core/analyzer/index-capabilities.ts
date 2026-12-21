@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { EmbeddingService } from './embedding-service.js';
+import { EmbeddingService, type Embedder } from './embedding-service.js';
 import { readOpenLoreConfig } from '../services/config-manager.js';
 import { openloreReadTarget } from '../services/write-target.js';
 import {
@@ -32,7 +32,7 @@ export function unavailableIndex(error: unknown): IndexCapability {
   };
 }
 
-function available(index: StoredIndex, embedder: EmbeddingService | null | undefined): IndexCapability {
+function available(index: StoredIndex, embedder: Embedder | null | undefined): IndexCapability {
   const identity = index.identity;
   const reason = identity.dim > 0 && (!embedder || embeddingModelMatch(identity.model, embedder.modelName) === 'different')
     ? { code: 'embedding-mismatch' as const, message: 'The configured embedding model is unavailable or differs from this index. Keyword search is available.' }
@@ -45,7 +45,7 @@ function available(index: StoredIndex, embedder: EmbeddingService | null | undef
 
 /** Select the real query mode. Embedding errors can still leave this same corpus searchable by BM25. */
 export async function searchVector(
-  index: StoredIndex, query: string, embedder: EmbeddingService | null | undefined, status?: SearchStatus,
+  index: StoredIndex, query: string, embedder: Embedder | null | undefined, status?: SearchStatus,
 ): Promise<number[] | null> {
   const capability = available(index, embedder);
   if (capability.mode === 'text' || !embedder) {

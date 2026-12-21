@@ -2,6 +2,8 @@
 
 Drift detection is the core of ongoing spec maintenance. It runs in milliseconds, needs no API key, and works entirely from git diffs and spec file mappings.
 
+Drift reads OpenSpec-format specs only: it needs the code anchor under each requirement, and no other [spec source](spec-sources.md) has one. The specs can be written by hand; `openlore generate` is not required.
+
 > **Drift vs. Decisions**: these address different failure modes. Drift asks *"is this spec's source file coverage still accurate?"* — it fires when a spec-covered file changes without the spec being updated. The [decisions workflow](#what-it-does) asks *"has this architectural choice been reviewed?"* — it gates commits until recorded decisions are approved and written back as new requirements. Syncing a decision appends a requirement but does not update a spec's source file list, so drift can still fire on the same commit. Run both: they catch different things.
 
 ```bash
@@ -55,7 +57,7 @@ openlore drift --use-llm    # LLM-enhanced: fewer false positives
 
 ### Drift → Tests
 
-When drift is detected, `--suggest-tests` finds the test files that cover the affected domains and prints a ready-to-run command. It scans for `// openlore: {}` metadata tags written by `openlore test` — no LLM required.
+When drift is detected, `--suggest-tests` finds and lists the test files that cover the affected domains. It scans for `// openlore: {}` metadata tags written by `openlore test` — no LLM required. Pass the listed paths to your project's test runner.
 
 ```bash
 $ openlore drift --suggest-tests
@@ -69,8 +71,28 @@ $ openlore drift --suggest-tests
      → spec-tests/auth/Login.test.ts
      → spec-tests/auth/Session.test.ts
 
-   Run: npx vitest spec-tests/auth/Login.test.ts spec-tests/auth/Session.test.ts
+   Run the listed files with your project test runner.
 ```
 
 If no tests with openlore annotation tags exist yet for the affected domain, run the `openlore-write-tests` skill to write them.
 
+### Bounded Results and Exit Codes
+
+Drift analyzes at most 100 changed files by default. Increase the limit with `--max-files`. JSON,
+MCP, and API results include `totalChangedFiles`, `analyzedFiles`, and `filesOmitted`; do not rely on
+`hasDrift: false` when `filesOmitted` is nonzero. `specRelevantFiles` counts only the analyzed
+subset.
+
+The CLI exits `0` when no drift reaches the configured threshold, `1` when drift is found, and `2`
+when drift could not be checked. Installed pre-commit hooks block only confirmed drift. A missing
+configuration, invalid repository, internal failure, or incomplete capped result is reported
+explicitly but does not block the commit.
+
+A repository with **no spec source** is a supported state, not a check that could not run: the CLI
+exits `0`, reports it with the same sentence `doctor` uses, and `--json` carries
+`reason: "no-spec-source"`, the `lookedFor` source ids, and a `notAssessed` statement beside its
+zeroed counts, so `hasDrift: false` is never read as a proven in-sync verdict. The pre-commit hook
+stays quiet in that state. A repository that keeps only Spec Kit, BMAD, ADR or Markdown requirement
+files gets `reason: "source-has-no-code-anchors"` and `specSources`, with the same exit code: drift
+needs a code anchor, and only OpenSpec has one; see
+[spec sources](spec-sources.md#features-that-read-openspec-only).

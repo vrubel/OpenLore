@@ -9,12 +9,46 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 vi.mock('./utils.js', () => ({
   validateDirectory: vi.fn(async (d: string) => d),
   readCachedContext: vi.fn(),
+  // The no-index verdict the real diagnosis returns when nothing is on disk.
+  diagnoseIndexUnservable: vi.fn(async () => ({ error: 'No analysis found. Run analyze_codebase first.', notReady: true, reason: 'index-absent', remedy: 'openlore analyze' })),
 }));
 vi.mock('node:fs/promises', () => ({ readFile: vi.fn(async () => { throw new Error('ENOENT'); }) }));
+
+// `parse-health.json` is a repository-controlled artifact, so the boundary module reads it
+// through the bounded reader (O_NOFOLLOW / O_NONBLOCK / size-capped), not `readFile`. The
+// wholesale `node:fs/promises` mock above supplies no `open`, so faking the BYTES here would
+// only test the mock. Stub the loader instead — the test's subject is what the handler does
+// with a report, not how the report is read.
+vi.mock('./parse-health-boundary.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./parse-health-boundary.js')>();
+  return { ...actual, loadParseHealthReport: vi.fn(async () => null) };
+});
+
+// Config wiring is covered in reachability-wiring.test.ts; the wholesale fs mock above would only
+// exercise the adapters' failure path here.
+vi.mock('../../analyzer/entry-point-adapters.js', () => ({
+  collectExternalWiring: vi.fn(async () => ({ wired: [], boundaries: [], boundariesOmitted: 0, manifestsRead: [] })),
+}));
+
+// The second source for absence searches the working tree with git; the fixture directory here is
+// not a repository. Its behavior is covered against real repositories in
+// reachability-absence.test.ts, so here it finds nothing.
+vi.mock('../unexplained-uses.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../unexplained-uses.js')>();
+  return { ...actual, findUnexplainedUses: vi.fn(async () => ({ complete: true, uses: new Map(), filesScanned: 0 })) };
+});
+
+// The fixture files are not on disk: the bounded reader reports them absent, as a real deleted file
+// would be, instead of throwing through the `node:fs/promises` mock above.
+vi.mock('../../../utils/bounded-artifact-read.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../utils/bounded-artifact-read.js')>(),
+  readArtifactBytesBounded: vi.fn(async () => ({ state: 'absent' })),
+}));
 
 import { handleFindDeadCode } from './reachability.js';
 import { readCachedContext } from './utils.js';
 import { readFile } from 'node:fs/promises';
+import { loadParseHealthReport } from './parse-health-boundary.js';
 import type { FunctionNode, SerializedCallGraph, CallEdge } from '../../analyzer/call-graph.js';
 
 function node(over: Partial<FunctionNode> & { id: string }): FunctionNode {
@@ -76,12 +110,56 @@ describe('handleFindDeadCode', () => {
     expect(r.coverage.exportSignal).toBe('dependency-graph');
   });
 
+  it('never flags an IaC node (GitHub Actions workflow/job) as dead code', async () => {
+    // A CI workflow handle and its jobs have no internal callers, but they are
+    // infrastructure, not code — they must never be reported as candidate-dead (an
+    // agent relies on this: "your CI workflow is dead code" would be a false alarm).
+    const ghaNodes = [
+      node({ id: 'src/main.ts::main', fanOut: 0 }),                                // a real (imported) root
+      node({ id: 'src/orphan.ts::deadFn' }),                                       // a genuinely dead TS fn
+      node({ id: '.github/workflows/ci.yml::workflow', language: 'GitHub Actions', className: 'workflow', startLine: 1, endLine: 1 }),
+      node({ id: '.github/workflows/ci.yml::job.build', language: 'GitHub Actions', className: 'workflow-job', startLine: 5, endLine: 9 }),
+    ];
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ callGraph: graph(ghaNodes, []) } as never);
+    vi.mocked(readFile).mockResolvedValueOnce(JSON.stringify({ edges: [{ importedNames: ['main'] }] }) as never);
+    const r = await handleFindDeadCode({ directory: '/p' }) as { candidateDead: Array<{ name: string }> };
+    const dead = r.candidateDead.map(d => d.name);
+    expect(dead).toContain('deadFn');                       // the dead code fn IS a candidate
+    expect(dead).not.toContain('workflow');                 // GHA nodes are excluded from the universe
+    expect(dead).not.toContain('job.build');
+    expect(dead.some(n => n.includes('.github'))).toBe(false);
+  });
+
   it('tags confidence: static orphan high, dead cluster medium, dynamic low', async () => {
     const r = await handleFindDeadCode({ directory: '/p' }) as { candidateDead: Array<{ name: string; confidence: string }> };
     const byName = Object.fromEntries(r.candidateDead.map(d => [d.name, d.confidence]));
     expect(byName.orphan).toBe('high');     // no caller, static lang, not imported
     expect(byName.deadA).toBe('medium');    // reachable only from other dead code
     expect(byName.dead_py).toBe('low');     // dynamic language
+  });
+
+  it('rates low a method on a base outside the index, and a function assigned to a property (change: fix-unproven-absence-verdicts)', async () => {
+    const render = node({ id: 'src/view.ts::View.render', name: 'render', className: 'View' });
+    const onload = node({ id: 'src/load.js::load/r.onload', name: 'r.onload', filePath: 'src/load.js', language: 'JavaScript' });
+    const orphan = node({ id: 'src/dead.ts::orphan' });
+    const classes = [{ id: 'src/view.ts::View', name: 'View', filePath: 'src/view.ts', language: 'TypeScript', parentClasses: ['Component'], interfaces: [], methodIds: [render.id], fanIn: 0, fanOut: 0 }];
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ callGraph: { ...graph([NODES[0], render, onload, orphan], []), classes } } as never);
+    const r = await handleFindDeadCode({ directory: '/p' }) as { candidateDead: Array<{ name: string; confidence: string; reason: string }> };
+    const by = Object.fromEntries(r.candidateDead.map(d => [d.name, d]));
+    expect(by.render.confidence).toBe('low');
+    expect(by.render.reason).toContain('extends or implements Component');
+    expect(by['r.onload'].confidence).toBe('low');
+    expect(by['r.onload'].reason).toContain('assigned to the property "onload"');
+    expect(by.orphan.confidence).toBe('high');
+  });
+
+  it('names a Python dunder method as implicitly called', async () => {
+    const dunder = node({ id: 'm.py::Money.__eq__', name: '__eq__', className: 'Money', filePath: 'm.py', language: 'Python' });
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ callGraph: graph([NODES[0], dunder], []) } as never);
+    const r = await handleFindDeadCode({ directory: '/p' }) as { candidateDead: Array<{ name: string; confidence: string; reason: string }> };
+    const d = r.candidateDead.find(c => c.name === '__eq__');
+    expect(d?.confidence).toBe('low');
+    expect(d?.reason).toContain('calls implicitly');
   });
 
   it('reason explains why each looks dead', async () => {
@@ -115,6 +193,26 @@ describe('handleFindDeadCode', () => {
       };
       expect(result.candidateDead.find(d => d.name === 'orphan')?.confidence).toBe(expected);
     }
+  });
+
+  it('caps script-container candidates because framework entrypoints are unanalyzed', async () => {
+    const vueNode = node({ id: 'src/App.vue::save', filePath: 'src/App.vue', language: 'TypeScript' });
+    vi.mocked(readCachedContext).mockResolvedValueOnce({ callGraph: graph([vueNode], []) } as never);
+    vi.mocked(loadParseHealthReport).mockResolvedValueOnce({
+      version: 1, totalDegradedFiles: 0, totalErrorRegions: 0, byLanguage: [], topFiles: [], files: [],
+      scriptContainers: [{
+        format: 'Vue', extension: '.vue', fileCount: 1, scriptBlockCount: 1,
+        extractedScriptBlockCount: 1, limitations: ['template expressions'],
+        files: [{ filePath: 'src/App.vue', format: 'Vue', scriptBlockCount: 1, extractedScriptBlockCount: 1 }],
+      }],
+    } as never);
+    vi.mocked(readFile).mockImplementation(async () => JSON.stringify({ edges: [] }));
+
+    const result = await handleFindDeadCode({ directory: '/p' }) as {
+      candidateDead: Array<{ name: string; confidence: string; reason: string }>;
+    };
+    expect(result.candidateDead[0]).toMatchObject({ name: 'save', confidence: 'low' });
+    expect(result.candidateDead[0].reason).toMatch(/framework macros are unanalyzed/);
   });
 
   it('soundness banner refuses deletion authority and warns on dynamic dispatch', async () => {

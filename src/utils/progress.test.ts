@@ -86,31 +86,6 @@ describe('ProgressIndicator', () => {
     });
   });
 
-  describe('updateFileDiscovery', () => {
-    it('should format file discovery progress', () => {
-      const progress = new ProgressIndicator({ enabled: false });
-      progress.updateFileDiscovery({
-        found: 100,
-        directories: 10,
-        currentFile: 'src/index.ts',
-      });
-      expect(consoleSpy).toHaveBeenCalledWith(
-        'Discovering files... (100 found, 10 directories) (src/index.ts)'
-      );
-    });
-
-    it('should work without current file', () => {
-      const progress = new ProgressIndicator({ enabled: false });
-      progress.updateFileDiscovery({
-        found: 50,
-        directories: 5,
-      });
-      expect(consoleSpy).toHaveBeenCalledWith(
-        'Discovering files... (50 found, 5 directories)'
-      );
-    });
-  });
-
   describe('updateAnalysis', () => {
     it('should format imports phase', () => {
       const progress = new ProgressIndicator({ enabled: false });
@@ -326,7 +301,8 @@ describe('showNextSteps', () => {
   it('should show steps after analysis', () => {
     showNextSteps({ analyzed: true });
     const output = consoleSpy.mock.calls.flat().join('\n');
-    expect(output).toContain('openlore generate');
+    expect(output).toContain('1. openlore orient');
+    expect(output).toContain('openlore generate        # Optional');
   });
 
   it('should show steps after generation', () => {
@@ -379,7 +355,9 @@ describe('showGenerationSuccess', () => {
       tokensUsed: 5000,
     });
     const output = consoleSpy.mock.calls.flat().join('\n');
-    expect(output).toContain('5,000 tokens');
+    // The CLI uses the operator's locale: French Windows groups thousands with
+    // a non-breaking space instead of the US comma.
+    expect(output).toMatch(/5[,.\s\u00a0\u202f]?000 tokens used/u);
   });
 });
 

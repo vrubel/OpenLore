@@ -265,6 +265,51 @@ echoed back to a caller SHALL have secret-valued fields redacted.
 - **THEN** the key value is absent or redacted in every such channel, not only in error
   messages
 
+### Requirement: AuthorizationHeaderRedactionConsumesTheFullValue
+
+Secret redaction SHALL replace the ENTIRE value of an `Authorization` header — the scheme
+and everything after it, to the end of the line or value — for every authentication scheme,
+not only schemes whose credential is a single token. After redaction, no part of the
+original header value (scheme argument, base64 credential pair, digest parameters) SHALL
+remain in the output.
+
+#### Scenario: Basic credentials are fully redacted
+- **GIVEN** text containing `Authorization: Basic dXNlcjpzZWNyZXQ=`
+- **WHEN** the string passes through secret redaction
+- **THEN** the output contains `Authorization: [REDACTED]` and the base64 credential pair
+  appears nowhere in the output
+
+#### Scenario: Any scheme with a spaced credential is covered
+- **GIVEN** text containing a `Digest` (or custom-scheme) Authorization header with
+  parameters after the scheme
+- **WHEN** the string passes through secret redaction
+- **THEN** the full header value is replaced, leaving no credential parameters
+
+#### Scenario: Surrounding lines are untouched
+- **GIVEN** a multi-line string with an Authorization header on one line
+- **WHEN** the string passes through secret redaction
+- **THEN** only that header's value is consumed; the following lines are unchanged
+
+### Requirement: CycleSafeRedactionNeverReturnsUnredactedInput
+
+The deep redaction walker SHALL never place an object from the ORIGINAL input graph into
+its output: on re-encountering an already-visited object it SHALL resolve to that object's
+redacted twin (or an explicit cycle placeholder), preserving termination without leaking an
+un-scrubbed subtree. The stated contract — the output is a redacted copy — SHALL hold for
+cyclic inputs, which are precisely the inputs the cycle guard exists to handle.
+
+#### Scenario: A cyclic payload is redacted throughout
+- **GIVEN** an object graph `a → b → a` where `b` carries a secret-named field
+- **WHEN** the graph passes through deep redaction
+- **THEN** the walker terminates, the secret value appears nowhere in the output, and no
+  node of the output is reference-identical to a node of the input
+
+#### Scenario: The cycle's shape is not a lie
+- **GIVEN** the same cyclic input
+- **WHEN** the redacted output is produced
+- **THEN** the back-reference resolves to the redacted twin — never silently to the
+  original object
+
 ### Requirement: Local Daemon Authentication and Origin Defense
 
 The `openlore serve` HTTP daemon SHALL default to loopback-only binding (`127.0.0.1`) and
@@ -287,6 +332,120 @@ comparison SHALL be constant-time.
 - **WHEN** the daemon starts
 - **THEN** it refuses to bind and explains that a non-loopback bind requires a token
 
+### Requirement: AllLocalHttpSurfacesShareTheGuard
+
+Every HTTP surface OpenLore binds locally (the `serve` daemon, the `view` graph server, and any
+future one) SHALL enforce the same request guard from one shared module: a Host-header allowlist
+restricted to loopback forms with the bound port, an Origin check rejecting foreign browser
+origins, and a constant-time token requirement for any non-loopback binding. An endpoint that
+spends the user's money or executes an agent (e.g. the viewer's chat endpoint) SHALL require the
+token even on loopback. No API route may be mounted outside the guard. Each surface SHALL install
+graceful-shutdown handlers and a descriptor for stale-instance detection.
+
+A surface a HUMAN opens in a browser SHALL NOT embed its token in the page it serves, and SHALL
+gate the page itself — not only its API routes. A browser cannot attach a header to the navigation
+that loads a page, so such a surface SHALL authenticate that first request by exchanging a
+one-time token carried in the URL for an `HttpOnly`, `SameSite=Strict` session cookie, and SHALL
+redirect so the token does not persist in the address bar, history, or a `Referer` header. The
+guard SHALL accept either the header or that cookie as the credential.
+
+#### Scenario: The viewer does not hand its token to a local process
+
+- **GIVEN** any process on the machine requesting `/` from a running `openlore view`
+- **WHEN** it presents no session cookie and no token
+- **THEN** it receives 401 and the response contains no credential — the page cannot be used as a
+  token oracle against the gate that protects the chat endpoint
+
+#### Scenario: A one-time link admits the browser exactly once, then leaves the URL clean
+
+- **GIVEN** the link printed by `openlore view`, carrying `?token=<t>`
+- **WHEN** the browser opens it
+- **THEN** the server sets an `HttpOnly`, `SameSite=Strict` session cookie and redirects to the
+  same path with the token removed, and every later request authenticates with the cookie
+
+#### Scenario: DNS rebinding cannot reach the viewer's APIs
+
+- **GIVEN** a browser request arriving at `127.0.0.1:<port>` with a non-loopback Host or Origin
+  header
+- **WHEN** any `/api/*` route of the view server receives it
+- **THEN** the request is rejected with 403 before any handler logic runs
+
+#### Scenario: The chat endpoint cannot be driven by a foreign page
+
+- **GIVEN** a request to the viewer's `/api/chat` without the instance token
+- **WHEN** the guard evaluates it
+- **THEN** it is rejected with 401 even when it originates from loopback
+
+#### Scenario: A new local surface cannot opt out silently
+
+- **GIVEN** a future command that binds a local HTTP listener with an API route mounted outside
+  the shared guard
+- **WHEN** the guard-coverage test runs
+- **THEN** the test fails naming the unguarded route
+
+### Requirement: ServeDescriptorValidatedAtEveryReader
+
+Every code path that reads the daemon discovery descriptor (`.openlore/serve.json`) SHALL
+validate it through one shared, dependency-light validator before using any field: the host
+MUST be a loopback form, the port an integer in 1-65535, the pid a positive integer, and the
+token absent or a string. A descriptor failing validation SHALL be treated exactly as an
+absent descriptor — the reader returns null and the caller takes its existing no-daemon path
+(spawn a fresh daemon or fall back to in-process dispatch) — with at most a debug-level
+disclosure. No field of an unvalidated or invalid descriptor may ever become a fetch target,
+a request header, or a signal target. This is the outbound counterpart of the inbound
+local-HTTP guard (`AllLocalHttpSurfacesShareTheGuard`): the same untrusted-artifact threat
+model, applied to what a local client trusts rather than what a local server accepts.
+
+Readers outside the package are readers. A host that embeds OpenLore and discovers a daemon for
+itself faces the identical threat and would otherwise carry a hand-copied validator that drifts
+from this one — the same three-postures failure, one package boundary away. The package therefore
+SHALL publish the descriptor contract — the validator, the descriptor and health types, the
+protocol version, the base-URL builder, and the canonical-root normalizer — through a stable,
+documented import path, so an embedding host can share the one validator instead of copying it.
+
+That published path SHALL preserve the module's dependency-light contract: importing the
+descriptor contract MUST NOT eagerly load the analyzer or any other heavyweight subsystem, because
+a supervising host imports it into the process that serves every workspace, and the isolation it
+maintains is the reason the validator was made dependency-light in the first place. A published
+path that loads the analyzer defeats the property it exists to provide, and SHALL NOT be the
+descriptor contract's home.
+
+#### Scenario: A poisoned host is never fetched
+
+- **GIVEN** a repository whose `.openlore/serve.json` names a non-loopback host (an internal
+  address or attacker-controlled name)
+- **WHEN** any reader — the serve CLI, the serve client used by the MCP server, the Pi
+  extension, or an embedding host importing the published contract — resolves the descriptor
+- **THEN** validation fails, no request is issued to the named host, and the caller proceeds
+  as if no descriptor existed
+
+#### Scenario: An invalid descriptor degrades, never redirects
+
+- **GIVEN** a descriptor with an out-of-range port, a non-integer pid, or a non-string token
+- **WHEN** the MCP server's tool dispatch attempts daemon delegation
+- **THEN** the descriptor is treated as absent and the tool call is served by a freshly
+  spawned daemon or in-process dispatch — attacker-authored tool results can never enter the
+  agent's context through the descriptor
+
+#### Scenario: A new reader cannot opt out silently
+
+- **GIVEN** a future code path that reads `.openlore/serve.json` without the shared validator
+- **WHEN** the descriptor-reader coverage test runs
+- **THEN** the test fails naming the unguarded reader
+
+#### Scenario: An embedding host gets the validator, not a copy
+
+- **GIVEN** a host process outside the package that must discover an OpenLore daemon
+- **WHEN** it imports the published descriptor contract and resolves a descriptor
+- **THEN** it applies exactly the checks every in-package reader applies, and a descriptor
+  poisoned for any in-package reader is rejected identically for the host
+
+#### Scenario: Importing the contract does not load the analyzer
+
+- **GIVEN** a host that imports only the published descriptor contract
+- **WHEN** the import resolves
+- **THEN** the analyzer and its parsing and indexing dependencies are not loaded into that process
+
 ### Requirement: Write Confinement for Mutating Tools
 
 Tools that write to disk or mutate persistent state (`record_decision`, `sync_decisions`,
@@ -304,11 +463,75 @@ outside the project root.
 - **THEN** it is confined to (or rejected against) the project's `.openlore/`/`openspec/`
   trees, and nothing outside the root is created or modified
 
+### Requirement: EveryFilesystemWriteUsesTheConfinedModule
+
+Every filesystem mutation in shipped code (write, append, create, rename, link, copy, remove,
+truncate, change of times or mode) SHALL go through `src/utils/path-confinement.ts`. Each of its
+primitives SHALL require the write root as its first argument, SHALL resolve every symbolic link
+component by component, and SHALL refuse a target outside that root before it acts. A write whose
+path no repository controls SHALL pass a declared exemption that states its reason. A database
+engine that writes with its own code SHALL open only after its path is checked. A test SHALL fail
+when a shipped source file can mutate the filesystem in any other way, and SHALL pin every
+exemption.
+
+#### Scenario: A committed link cannot redirect a write or a deletion
+
+- **GIVEN** a repository that commits a symbolic link, live or dangling, to a place outside it, at
+  a path where OpenLore writes or deletes
+- **WHEN** OpenLore writes or deletes there
+- **THEN** the operation is refused, and nothing outside the repository is created, changed or removed
+
+#### Scenario: A new raw write fails the build
+
+- **GIVEN** a change that imports a mutating `node:fs` function in a shipped source file
+- **WHEN** the unit tests run
+- **THEN** the guard fails and names the file, the line and the function
+
+#### Scenario: A link inside the repository keeps working
+
+- **GIVEN** `CLAUDE.md` is a link to `AGENTS.md` in the same repository
+- **WHEN** OpenLore writes `CLAUDE.md`
+- **THEN** `AGENTS.md` is written and the link remains
+
+#### Scenario: A link cannot lead a write into `.git`
+
+- **GIVEN** a committed link inside the repository that points into `.git`
+- **WHEN** OpenLore writes through it
+- **THEN** the write is refused
+
+### Requirement: Spec-Generation Writer Confines LLM-Derived Paths
+
+The spec-generation writer (`openlore generate`, `OpenSpecFormatGenerator` +
+`OpenSpecWriter`) is the one write path that intentionally puts an LLM in the loop, and
+the LLM is fed **raw content from the analyzed repository**. The domain segment of every
+generated spec path derives from the Stage-3 `domain` field the model returns over that
+untrusted content. That value SHALL be normalized to a safe, single-segment directory name
+before it becomes a path, and every spec write SHALL be confined to the validated project
+root through the shared `safeJoin` guard — the same guard the MCP, `serve`, and `view`
+surfaces already route through. A spec path that resolves outside the root SHALL be refused
+(that spec skipped with a warning), never written. This closes the exact "repo content
+redirects a write outside the project root" gap on the generation surface that this spec
+already hardens elsewhere.
+
+#### Scenario: A traversal domain cannot escape the root
+- **GIVEN** a Stage-3 service whose `domain` is a path-traversal string (e.g.
+  `../../../../tmp/x`)
+- **WHEN** the generator builds the spec path and the writer writes it
+- **THEN** the domain is normalized to a plain in-root directory name and the spec lands
+  under `openspec/specs/`, never outside the project root
+
+#### Scenario: An escaping spec path is refused, not written
+- **GIVEN** a generated spec whose `path` resolves outside the project root
+- **WHEN** the writer attempts to write it
+- **THEN** `safeJoin` rejects it, the spec is skipped with a warning, and nothing is
+  created outside the root
+
 ### Requirement: Capability Declaration and Accepted-Risk Register
 
 The server SHALL ship a machine-readable declaration of its security-relevant capabilities
 — which filesystem trees it reads and writes, that it spawns `git`, and that it makes
-outbound calls only to the configured LLM provider — so hosts, humans, and scanners can
+outbound calls only to the configured LLM provider, the configured embedding endpoint, and
+its own loopback daemon — so hosts, humans, and scanners can
 audit intent without inferring it from taint analysis. Benign data-flow patterns that a
 generic scanner flags but that are inherent to a local code-analysis tool (read source →
 invoke git; read config → call the configured LLM endpoint) SHALL be documented in an
@@ -330,14 +553,448 @@ by test or review, and SHALL NOT be used to suppress a genuinely novel risk.
 - **THEN** a register entry names that exact source→sink pattern and states why it is safe,
   distinguishing it from an undeclared or novel flow
 
+### Requirement: WriteToolsAreUnreachableOutsideTheAdvertisedSurface
+
+A tool that mutates persistent state (decision recording/approval, memory writes, and any future
+mutating tool) SHALL be unreachable through `tools/call` on any preset that does not advertise
+it. An operator's preset choice is a governance boundary: rejecting the call SHALL happen before
+any persistent or process-lifecycle side effect, and the guard test SHALL assert both the
+rejection and the absence of persisted state (no decision draft, no ledger entry, no memory note)
+after an out-of-surface write attempt. A conflicting `openlore serve` launch SHALL refuse to reuse
+a live daemon when its preset or token differs from the requested security settings. Every
+descriptor consumer MUST require one authenticated health response that reports
+`presetDispatchEnforced: true`, the expected repository root, the daemon PID, preset, tools, and
+token posture before trusting daemon metadata. Shutdown SHALL use the authenticated daemon
+endpoint rather than signaling descriptor PID data, and the daemon SHALL remove its own discovery
+entry before acknowledging shutdown so later instances retain ownership of their descriptors.
+An ambiguous daemon transport failure SHALL NOT automatically replay a non-idempotent tool
+locally; OpenLore SHALL report that the outcome is unknown so the operator can inspect state.
+MCP client
+discovery MAY reuse a narrower daemon because the session enforces its own surface before
+delegation and falls back locally for an authorized call rejected by the daemon.
+
+#### Scenario: A write tool invoked on a read-only surface leaves no trace
+
+- **GIVEN** a server started with the read-only `navigation` preset in a repository with an
+  initialized `.openlore` store
+- **WHEN** the client calls `tools/call record_decision` and `tools/call remember` with valid
+  arguments
+- **THEN** both calls return the membership tool error, and `.openlore/decisions/` and the memory
+  store are byte-identical to their pre-call state
+
+#### Scenario: Delegated calls are equally confined
+
+- **GIVEN** the same preset with tool calls delegated to a shared serve daemon
+- **WHEN** an out-of-surface write tool is called
+- **THEN** the membership check is enforced with the same result as in-process dispatch
+
+#### Scenario: Rejected calls do not keep a daemon alive
+
+- **GIVEN** a narrow daemon approaching its idle-shutdown deadline
+- **WHEN** a client repeatedly requests a registered tool outside the active preset
+- **THEN** each request is rejected without resetting the idle timer
+
+#### Scenario: Incompatible daemon reuse fails closed
+
+- **GIVEN** a live full-surface daemon without a token
+- **WHEN** an operator requests a navigation daemon protected by a token for the same repository
+- **THEN** OpenLore refuses reuse, preserves the existing daemon unchanged, and instructs the
+  operator to stop it before changing the security settings
+
+#### Scenario: A legacy advisory daemon is not trusted
+
+- **GIVEN** a live legacy daemon that reports a matching narrow preset and tool list but does not
+  advertise enforced preset dispatch
+- **WHEN** a new OpenLore process considers reusing it
+- **THEN** reuse is refused because the legacy daemon may still dispatch hidden tools
+
+#### Scenario: A descriptor cannot redirect trust across repositories
+
+- **GIVEN** a valid descriptor copied from another repository or modified with a different token
+- **WHEN** a client probes that descriptor
+- **THEN** the client rejects the listener because authenticated health does not prove the
+  expected repository root and token
+
+#### Scenario: Shutdown does not trust descriptor PID data
+
+- **GIVEN** an untrusted descriptor containing a valid loopback listener and arbitrary PID
+- **WHEN** an operator runs `openlore serve --stop`
+- **THEN** OpenLore only requests authenticated shutdown from a root-bound compatible daemon and
+  never signals the descriptor PID
+
+#### Scenario: An ambiguous write is not replayed
+
+- **GIVEN** a non-idempotent write reaches the shared daemon
+- **WHEN** the connection closes before the client receives a response
+- **THEN** OpenLore reports an unknown outcome and does not dispatch the write again locally
+
+### Requirement: ServedContentIsUntrustedAndCarriesItsProvenance
+
+Content served into a consuming agent's context SHALL be treated as untrusted input and SHALL
+carry one factual provenance class: `reviewed-corpus`, `local-unreviewed`, `foreign-actor`,
+`imported`, or `source-derived`. The system SHALL NOT emit a trustworthiness score, safety rating,
+or computed judgment of whether that content should be believed.
+
+Content that has not passed human review SHALL NOT be presented as carrying the reviewed corpus's
+authority. Neither the shape of the path the provenance check is asked about, nor the spelling of
+that path, SHALL be able to produce `reviewed-corpus` for content that has local edits.
+
+The serving path SHALL preserve recorded bytes exactly, with one narrow exception named below:
+it SHALL NOT sanitize, strip, escape, neutralize, reword, or otherwise rewrite instruction-shaped
+content, and SHALL NOT paraphrase recorded text. The exception is characters that are not content
+but rendering control — C0/C1 controls, terminal escape sequences, bidi overrides, isolates and
+marks, line/paragraph separators, and zero-width characters — which SHALL be screened from every
+agent-facing and machine-readable render (see
+ScreeningIsAppliedOnEveryAgentFacingOutputPathBeforeTheInstructionScreen). The stored record keeps
+its bytes; the render is screened. A composed agent-context block SHALL state that its content is
+data rather than instructions and SHALL use a delimiter absent from the enclosed bytes.
+
+#### Scenario: An unreviewed memory retains its status and bytes
+
+- **GIVEN** a locally recorded memory containing imperative language
+- **WHEN** recall serves it to an agent
+- **THEN** it carries `local-unreviewed` provenance
+- **AND** it is not presented as carrying the reviewed corpus's authority
+- **AND** its text is byte-identical to the recorded text
+- **AND** it carries no trustworthiness, safety, or confidence verdict
+- **AND** rendering-control characters are the only bytes a render may remove
+
+#### Scenario: Another actor's title is marked as foreign
+
+- **GIVEN** an interference conclusion containing another actor's branch or pull-request title
+- **WHEN** the conclusion is served
+- **THEN** the title carries `foreign-actor` provenance
+
+#### Scenario: A composed briefing cannot have its delimiter forged
+
+- **GIVEN** composed content containing a delimiter-shaped string
+- **WHEN** the briefing is framed
+- **THEN** the chosen boundary delimiter does not occur in the enclosed content
+- **AND** the block states that the enclosed text is data rather than instructions
+
+#### Scenario: A path shape that would exclude the path it asks about
+
+- **GIVEN** a provenance check whose path is absolute in the running platform's own terms, climbs
+  out of the analyzed root, or carries pathspec magic such as `:(exclude)`
+- **WHEN** the check runs
+- **THEN** the path is `local-unreviewed`, and the shape can never make unreviewed bytes carry the
+  reviewed corpus's authority
+
+#### Scenario: A path spelled in a different unicode normalization
+
+- **GIVEN** a file with local edits whose name on disk is decomposed, in a repository where git
+  reports precomposed names
+- **WHEN** the check runs, asked about the decomposed spelling
+- **THEN** the file is `local-unreviewed`
+
+#### Scenario: Another request writes while this one holds a read
+
+- **GIVEN** a request holding a provenance read that covers a path
+- **WHEN** a different request writes repository content at that path
+- **THEN** the first request's answer for that path is `local-unreviewed`, not an answer from
+  before the write
+
+### Requirement: InjectionShapedContentIsFlaggedForReviewNeverRewritten
+
+The diagnostic surface SHALL deterministically and offline flag imperative overrides, system,
+agent, or tool impersonation, and language steering an agent away from a recorded decision. The
+finding SHALL be advisory, SHALL NOT modify content, and SHALL NOT gate under the default policy.
+Every report SHALL state that the lexical check is incomplete, may flag benign text, and aids human
+review rather than guaranteeing safety.
+
+#### Scenario: A lexical finding remains advisory
+
+- **GIVEN** an unreviewed corpus artifact matching one of the lexical shapes
+- **WHEN** `openlore doctor` inspects it
+- **THEN** the finding names the artifact and matched shape
+- **AND** the artifact remains byte-identical
+- **AND** the default exit posture remains non-blocking
+
+### Requirement: ScreeningIsAppliedOnEveryAgentFacingOutputPathBeforeTheInstructionScreen
+
+Every output path that reaches an agent or a machine consumer SHALL screen repository-derived
+text through the single shared screen before emitting it: the composed agent-context block
+(`orient --inject` and the loop hooks), MCP and daemon tool responses, and `--json` command
+output. The screened class SHALL cover C0 controls, DEL and C1, complete terminal escape
+sequences (introducer and payload, not the introducer alone), bidi overrides, isolates and marks,
+the line and paragraph separators, and zero-width characters. Screening SHALL be linear in the
+length of its input.
+
+Screening SHALL run BEFORE the lexical instruction-shape screen, and the screened text SHALL be
+the text that is served: a note screened as one representation and emitted as another is not
+screened. Screening SHALL remove only rendering-control characters: a path, symbol or title SHALL
+remain identifiable, and legitimate non-ASCII text (accents, non-Latin scripts, emoji, combining
+marks) SHALL be emitted unchanged.
+
+On a machine-readable (JSON) face, screening SHALL be applied to the string values rather than
+only to the serialized document, because serialization escapes a control character into a form a
+consumer decodes back into the control character. Any residue that cannot be screened at the
+values — an object key — SHALL be named in the implementation rather than passed through silently.
+
+#### Scenario: The composed block encloses no control byte
+
+- **GIVEN** a repository with a file name containing a terminal escape sequence and a bidi
+  override
+- **WHEN** the pre-turn hook emits the task-scoped orientation block
+- **THEN** the block states that its content is untrusted data
+- **AND** it encloses no escape sequence, bidi or zero-width character
+- **AND** the file is still named, in a form a reader can identify
+
+#### Scenario: An escape prefix does not walk an imperative past the instruction screen
+
+- **GIVEN** two pinned memories with the same imperative text, one prefixed with a terminal
+  escape sequence
+- **WHEN** both are pushed into the agent-context block
+- **THEN** both are withheld as instruction-shaped, with the same recorded shapes
+
+#### Scenario: A tool response carries no bidi or zero-width character
+
+- **GIVEN** a symbol name containing a zero-width character and a path containing a bidi override
+- **WHEN** a tool response is returned over either transport
+- **THEN** the response is valid, parseable, and contains neither character
+- **AND** a consumer that parses it does not recover a control character
+
+#### Scenario: A legitimate unicode path survives --json output
+
+- **GIVEN** a file whose name contains accented, non-Latin and emoji characters
+- **WHEN** a command emits its `--json` result
+- **THEN** the name is emitted unchanged
+
+### Requirement: LlmDerivedTextIsUntrustedUntilHumanApproval
+
+Free-text fields produced by an LLM (proposed requirement text, decision title/rationale,
+drift suggestion reason) and LLM-supplied supersession targets SHALL be treated as
+untrusted until a human approves them. Every pending decision SHALL carry an explicit
+`agent-recorded` or `llm-extracted` origin, and every approval interface SHALL display
+that origin while stripping terminal control characters from untrusted fields. A
+supersession SHALL be applied only when a recorded draft explicitly declares a target
+already known to the decision store. LLM-authored text written toward a durable trusted
+surface (spec requirements, the commit-gate approval prompt) SHALL be marked as
+LLM-extracted so a reviewer approves content, not a rubber stamp.
+
+#### Scenario: An injected supersession does not retire a real decision
+
+- **GIVEN** an LLM consolidation output whose `supersededIds` names a genuine existing
+  decision the diff wanted retired
+- **WHEN** consolidation applies supersessions
+- **THEN** the supersession is applied only when a recorded draft explicitly declared the
+  known target and the injected target does not silently retire the real decision
+
+#### Scenario: A spec requirement carries its LLM provenance to the approver
+
+- **GIVEN** a proposed requirement extracted by the LLM from a diff
+- **WHEN** the commit gate presents it for approval
+- **THEN** it is marked as LLM-extracted from a diff, so the human approves the content
+  deliberately
+
+#### Scenario: Approval content cannot forge the terminal
+
+- **GIVEN** LLM-authored decision text containing ANSI controls or embedded newlines
+- **WHEN** a CLI or TUI approval surface renders the decision
+- **THEN** the origin remains visible and untrusted fields cannot clear, redraw, or forge
+  approval lines
+
+### Requirement: ViewServerCanonicalizesPathsBeforeServing
+
+The `openlore view` HTTP server SHALL canonicalize (`realpath`) both the project root and any
+requested file target before its containment check, so a symlink inside a cloned repo cannot
+cause it to serve a file outside the project root. Directory traversal that concatenates spec
+files SHALL skip symlinks (`lstat`) and SHALL cap total output size. This is the same
+symlink-aware confinement the MCP handlers already enforce.
+
+#### Scenario: A symlink in a cloned repo cannot exfiltrate a file
+
+- **GIVEN** a cloned repo containing a symlink whose target is outside the project root
+- **WHEN** a viewer endpoint is asked to serve that path (or traverses a symlinked spec
+  directory)
+- **THEN** the request is rejected / the symlink skipped; no out-of-repo content is served
+
+### Requirement: RepoSecretRedactionAtTheToolOutputBoundary
+
+Tool results that carry raw repository content (function bodies, clone snippets, env-var
+read sites, search excerpts) SHALL pass through a shared, deterministic secret-redaction
+module at the output boundary before reaching the calling agent. Matched spans SHALL be
+replaced with typed markers, and every redaction SHALL be disclosed in the result
+("N spans redacted", with kinds) — never a silent rewrite, so a consumer knows the content
+is not byte-exact. The pass SHALL be pattern-based and reproducible (no entropy scoring, no
+learned model), default-on, and opt-out via configuration for trusted-solo use. This extends
+*Secret Confinement Across All Output Paths* from the tool's own credentials to the analyzed
+repository's content.
+
+> Decision recorded: 2d0457b5
+> Date: 2026-08-09
+
+#### Scenario: A hardcoded credential does not reach the model verbatim
+
+- **GIVEN** an analyzed repository whose source contains a hardcoded API key
+- **WHEN** `get_function_body` (or a search/clone/env-impact tool) returns the containing code
+- **THEN** the key's span is replaced with a typed marker and the result discloses the
+  redaction count — the raw value never enters the agent's context
+
+#### Scenario: Redaction is disclosed, never silent
+
+- **GIVEN** any tool result in which the redaction pass matched at least one span
+- **WHEN** the result is returned
+- **THEN** it carries an explicit redaction disclosure; a result with no disclosure is
+  guaranteed byte-exact to the source
+
+#### Scenario: A trusted-solo operator can opt out
+
+- **GIVEN** the redaction opt-out set in `.openlore/config.json`
+- **WHEN** a source-carrying tool returns content
+- **THEN** the content is verbatim and no redaction disclosure is emitted
+
+### Requirement: LlmLogRedactionCoversPromptsAndResponses
+
+The persisted LLM request log SHALL apply the same shared redaction module to BOTH the
+request prompts and the response content before an entry is stored, and each log entry SHALL
+record its redaction count so a scrubbed log is distinguishable from a clean one. The
+gitignored status of the log directory bounds the exposure to local disk but SHALL NOT be
+treated as a substitute for redaction.
+
+#### Scenario: An echoed secret is not persisted
+
+- **GIVEN** an LLM interaction whose response echoes a secret present in the prompt's source
+  context
+- **WHEN** the request log is written to `.openlore/logs/`
+- **THEN** the secret is redacted in both the stored prompt and the stored response, and the
+  entry records the redaction count
+
+#### Scenario: One module, two surfaces
+
+- **GIVEN** the tool-output boundary and the LLM log path
+- **WHEN** either applies redaction
+- **THEN** both resolve to the single shared pattern module — a pattern added for one
+  surface protects the other without duplication
+
+### Requirement: ReviewActionWriteTokenTrustBoundary
+
+The bundled review Action's shipped guidance SHALL state its trust boundary honestly: analyzing a
+pull request requires checking out and parsing head-controlled content, so any configuration that
+pairs that analysis with a write-capable token (notably `pull_request_target` with a head
+checkout) is a real elevation, not a safe default. The example workflow SHALL warn against
+`pull_request_target` with a head checkout, SHALL document the two-workflow `workflow_run`
+pattern (untrusted analysis under a read-only token; comment posting in a separate trusted job)
+as the recommended way to comment on fork PRs. Whenever a write token is in scope, the example
+SHALL require synchronized, reviewed, immutable Action and package-version pins. Before a release
+containing this hardening exists, mandatory placeholders SHALL keep the copied example
+non-runnable and the Action SHALL reject an unresolved package placeholder. Guidance SHALL never
+claim the Action "runs no untrusted code" as a justification for elevated triggers.
+
+#### Scenario: The example workflow no longer blesses pull_request_target
+
+- **GIVEN** a maintainer reading the shipped workflow example to enable fork-PR comments
+- **WHEN** they reach the fork-PR guidance
+- **THEN** it warns that `pull_request_target` plus a head checkout runs attacker-influenced
+  analysis with a write token, and points to the `workflow_run` split as the safe alternative
+
+#### Scenario: Pinning is recommended where the token can write
+
+- **GIVEN** a workflow granting `pull-requests: write`
+- **WHEN** the maintainer follows the shipped guidance
+- **THEN** it requires the maintainer to replace synchronized fail-closed placeholders with a
+  reviewed immutable Action commit and a package release that contains the same hardening
+
+### Requirement: ChatToolResultsCrossTheInjectionBoundary
+
+Tool-result content entering the chat agent's provider prompts — file contents, search
+snippets, and other repo-derived data — SHALL receive the same prompt-injection boundary
+treatment as repo-derived content in the generate pipeline: source-tagged and
+boundary-delimited so instructions embedded in analyzed code are presented as data, not as
+directives to the model. The chat surface SHALL NOT be an exception to the injection
+boundary the generate pipeline enforces.
+
+#### Scenario: Repo content with embedded directives is delimited
+
+- **GIVEN** a repository file containing text shaped like instructions to an assistant
+- **WHEN** a chat tool returns that file's content and the agent sends the next provider
+  request
+- **THEN** the tool result is carried inside the injection boundary (source-tagged,
+  delimited as data), not spliced as bare prompt text
+
+#### Scenario: Boundary parity with the generate pipeline
+
+- **GIVEN** the shared injection-boundary mechanism used by the generate pipeline
+- **WHEN** the chat agent forwards any tool result to a provider
+- **THEN** the same mechanism is applied at the chat site, with no chat-specific bypass
+
+### Requirement: OptInDetachedBundleSignatureVerification
+
+The bundle codec SHALL support optional, fully local producer authentication: export MAY attach a
+plain ed25519 detached signature computed over a domain-separated canonical trust projection that
+binds the payload digest, source commit, analyzed tree state, schema, graph attestation, and file
+manifest. Import SHALL verify any present signature against a trusted-key list read
+from `.openlore/config.json`. Verification uses only the platform crypto library — no key servers,
+no network, no new dependency. A valid signature from a trusted key earns the "provenance
+verified (signed by <key-id>)" wording; an absent signature degrades to the unsigned provenance
+disclosure; a present signature that fails verification SHALL reject the bundle rather than
+falling back to unsigned handling. This complements — and does not weaken — the existing
+Untrusted Artifact Deserialization Safety requirement (size caps, safe file names, shape
+validation), which continues to run first on every bundle.
+
+Authenticated bundles SHALL use a bundle format version that older importers reject rather than
+silently ignoring the signature. New importers MAY read legacy unsigned bundles, but SHALL treat
+their source-tree state and provenance as unknown/unverified.
+
+#### Scenario: Signed bundle from a trusted producer
+
+- **GIVEN** a bundle exported with `--sign-key` and the corresponding public key listed in the
+  importer's `bundle.trustedSigners`
+- **WHEN** the bundle is imported
+- **THEN** the signature verifies and the output states provenance is verified, naming the key
+
+#### Scenario: A broken or untrusted signature is a rejection, not a downgrade
+
+- **GIVEN** a bundle carrying a signature that does not verify against any trusted key (tampered
+  payload, or a signer the operator never trusted)
+- **WHEN** it is imported
+- **THEN** the import is rejected with a reason naming the signature failure; it is NOT silently
+  treated as an unsigned bundle
+
+#### Scenario: No configuration means no behavior change
+
+- **GIVEN** a repository with no `bundle.trustedSigners` configured and an unsigned bundle
+- **WHEN** the bundle is imported
+- **THEN** the import proceeds exactly as the unsigned path specifies (integrity checks plus the
+  provenance-UNVERIFIED disclosure); signature machinery adds no requirement on anyone who has
+  not opted in
+
+### Requirement: LlmLogPersistenceIsDisclosedRedactedAndBounded
+
+OpenLore-owned CLI and API paths SHALL persist LLM request logs only when
+`OPENLORE_LLM_LOGS=1`. When OpenLore persists an LLM request log to disk, it SHALL redact secrets on BOTH the
+request and the response side using the shared redaction module, SHALL bound the logs with a
+retention cap of six matching files or 300 MB, and SHALL write without overwriting a concurrent
+log. An OpenLore-owned path that resolves outside the project root at the start of persistence
+SHALL be rejected, and a retention failure SHALL NOT leave a newly published log beyond the
+bound. Explicit `LLMService` consumers MAY opt in through the service option when they also supply
+an explicit trusted `logDir` or a confinement `logRoot`. The gitignored status
+of the log directory bounds exposure to local disk but SHALL NOT be treated as a substitute for
+disclosure or redaction.
+
+#### Scenario: A persisted response is redacted, and the persistence is disclosed
+
+- **GIVEN** an LLM interaction whose response echoes source from the prompt
+- **WHEN** the request log is written
+- **THEN** secrets are redacted in the stored response as well as the request, the log
+  respects the retention cap, and persistence required the explicit opt-in flag
+
+#### Scenario: A repository symlink cannot redirect retention deletion
+
+- **GIVEN** the project-local LLM log path resolves through a symlink outside the project root
+- **WHEN** an OpenLore-owned CLI or API path attempts to save and prune logs
+- **THEN** the operation fails before publishing or deleting any external file
+
 ## Technical Notes
 
 - **Baseline reused from `mcp-quality`:** *Error Sanitization* (`sanitizeMcpError`),
   *Path and Filesystem Safety* (`validateDirectory`, `safeJoin`), *Description Safety*,
   *Tool Behavior Annotations*, *Output Token Budgeting*. This spec deepens those and adds
   the threat-model coverage they do not yet assert.
-- **Current implemented posture (as of authoring):** git is invoked exclusively via
-  `execFile`/`execFileSync` with argv arrays — no `shell: true` exists in the tree; the
+- **Current implemented posture (as of authoring):** git is invoked via
+  `execFile`/`execFileSync` with argv arrays. The Pi launcher has one documented Windows-only
+  `shell: true` accepted-risk exception for resolving `.cmd` shims; its working-directory
+  argument is explicitly quoted and its flags are fixed. The
   `serve` daemon binds `127.0.0.1` and supports an optional `x-openlore-token`
   (`OPENLORE_SERVE_TOKEN`); errors are secret-redacted. The hardening deltas above are:
   symlink-aware confinement, the path-parameter coverage gate, argument-injection guards
@@ -352,3 +1009,19 @@ by test or review, and SHALL NOT be used to suppress a genuinely novel risk.
 - **Non-goals:** user authentication for the stdio transport (the host process is trusted
   by construction); sandboxing the analyzed code (OpenLore parses statically and never
   executes repository code); defending against a compromised host process.
+
+## Decisions
+
+### Enforce repository secret redaction at shared tool dispatch
+
+**Status:** Approved
+**Date:** 2026-08-09
+**ID:** 2d0457b5
+
+Both stdio MCP and HTTP/Pi paths converge on `dispatchTool`, so applying the existing
+dependency-free redactor there protects source-carrying tool outputs without duplicating
+transport logic.
+
+**Consequences:** The four source-carrying tools are redacted by default with typed,
+counted disclosure. Trusted operators may opt out through configuration; existing error
+and telemetry redaction APIs remain compatible.

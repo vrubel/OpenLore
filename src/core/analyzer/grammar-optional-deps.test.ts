@@ -18,8 +18,11 @@ const ROOT = join(__dirname, '..', '..', '..');
 
 function extractSoftLoadedPackages(): string[] {
   const src = readFileSync(join(ROOT, 'src', 'core', 'analyzer', 'call-graph.ts'), 'utf-8');
-  // Match: loadGrammarSoft('X', () => import('tree-sitter-foo'), ...)
-  const re = /loadGrammarSoft\('[^']+',\s*\(\)\s*=>\s*import\('(tree-sitter-[^']+)'\)/g;
+  // Match: loadGrammarSoft('X', () => importGrammar('tree-sitter-foo'), ...)
+  // `importGrammar` imports the grammar's explicit entry file rather than its
+  // extension-less `"main"` (DEP0151); a bare `import(...)` is still accepted
+  // here so the guard keeps working if a site is ever written that way.
+  const re = /loadGrammarSoft\('[^']+',\s*\(\)\s*=>\s*(?:importGrammar|import)\('(tree-sitter-[^']+)'\)/g;
   const packages: string[] = [];
   let m: RegExpExecArray | null;
   while ((m = re.exec(src)) !== null) {
@@ -54,23 +57,16 @@ describe('grammar optional dependencies', () => {
 
   it('extractSoftLoadedPackages detects at least the known soft-loaded grammars', () => {
     const softLoaded = extractSoftLoadedPackages();
-    // Kotlin is deliberately absent from this list on the fork line: the slim
-    // series moved it to the WASM loader (native tree-sitter-kotlin ships no
-    // prebuilt binary, so it never loaded under --ignore-scripts anyway). It is
-    // still soft-loaded — just through the other mechanism, asserted below.
-    const known = ['tree-sitter-bash', 'tree-sitter-c', 'tree-sitter-c-sharp'];
+    const known = ['tree-sitter-kotlin', 'tree-sitter-bash', 'tree-sitter-c', 'tree-sitter-c-sharp'];
     for (const k of known) {
       expect(softLoaded, `Expected ${k} to be detected as soft-loaded`).toContain(k);
     }
   });
 
   it('the WASM path is soft too — the mechanism differs, the guarantee does not', () => {
-    // Same install-time promise as loadGrammarSoft: a grammar that cannot be
-    // resolved must degrade, never break `npm install` or the analyze run. Pinned
-    // for Kotlin because it MOVED here from the native path — without this, the
-    // list above shrinking would read as tightened scope rather than lost cover.
+    // Slim builds retain portable grammars even when the native parser is omitted.
     const src = readFileSync(join(ROOT, 'src', 'core', 'analyzer', 'call-graph.ts'), 'utf-8');
     const wasmLoaded = [...src.matchAll(/loadWasmGrammarSoft\('([^']+)'/g)].map(m => m[1]);
-    expect(wasmLoaded, 'Kotlin should be soft-loaded via the WASM loader').toContain('Kotlin');
+    expect(wasmLoaded).toEqual(expect.arrayContaining(['Kotlin', 'Dart', 'Lua']));
   });
 });

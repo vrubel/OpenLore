@@ -1,14 +1,5 @@
-This project uses OpenLore for persistent architectural memory.
-
-ALWAYS call `orient()` (via the openlore MCP server, or `npx openlore orient --json`)
-before reading source files when starting a new task. This returns the relevant
-functions, callers, spec sections, and insertion points for the task at hand —
-one structural lookup instead of file-by-file rediscovery.
-
-OpenLore prefixes tool responses with a brief, factual freshness note (the
-Epistemic Lease) once your cached context has aged or the repo has moved since
-your last `orient()`. It is informational — re-`orient()` if you are relying on
-cached cross-module structure; otherwise carry on.
-
-For the MCP setup, ensure `openlore mcp` is configured as an MCP server.
-See https://github.com/clay-good/OpenLore for details.
+Where OpenLore hooks are wired, they push evidence about code you touch, and stay silent when they have nothing new.
+For code you have not read in this session, {{orient}} returns its functions, callers, and specs in one lookup.
+Record a significant design choice: `openlore decisions record --title "<decision>" --rationale "<why>"`.
+In an indexed repository, the full digest is `.openlore/analysis/CODEBASE.md` by default; read it when a task needs it.
+A tool reply may start with a freshness note (the Epistemic Lease); it is informational.

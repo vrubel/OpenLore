@@ -9,7 +9,7 @@ import { tmpdir, hostname } from 'node:os';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
-import { acquireDecisionsLock } from './lock.js';
+import { acquireDecisionsLock } from '../runtime/advisory-lock.js';
 import { decisionsDir } from './store.js';
 
 type Hook = (op: string, args: unknown[]) => Promise<void> | void;
@@ -17,13 +17,14 @@ const fsHook = vi.hoisted(() => ({ before: null as Hook | null }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs/promises')>();
-  const wrap = <K extends 'stat' | 'readFile' | 'unlink' | 'rename'>(op: K) =>
+  const wrap = <K extends 'open' | 'stat' | 'readFile' | 'unlink' | 'rename'>(op: K) =>
     (async (...args: unknown[]) => {
       await fsHook.before?.(op, args);
       return (real[op] as (...a: unknown[]) => Promise<unknown>)(...args);
     }) as unknown as (typeof real)[K];
   return {
     ...real,
+    open: wrap('open'),
     stat: wrap('stat'),
     readFile: wrap('readFile'),
     unlink: wrap('unlink'),
@@ -53,29 +54,11 @@ describe('acquireDecisionsLock — stealing a stale lock', () => {
     const old = (Date.now() - 200_000) / 1000; // older than STALE_MS (120 s)
     await utimes(lockPath, old, old);
 
-    // Both waiters examine the stale lock before either removes it; the second one's
-    // removal then runs only after the first has taken the lock afresh.
-    let firstTaken!: () => void;
-    const taken = new Promise<void>((r) => { firstTaken = r; });
-    let statsHeld = 0;
-    let releaseStats!: () => void;
-    const statsGate = new Promise<void>((r) => { releaseStats = r; });
-    let removals = 0;
-    fsHook.before = async (op, args) => {
-      if (args[0] !== lockPath) return;
-      if (op === 'stat' && statsHeld < 2) {
-        if (++statsHeld === 2) releaseStats();
-        await statsGate;
-      }
-      if ((op === 'unlink' || op === 'rename') && ++removals === 2) {
-        await Promise.race([taken, sleep(1000)]);
-      }
-    };
-
+    // The shared namespace gate serializes inspection and takeover. Start both
+    // contenders together and check that only the first owns the replacement.
     const held: string[] = [];
     const a = acquireDecisionsLock(root).then((r) => { held.push('a'); return r; });
     const b = acquireDecisionsLock(root).then((r) => { held.push('b'); return r; });
-    void Promise.race([a, b]).then(() => firstTaken());
 
     await sleep(800);
     expect(held, 'both waiters hold the lock at once').toHaveLength(1);
@@ -88,11 +71,11 @@ describe('acquireDecisionsLock — stealing a stale lock', () => {
 });
 
 describe('acquireDecisionsLock — a lock it cannot read or examine', () => {
-  it.each(['readFile', 'stat'])('%s failing with EACCES: waits with a pause, no busy loop', async (failing) => {
+  it('open failing with EACCES: waits with a pause, no busy loop', async () => {
     await writeFile(lockPath, `1 ${new Date().toISOString()} ${hostname()}`);
     let calls = 0;
     fsHook.before = (op, args) => {
-      if (op === failing && args[0] === lockPath) { calls++; throw eacces(); }
+      if (op === 'open' && args[0] === lockPath) { calls++; throw eacces(); }
     };
     let acquired = false;
     const p = acquireDecisionsLock(root).then((r) => { acquired = true; return r; });
@@ -103,16 +86,17 @@ describe('acquireDecisionsLock — a lock it cannot read or examine', () => {
     await rm(lockPath);
     await (await p)();
     expect(acquired).toBe(true);
+    expect(seen).toBeGreaterThan(0);
     expect(seen, 'polled without pause').toBeLessThan(20);
   }, 10_000);
 
-  it('readFile failing with EACCES on a lock dated in the future: gives up at MAX_WAIT_MS and proceeds, as on base', async () => {
+  it('open failing with EACCES on a lock dated in the future: gives up at MAX_WAIT_MS and proceeds, as on base', async () => {
     const content = `1 ${new Date().toISOString()} ${hostname()}`;
     await writeFile(lockPath, content);
     const future = (Date.now() + 3_600_000) / 1000; // clock skew: never reaches STALE_MS
     await utimes(lockPath, future, future);
     fsHook.before = (op, args) => {
-      if (op === 'readFile' && args[0] === lockPath) throw eacces();
+      if (op === 'open' && args[0] === lockPath) throw eacces();
     };
     // The clock jumps past MAX_WAIT_MS (180 s) once acquire has taken its start time.
     const realNow = Date.now.bind(Date);
@@ -140,7 +124,7 @@ describe('acquireDecisionsLock — a system without PID namespaces (not Linux)',
       }
     };
     vi.resetModules();   // the own namespace is read once per module
-    const fresh = await import('./lock.js');
+    const fresh = await import('../runtime/advisory-lock.js');
     const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
     await new Promise<void>((r) => dead.once('exit', () => r()));
     await writeFile(lockPath, `${dead.pid} ${new Date().toISOString()} ${hostname()}`);

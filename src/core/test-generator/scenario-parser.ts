@@ -11,15 +11,15 @@
  */
 
 import { readFile, readdir } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import {
   OPENLORE_ANALYSIS_SUBDIR,
   ARTIFACT_MAPPING,
-  OPENSPEC_DIR,
   OPENSPEC_SPECS_SUBDIR,
 } from '../../constants.js';
 import { fileExists } from '../../utils/command-helpers.js';
 import { openloreReadTarget } from '../services/write-target.js';
+import { configuredSpecRoot } from '../services/mcp-handlers/spec-paths.js';
 import type { ParsedScenario, FunctionRef } from '../../types/test-generator.js';
 
 // ============================================================================
@@ -130,9 +130,12 @@ function extractBullets(lines: string[], keyword: string): string[] {
   return results;
 }
 
-/** Check if a scenario block has a complete G/W/T */
-function isComplete(given: string[], when: string[], then: string[]): boolean {
-  return given.length > 0 && when.length > 0 && then.length > 0;
+/**
+ * Check if a scenario block can be tested: a WHEN and a THEN. GIVEN is optional in OpenSpec, and
+ * requiring it dropped every WHEN/THEN scenario from generation and from the coverage count.
+ */
+function isComplete(when: string[], then: string[]): boolean {
+  return when.length > 0 && then.length > 0;
 }
 
 // ============================================================================
@@ -172,6 +175,16 @@ async function loadMapping(
 // ============================================================================
 // SPEC FILE WALKER
 // ============================================================================
+
+/** Whether the repository has any spec to read scenarios from (no spec source is not 0% coverage). */
+export async function hasSpecFiles(rootPath: string): Promise<boolean> {
+  return (await findSpecFiles(await specsDirOf(rootPath))).length > 0;
+}
+
+/** `<spec root>/specs` for this project: its configured `openspecPath`, not a fixed `openspec/`. */
+async function specsDirOf(rootPath: string): Promise<string> {
+  return join((await configuredSpecRoot(rootPath, { readOnly: true })).absolute, OPENSPEC_SPECS_SUBDIR);
+}
 
 async function findSpecFiles(
   specsDir: string,
@@ -228,7 +241,7 @@ export async function parseScenarios(opts: {
   includeSkipped?: boolean;
 }): Promise<ParsedScenario[]> {
   const rootPath = opts.rootPath ?? process.cwd();
-  const specsDir = join(rootPath, OPENSPEC_DIR, OPENSPEC_SPECS_SUBDIR);
+  const specsDir = await specsDirOf(rootPath);
   const excludeSet = new Set(
     (opts.excludeDomains ?? []).map((d) => d.toLowerCase())
   );
@@ -251,7 +264,9 @@ export async function parseScenarios(opts: {
       continue;
     }
 
-    const specFileRel = specPath.replace(resolve(rootPath) + '/', '');
+    // relative(), not a '/'-suffixed prefix strip: that never matched a Windows path, so the
+    // served specFile stayed absolute there. POSIX on every OS, like every path OpenLore serves.
+    const specFileRel = relative(resolve(rootPath), specPath).split(sep).join('/');
 
     // Split into requirement sections (### Requirement: <name>)
     const reqSections = content.split(/^###\s+Requirement:\s*/m);
@@ -279,8 +294,8 @@ export async function parseScenarios(opts: {
         const when = extractBullets(bodyLines, 'when');
         const then = extractBullets(bodyLines, 'then');
 
-        if (!isComplete(given, when, then)) {
-          // Incomplete G/W/T — skip silently (caller may log)
+        if (!isComplete(when, then)) {
+          // No WHEN or no THEN — skip silently (caller may log)
           continue;
         }
 

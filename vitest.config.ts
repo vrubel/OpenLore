@@ -5,13 +5,27 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     include: ['src/**/*.test.ts', 'test/**/*.test.ts', 'examples/**/*.test.ts'],
-    // src/pi/** — the VS Code extension — is out of scope on this fork line, the
-    // same way tsconfig and eslint exclude it. Its runtime dependency
-    // (@earendil-works/pi-ai) was dropped from install by the slim series, so
-    // src/pi/extension.test.ts could only ever fail on "Cannot find package" — a
-    // dependency we removed on purpose, not a defect the test could catch. The
-    // sources stay in tree; they are simply not built, linted or tested here.
-    exclude: ['**/*.integration.test.ts', 'node_modules/**', 'src/pi/**'],
+    exclude: ['**/*.integration.test.ts', 'node_modules/**'],
+    // A meaningful part of this suite builds REAL fixtures — git repositories,
+    // SQLite edge stores, tree-sitter parses — because that is exactly what the
+    // code under test reads. Process spawn alone costs ~150ms per `git` call on
+    // some machines (macOS with the Xcode CLT shim), so a fixture that creates a
+    // repo with three commits and two branches spends seconds before the first
+    // assertion. Vitest's 5s default was tuned for pure unit tests and made those
+    // suites pass only on fast hardware; under a full parallel run they timed out
+    // and read as logic failures. 30s is chosen to be comfortably above the real
+    // work while still catching a genuine hang.
+    setupFiles: ['./vitest.setup.ts'],
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+    env: {
+      // Keep the suite on the serial Pass-1 extraction lane by default
+      // (change: optimize-parallel-extraction-pool): spawning real worker threads under
+      // vitest would add seconds per multi-file build for zero coverage value. The pool
+      // itself is covered deliberately — by a stub-worker lane for ordering/failure
+      // semantics, and by one test that clears this flag to exercise real threads.
+      OPENLORE_NO_WORKERS: '1',
+    },
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],

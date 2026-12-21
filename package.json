@@ -1,7 +1,7 @@
 {
   "name": "openlore",
-  "version": "2.1.3",
-  "forkTag": "v2.1.3-ru25",
+  "version": "3.11.0",
+  "forkTag": "v3.11.0-ru-dev",
   "description": "Persistent architectural memory and structural cognition for AI coding agents.",
   "type": "module",
   "main": "dist/api/index.js",
@@ -11,15 +11,23 @@
       "import": "./dist/api/index.js",
       "types": "./dist/api/index.d.ts"
     },
+    "./serve-descriptor": {
+      "import": "./dist/api/serve-descriptor.js",
+      "types": "./dist/api/serve-descriptor.d.ts"
+    },
     "./cli": {
       "import": "./dist/cli/index.js"
+    },
+    "./configuration": {
+      "import": "./dist/api/configuration.js",
+      "types": "./dist/api/configuration.d.ts"
     }
   },
   "bin": {
     "openlore": "dist/cli/index.js"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": "^22.22.0 || >=23.5.0"
   },
   "scripts": {
     "dev": "tsx watch src/cli/index.ts",
@@ -29,13 +37,32 @@
     "bench": "tsx scripts/bench.ts",
     "bench:mcp": "tsx scripts/bench-mcp.ts",
     "bench:watch": "tsx scripts/bench-watch.ts",
+    "bench:hooks": "tsx scripts/bench-hooks.ts",
+    "bench:briefing": "tsx scripts/bench-briefing.ts",
+    "bench:select-tests": "tsx scripts/bench-select-tests.ts",
     "bench:agent": "tsx scripts/bench-agent.ts",
+    "bench:surface": "tsx scripts/bench-preset-surface.ts",
+    "bench:selection": "tsx scripts/bench-preset-selection.ts",
+    "bench:completion": "tsx scripts/bench-preset-completion.ts",
+    "bench:protocol": "node --import tsx bench/run.ts",
+    "bench:retrieval": "node --import tsx bench/retrieval/run.ts",
+    "bench:ann": "tsx scripts/bench-ann.ts",
+    "check:accuracy": "tsx scripts/check-accuracy.ts",
+    "docs:client-support": "tsx scripts/generate-client-support.ts",
+    "measure:certified-scale": "tsx scripts/measure-certified-scale.ts",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:unit": "vitest run --exclude src/core/analyzer/extractor-redos.test.ts --exclude src/cli/commands/hook-latency.test.ts --exclude src/core/analyzer/derived-artifact-equivalence.test.ts --exclude src/core/analyzer/hash-keyed-analyze.test.ts --exclude src/core/analyzer/pass1-fact-cache.test.ts --exclude src/core/analyzer/extraction-pool.test.ts --exclude src/core/analyzer/extraction-pool-threads.test.ts --exclude src/core/analyzer/condensation.test.ts --exclude src/core/analyzer/index-bundle.test.ts --exclude src/core/analyzer/bm25-corpus-persistence.test.ts --exclude src/core/analyzer/vector-index.test.ts --exclude src/core/analyzer/spec-vector-index.test.ts --exclude src/core/services/mcp-handlers/traversal.test.ts --exclude src/core/services/mcp-watcher-parity.test.ts --exclude src/core/services/mcp-watcher-incremental.test.ts",
+    "test:budgets": "vitest run --no-file-parallelism src/core/analyzer/extractor-redos.test.ts src/cli/commands/hook-latency.test.ts src/core/services/mcp-handlers/public-surface-cost.test.ts",
+    "test:equivalence": "vitest run src/core/analyzer/derived-artifact-equivalence.test.ts src/core/analyzer/hash-keyed-analyze.test.ts src/core/analyzer/pass1-fact-cache.test.ts src/core/analyzer/extraction-pool.test.ts src/core/analyzer/extraction-pool-threads.test.ts src/core/analyzer/condensation.test.ts src/core/analyzer/index-bundle.test.ts src/core/analyzer/bm25-corpus-persistence.test.ts src/core/analyzer/vector-index.test.ts src/core/analyzer/spec-vector-index.test.ts src/core/services/mcp-handlers/traversal.test.ts src/core/services/mcp-watcher-parity.test.ts src/core/services/mcp-watcher-incremental.test.ts",
+    "fuzz": "vitest run src/fuzz",
     "test:coverage": "vitest run --coverage",
     "test:openspec-compat": "vitest run --grep 'openspec' || echo 'No OpenSpec compat tests yet'",
     "test:e2e": "vitest run --config vitest.integration.config.ts --reporter=verbose",
     "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:integration:ci": "vitest run --config vitest.integration.ci.config.ts",
+    "test:api-consumer": "npm run build && node scripts/api-consumer-smoke.mjs",
+    "test:configuration-agent": "tsx scripts/configuration-agent/live.ts",
     "test:live": "vitest run --config vitest.integration.config.ts live-data --reporter=verbose",
     "build:watch": "tsc --watch",
     "homebrew:formula": "node scripts/update-homebrew-formula.mjs",
@@ -43,16 +70,25 @@
     "skill:install-local": "node scripts/install-skill.js",
     "format": "eslint src --fix",
     "lint": "eslint src",
+    "audit:gate": "node scripts/audit-gate.mjs",
+    "audit:packlist": "node scripts/audit-packlist.mjs",
+    "lock:integrity": "node scripts/backfill-lock-integrity.mjs",
+    "lock:integrity:check": "node scripts/backfill-lock-integrity.mjs --check",
+    "audit:deps": "node scripts/audit-dependencies.mjs",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run build && npm run test:run"
+    "postinstall": "node scripts/postinstall.mjs",
+    "prepublishOnly": "npm run lint && npm run typecheck && npm run build && npm run test:run && npm run test:integration:ci && npm run audit:gate && npm run audit:packlist && npm run audit:deps",
+    "bench:reachability": "node scripts/bench-reachability.mjs",
+    "verify:reachability": "node scripts/verify-reachability-equivalence.mjs"
   },
   "keywords": [
-    "openspec",
-    "spec-driven",
+    "architectural-memory",
+    "structural-analysis",
     "code-analysis",
-    "documentation",
-    "reverse-engineering",
-    "specification",
+    "call-graph",
+    "static-analysis",
+    "ai-coding-agents",
+    "mcp",
     "cli",
     "pi-package"
   ],
@@ -62,8 +98,7 @@
       "./dist/pi/extension.js"
     ],
     "skills": [
-      "./examples/opencode-skills",
-      "./skills/openlore-orient"
+      "./skills"
     ]
   },
   "author": "Clay Good",
@@ -82,9 +117,21 @@
   "files": [
     "dist",
     "!dist/**/*.test.*",
+    "scripts/postinstall.mjs",
     "src/viewer",
-    "examples",
-    "skills/openlore-orient",
+    "!src/viewer/**/*.test.*",
+    "examples/bmad",
+    "examples/ci",
+    "examples/cline-workflows",
+    "examples/gsd",
+    "examples/mistral-vibe",
+    "examples/opencode",
+    "examples/opencode-skills",
+    "examples/pi",
+    "examples/spec-kit",
+    "!examples/**/*.test.*",
+    "skills",
+    "!skills/.DS_Store",
     "stubs",
     "schemas",
     "README.md",
@@ -99,73 +146,94 @@
     }
   },
   "dependencies": {
-    "@inquirer/prompts": "^7.2.1",
     "@modelcontextprotocol/sdk": "^1.27.1",
-    "@modelcontextprotocol/server-memory": "^2026.1.26",
-    "@vitejs/plugin-react-swc": "^4.3.1",
-    "chalk": "^5.3.0",
-    "chokidar": "^5.0.0",
-    "commander": "^12.1.0",
-    "glob": "^13.0.6",
-    "ignore": "^6.0.2",
+    "@inquirer/prompts": "^9.0.0",
+    "@repomix/tree-sitter-wasms": "0.1.17",
+    "chalk": "^6.0.0",
+    "chokidar": "^6.0.0",
+    "commander": "^15.0.0",
+    "glob": "^15.0.0",
+    "ignore": "^7.0.8",
     "jsonc-parser": "^3.3.1",
-    "ora": "^8.1.1",
+    "minimatch": "^11.0.10",
+    "ora": "^10.0.0",
     "pg": "^8.22.0",
-    "react": "^19.1.1",
-    "react-dom": "^19.1.1",
     "tree-sitter-wasms": "0.1.13",
-    "vite": "^8.0.16",
-    "web-tree-sitter": "0.25.0",
+    "web-tree-sitter": "0.27.2",
+    "web-tree-sitter-kotlin": "npm:web-tree-sitter@0.25.0",
     "yaml": "^2.6.1"
   },
   "optionalDependencies": {
-    "@lancedb/lancedb": "0.22.4-beta.3",
+    "@huggingface/transformers": "^4.2.0",
+    "@lancedb/lancedb": "0.42.1",
+    "@tree-sitter-grammars/tree-sitter-lua": "^0.4.1",
+    "@vitejs/plugin-react": "^6.1.1",
     "apache-arrow": "^21.1.0",
-    "protobufjs": "^8.6.3",
-    "tree-sitter": "^0.22.4",
-    "tree-sitter-bash": "^0.23.3",
-    "tree-sitter-c": "^0.23.6",
-    "tree-sitter-c-sharp": "^0.23.1",
+    "protobufjs": "^8.8.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "tree-sitter": "^0.25.1",
+    "tree-sitter-bash": "^0.25.1",
+    "tree-sitter-c": "^0.24.1",
+    "tree-sitter-c-sharp": "^0.24.0",
     "tree-sitter-cpp": "^0.23.4",
     "tree-sitter-elixir": "^0.3.5",
-    "tree-sitter-go": "^0.23.4",
+    "tree-sitter-go": "^0.25.0",
     "tree-sitter-java": "^0.23.5",
     "tree-sitter-kotlin": "^0.3.8",
-    "tree-sitter-php": "^0.23.12",
-    "tree-sitter-python": "^0.23.6",
+    "tree-sitter-php": "^0.24.2",
+    "tree-sitter-python": "^0.25.0",
     "tree-sitter-ruby": "^0.23.1",
     "tree-sitter-rust": "^0.24.0",
     "tree-sitter-scala": "^0.24.0",
     "tree-sitter-swift": "^0.7.1",
-    "tree-sitter-typescript": "^0.23.2"
+    "tree-sitter-typescript": "^0.23.2",
+    "vite": "^8.0.16"
   },
   "overrides": {
     "tree-sitter-cli": "file:stubs/tree-sitter-cli-stub",
     "@google/genai": {
-      "protobufjs": "^7.6.4"
+      "protobufjs": "^7.6.5"
     },
     "ws": "^8.21.0",
-    "undici": "^8.5.0",
-    "js-yaml": "^4.2.0",
-    "hono": "^4.12.25",
+    "undici": "^8.12.2",
+    "js-yaml": "^4.3.0",
+    "hono": "^4.12.34",
+    "@hono/node-server": "^2.0.5",
+    "sharp": "^0.35.5",
+    "adm-zip": "^0.6.1",
+    "fast-uri": "^3.1.9",
+    "nanoid": "^3.3.17",
+    "brace-expansion": "^5.0.12",
+    "minimatch": "^11.0.10",
+    "cross-spawn": "^7.1.2",
+    "tar": "^8.1.0",
+    "onnxruntime-web": {
+      "protobufjs": "^7.6.5"
+    },
     "@earendil-works/pi-coding-agent": {
       "@google/genai": {
-        "protobufjs": "^7.6.4"
+        "protobufjs": "^7.6.5"
       },
       "ws": "^8.21.0",
-      "undici": "^8.5.0"
+      "undici": "^8.12.2"
     }
   },
   "devDependencies": {
-    "@eslint/js": "^9.17.0",
-    "@types/node": "^22.10.5",
-    "@vitest/coverage-v8": "^4.0.18",
-    "eslint": "^9.17.0",
-    "globals": "^16.0.0",
+    "@earendil-works/pi-ai": "^1.0.1",
+    "@earendil-works/pi-coding-agent": "^1.0.1",
+    "@earendil-works/pi-tui": "^1.0.1",
+    "@eslint/js": "^10.0.1",
+    "@fission-ai/openspec": "2.3.0",
+    "@types/node": "^26.4.0",
+    "@vitest/coverage-v8": "^5.0.0",
+    "eslint": "^10.9.1",
+    "fast-check": "^4.9.0",
+    "globals": "^17.7.0",
     "tsx": "^4.19.2",
-    "typebox": "1.1.38",
+    "typebox": "1.4.9",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.19.1",
-    "vitest": "^4.0.18"
+    "vitest": "^5.0.0"
   }
 }

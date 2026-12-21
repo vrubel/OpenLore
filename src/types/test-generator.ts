@@ -144,7 +144,20 @@ export interface TestCoverageReport {
   taggedScenarios: number;      // covered via // openlore: tag
   discoveredScenarios: number;  // covered via semantic match
   coveredScenarios: number;     // taggedScenarios + discoveredScenarios
-  coveragePercent: number;
+  /**
+   * `null` when the repository has no spec source: there is nothing to cover, which is not 0%
+   * (change: spec-framework-neutrality, task 2.3).
+   */
+  coveragePercent: number | null;
+  /**
+   * With `coveragePercent: null`: the reason, the sources checked, and a note for a reader.
+   * `source-has-no-code-anchors` when a source without code anchors is present; `specSources`
+   * then names it.
+   */
+  reason?: 'no-spec-source' | 'source-has-no-code-anchors';
+  lookedFor?: string[];
+  specSources?: { found: string[]; lookedFor: string[] };
+  note?: string;
   byDomain: Record<string, DomainCoverage>;
   covered: CoveredScenario[];
   uncovered: UncoveredScenario[];

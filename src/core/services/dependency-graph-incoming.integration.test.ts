@@ -72,7 +72,7 @@ describe('incoming edges in a portable delta', () => {
     const second = await createRoot();
     await cp(first, second, { recursive: true });
     await writeFile(join(second, 'lib.ts'), library);
-    const parse = vi.spyOn(ImportExportParser.prototype, 'parseFile');
+    const parse = vi.spyOn(ImportExportParser.prototype, 'parseContent');
     await update(second, ['lib.ts']);
     expect(parse).not.toHaveBeenCalledWith(join(second, 'unrelated.ts'));
     expect(await links(second)).toEqual(expected);
@@ -116,7 +116,7 @@ describe('incoming edges in a portable delta', () => {
     await cp(join(source, '.openlore'), join(root, '.openlore'), { recursive: true });
     await symlink(join(source, 'main.ts'), join(root, 'main.ts'));
     await writeFile(join(root, 'lib.ts'), library);
-    const parse = vi.spyOn(ImportExportParser.prototype, 'parseFile');
+    const parse = vi.spyOn(ImportExportParser.prototype, 'parseContent');
     await update(root, ['lib.ts']);
     expect(parse).not.toHaveBeenCalledWith(join(root, 'main.ts'));
     expect((await links(root)).imports).toEqual([]);
@@ -155,10 +155,10 @@ describe('incoming edges in a portable delta', () => {
     expect(await links(root)).toMatchObject({
       imports: [{ target: 'lib.ts' }], calls: [{ calleeId: 'lib.ts::calculate' }],
     });
-    const parse = vi.spyOn(ImportExportParser.prototype, 'parseFile');
+    const parse = vi.spyOn(ImportExportParser.prototype, 'parseContent');
     await writeFile(join(root, 'other.ts'), 'export const n = 1;\n');
     await update(root, ['other.ts']);
-    expect(parse.mock.calls.flat()).toEqual([join(root, 'other.ts')]);
+    expect(parse.mock.calls.map(([file]) => file)).toEqual([join(root, 'other.ts')]);
   });
 
   it('resolves an index module under a directory containing a dot', async () => {

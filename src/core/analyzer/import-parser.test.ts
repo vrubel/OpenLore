@@ -3,13 +3,15 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   ImportExportParser,
   parseFile,
   parseFiles,
+  parseJSExports,
+  parseJSImports,
   resolveImport,
 } from './import-parser.js';
 
@@ -292,6 +294,7 @@ describe('ImportExportParser', () => {
       expect(analysis.imports).toHaveLength(1);
       expect(analysis.imports[0].importedNames).toContain('bar');
       expect(analysis.imports[0].importedNames).toContain('qux');
+      expect(analysis.imports[0].importedSourceNames).toEqual(['foo', 'baz']);
     });
 
     it('should parse mixed import (default + named)', async () => {
@@ -719,6 +722,16 @@ describe('ImportExportParser', () => {
       expect(analysis.imports[0].importedNames).toEqual(['path', 'getcwd', 'chdir']);
     });
 
+    it('should retain exact source identities for aliased from imports', async () => {
+      const filePath = await createFile(tempDir, 'test.py', 'from service import original as local_name\n');
+      const analysis = await parser.parseFile(filePath);
+
+      expect(analysis.imports[0]).toMatchObject({
+        importedNames: ['local_name'],
+        importedSourceNames: ['original'],
+      });
+    });
+
     it('should parse from import star', async () => {
       const filePath = await createFile(tempDir, 'test.py', PYTHON_FIXTURES.fromImportStar);
       const analysis = await parser.parseFile(filePath);
@@ -752,6 +765,26 @@ describe('ImportExportParser', () => {
         source: '..models',
         isRelative: true,
       });
+    });
+
+    it('should parse function-level (indented, deferred) imports', async () => {
+      // Imports inside a function body — common in Python to break import cycles or
+      // lazy-load — must be captured, not just module-top-level ones.
+      const src = [
+        'import os',
+        '',
+        'def run():',
+        '    from .compare import compare',
+        '    import numpy as np',
+        '    return compare(np)',
+      ].join('\n');
+      const filePath = await createFile(tempDir, 'deferred.py', src);
+      const analysis = await parser.parseFile(filePath);
+      const sources = analysis.imports.map(i => i.source);
+      expect(sources).toContain('.compare'); // indented relative import captured
+      expect(sources).toContain('numpy'); // indented package import captured
+      const rel = analysis.imports.find(i => i.source === '.compare');
+      expect(rel).toMatchObject({ isRelative: true, importedNames: ['compare'] });
     });
   });
 
@@ -887,7 +920,7 @@ describe('ImportExportParser', () => {
     });
 
     it('should handle unsupported file types', async () => {
-      const filePath = await createFile(tempDir, 'test.go', 'package main');
+      const filePath = await createFile(tempDir, 'test.rb', 'puts 1');
       const analysis = await parser.parseFile(filePath);
 
       expect(analysis.parseErrors).toHaveLength(1);
@@ -1048,6 +1081,27 @@ export function test() {}
       });
 
       expect(result).toBe(utilsPath);
+    });
+
+    it('should resolve oversized files without reading their contents', async () => {
+      const largePath = await createFile(tempDir, 'large.ts', 'x'.repeat(4 * 1024 * 1024 + 1));
+
+      const result = await resolveImport('./large', join(tempDir, 'app.ts'), {
+        baseDir: tempDir,
+      });
+
+      expect(result).toBe(largePath);
+    });
+
+    it('should not resolve directories as source files', async () => {
+      await mkdir(join(tempDir, 'module.ts'));
+
+      const result = await resolveImport('./module.ts', join(tempDir, 'app.ts'), {
+        baseDir: tempDir,
+        extensions: [],
+      });
+
+      expect(result).toBeNull();
     });
 
     it('should resolve index file in directory', async () => {
@@ -1315,9 +1369,9 @@ export function test() {}
       const filePath = await createFile(tempDir, 'test.ts', content);
       const analysis = await parser.parseFile(filePath);
 
-      // Note: our simple regex may or may not catch 'async function'
-      // This test documents the current behavior
-      expect(analysis.exports.length).toBeGreaterThanOrEqual(0);
+      expect(analysis.exports).toContainEqual(
+        expect.objectContaining({ name: 'fetchData', kind: 'function', isDefault: false }),
+      );
     });
 
     it('should handle arrow function exports', async () => {
@@ -1577,5 +1631,394 @@ export function test() {}
 
       expect(result).toBe(fooPath);
     });
+  });
+});
+
+// ============================================================================
+// EXPORT-PARSER FIDELITY (change: fix-export-parser-fidelity)
+// ============================================================================
+
+describe('parseJSExports — a statement that ends inside its own initializer', () => {
+  const names = (src: string): string[] =>
+    parseJSExports(src).filter(e => e.kind === 'variable').map(e => e.name).sort();
+
+  // The statement's end was read at any depth, so a `;` inside an arrow's block body and a
+  // newline inside a multi-line object both ended the scan early and dropped every later
+  // declarator — and a declarator this scan misses is an export whose later removal reads as a
+  // BREAKING change nobody can trace to a name.
+  it('reads a later declarator past a multi-line or semicolon-bearing initializer', () => {
+    expect(names('export const cfg = {\n  x: 1,\n}, other = 2;\n')).toEqual(['cfg', 'other']);
+    expect(names('export const f = (a) => { go(); }, g = (b) => b;\n')).toEqual(['f', 'g']);
+    expect(names('export const f = (a) => {\n  return a;\n}, g = 2;\n')).toEqual(['f', 'g']);
+    // Comma-first style puts the comma on the next line.
+    expect(names('export const a = 1\n  , b = 2;\n')).toEqual(['a', 'b']);
+  });
+
+  it('still stops at the statement, and still reads no declarator out of a literal', () => {
+    expect(names('export const a = 1\nconst b = 2, c = 3\n')).toEqual(['a']);
+    expect(names("export const msg = 'hello, world';\n")).toEqual(['msg']);
+    expect(names('export const m = new Map<string, number>(), n = 2;\n')).toEqual(['m', 'n']);
+  });
+});
+
+describe('parseJSExports — an ambient declaration', () => {
+  // `export declare` is the whole surface of a `.d.ts`. None of the per-keyword patterns allowed
+  // `declare` between `export` and the keyword, so such a file read as having NO exports — and
+  // the public-surface face gates membership on this set, so a break on any of those names was
+  // reported nowhere at all.
+  it('reads every name an export declare statement declares', () => {
+    const src = [
+      'export declare const a = 1, b = 2;',
+      'export declare function f(x: number): void;',
+      'export declare class C {}',
+      'export declare abstract class D {}',
+      'export declare type T = string;',
+      'export declare interface I { x: number }',
+    ].join('\n');
+    expect(parseJSExports(src).map(e => e.name).sort())
+      .toEqual(['C', 'D', 'I', 'T', 'a', 'b', 'f']);
+  });
+});
+
+describe('parseJSExports — every declarator of one statement', () => {
+  const names = (src: string): string[] => parseJSExports(src).map(e => e.name);
+
+  it('reads each name a const/let/var statement declares, not only the first', () => {
+    // The public-surface face gates membership on this set, so a removed parameter on `g` — or
+    // `g` deleted outright — was reported nowhere at all.
+    expect(names('export const f = (a: number) => a, g = (b: string, c: string) => b + c;\n'))
+      .toEqual(['f', 'g']);
+    expect(names('export const a = 1, b = 2, c = 3;\n')).toEqual(['a', 'b', 'c']);
+    expect(names('export let x, y;\n')).toEqual(['x', 'y']);
+  });
+
+  it('reads no declarator out of a comma inside an initializer', () => {
+    expect(names('export const o = { a: 1, b: 2 };\n')).toEqual(['o']);
+    expect(names('export const arr = [1, 2, 3];\n')).toEqual(['arr']);
+    expect(names('export const k = f(1, 2);\n')).toEqual(['k']);
+    expect(names('export const m = new Map<string, number>(), n = 2;\n')).toEqual(['m', 'n']);
+    expect(names('export const t: Record<string, number> = {}, u = 1;\n')).toEqual(['t', 'u']);
+  });
+
+  it('stops at the statement, so a later unexported declaration is not an export', () => {
+    expect(names('export const only = 1;\nconst internal = 2, alsoInternal = 3;\n')).toEqual(['only']);
+    // Semicolon-free style: the scan ran into the NEXT statement and took its declarators, so an
+    // internal `c` became an exported symbol — and a reformat that split the line then read as
+    // `export-removed`, a false breaking verdict.
+    expect(names('export const a = 1\nconst b = 2, c = 3\n')).toEqual(['a']);
+    expect(names('export const a = 1, b = 2\nconst c = 3, d = 4\n')).toEqual(['a', 'b']);
+    // A declarator list may still wrap, when the line ends on the comma.
+    expect(names('export const a = 1,\n  b = 2;\n')).toEqual(['a', 'b']);
+  });
+
+  it('reads no declarator out of a comma inside a literal', () => {
+    // `cleanContent` blanks comments only, so a comma inside a string, template or regex was
+    // still there: `export const msg = 'hello, world'` declared an export named `world`.
+    expect(names("export const msg = 'hello, world';\n")).toEqual(['msg']);
+    expect(names('export const t = `a, b`;\n')).toEqual(['t']);
+    expect(names("export const sep = ', boom'\n")).toEqual(['sep']);
+    expect(names('export const re = /a,b/, s = 1;\n')).toEqual(['re', 's']);
+  });
+
+  it('is not silenced by a comparison, and takes no type argument for a name', () => {
+    // Counting `<`/`>` as depth let one comparison skip every later declarator — so a deleted
+    // export was reported nowhere. Not counting them needs the declarator test below.
+    expect(names('export const a = x < y, b = 2;\n')).toEqual(['a', 'b']);
+    expect(names('export const gt = x > 1, lt = x < 1, done = true;\n')).toEqual(['gt', 'lt', 'done']);
+    expect(names('export const m = new Map<string, number>(), n = 2;\n')).toEqual(['m', 'n']);
+    expect(names('export const t: Record<string, number> = {}, u = 1;\n')).toEqual(['t', 'u']);
+  });
+});
+
+describe('parseJSExports — modifier-prefixed exports', () => {
+  const namesOf = (src: string) => parseJSExports(src).map((e) => e.name);
+
+  it('recognizes export async function', () => {
+    expect(parseJSExports(`export async function fetchData() {}`)).toContainEqual(
+      expect.objectContaining({ name: 'fetchData', kind: 'function', isDefault: false }),
+    );
+  });
+
+  it('recognizes a generator export function* gen', () => {
+    expect(parseJSExports(`export function* gen() {}`)).toContainEqual(
+      expect.objectContaining({ name: 'gen', kind: 'function' }),
+    );
+  });
+
+  it('recognizes an async generator export async function* agen', () => {
+    expect(parseJSExports(`export async function* agen() {}`)).toContainEqual(
+      expect.objectContaining({ name: 'agen', kind: 'function' }),
+    );
+  });
+
+  it('recognizes export abstract class', () => {
+    expect(parseJSExports(`export abstract class Base {}`)).toContainEqual(
+      expect.objectContaining({ name: 'Base', kind: 'class' }),
+    );
+  });
+
+  it('captures the real name (not "async") for export default async function foo', () => {
+    const exps = parseJSExports(`export default async function foo() {}`);
+    const def = exps.find((e) => e.isDefault);
+    expect(def).toMatchObject({ name: 'foo', kind: 'function', isDefault: true });
+    expect(namesOf(`export default async function foo() {}`)).not.toContain('async');
+  });
+
+  it('captures the real name of a const-enum (export const enum X)', () => {
+    const exps = parseJSExports(`export const enum Color { Red, Green }`);
+    expect(exps).toContainEqual(expect.objectContaining({ name: 'Color', kind: 'enum' }));
+    // The bare `enum` glitch and a spurious `variable` export must not appear.
+    expect(exps.some((e) => e.name === 'enum')).toBe(false);
+    expect(exps.some((e) => e.kind === 'variable')).toBe(false);
+  });
+
+  it('still recognizes a plain export enum X', () => {
+    expect(parseJSExports(`export enum Size { S, M, L }`)).toContainEqual(
+      expect.objectContaining({ name: 'Size', kind: 'enum' }),
+    );
+  });
+
+  it('does not regress plain function/class/variable exports', () => {
+    const src = `export function plain() {}\nexport class C {}\nexport const x = 1;`;
+    const exps = parseJSExports(src);
+    expect(exps).toContainEqual(expect.objectContaining({ name: 'plain', kind: 'function' }));
+    expect(exps).toContainEqual(expect.objectContaining({ name: 'C', kind: 'class' }));
+    expect(exps).toContainEqual(expect.objectContaining({ name: 'x', kind: 'variable' }));
+  });
+
+  it('still treats a variable merely prefixed with "enum" as a variable', () => {
+    expect(parseJSExports(`export const enumValue = 3;`)).toContainEqual(
+      expect.objectContaining({ name: 'enumValue', kind: 'variable' }),
+    );
+  });
+});
+
+describe('import/export line numbers match the original source', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await createTempDir();
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('records the TRUE line for a JS import/export below a 12-line block-comment header', async () => {
+    const src = [
+      '/**', // 1
+      ' * line 2', // 2
+      ' * line 3', // 3
+      ' * line 4', // 4
+      ' * line 5', // 5
+      ' * line 6', // 6
+      ' * line 7', // 7
+      ' * line 8', // 8
+      ' * line 9', // 9
+      ' * line 10', // 10
+      ' * line 11', // 11
+      ' */', // 12
+      '', // 13
+      "import { thing } from './thing';", // 14
+      'export async function run() {}', // 15
+    ].join('\n');
+    const filePath = await createFile(tempDir, 'header.ts', src);
+    const analysis = await parseFile(filePath);
+
+    expect(analysis.imports.find((i) => i.source === './thing')?.line).toBe(14);
+    expect(analysis.exports.find((e) => e.name === 'run')?.line).toBe(15);
+  });
+
+  it('records the TRUE line for a TS export below a block-comment header', async () => {
+    const src = [
+      '/* a', // 1
+      '   b */', // 2
+      '', // 3
+      'export interface Widget { id: string }', // 4
+    ].join('\n');
+    const filePath = await createFile(tempDir, 'iface.ts', src);
+    const analysis = await parseFile(filePath);
+    expect(analysis.exports.find((e) => e.name === 'Widget')?.line).toBe(4);
+  });
+
+  it('records the TRUE line for a Java import/export below a block-comment header', async () => {
+    const src = [
+      '/*', // 1
+      ' * header a', // 2
+      ' * header b', // 3
+      ' */', // 4
+      'package com.foo;', // 5
+      '', // 6
+      'import com.bar.Baz;', // 7
+      '', // 8
+      'public class Foo {}', // 9
+    ].join('\n');
+    const filePath = await createFile(tempDir, 'Foo.java', src);
+    const analysis = await parseFile(filePath);
+    expect(analysis.imports.find((i) => i.source === 'com.bar.Baz')?.line).toBe(7);
+    expect(analysis.exports.find((e) => e.name === 'Foo')?.line).toBe(9);
+  });
+
+  it('records the TRUE line for a Python import below a comment header', async () => {
+    const src = [
+      '# header line 1', // 1
+      '# header line 2', // 2
+      '', // 3
+      'from foo import bar', // 4
+    ].join('\n');
+    const filePath = await createFile(tempDir, 'a.py', src);
+    const analysis = await parseFile(filePath);
+    expect(analysis.imports.find((i) => i.source === 'foo')?.line).toBe(4);
+  });
+
+  it('attributes a multi-line Python import to its first (from) line and preserves lines below', async () => {
+    const src = [
+      'from foo import bar', // 1
+      '', // 2
+      'from baz import (', // 3
+      '    a,', // 4
+      '    b,', // 5
+      ')', // 6
+      '', // 7
+      'import os', // 8
+    ].join('\n');
+    const filePath = await createFile(tempDir, 'multi.py', src);
+    const analysis = await parseFile(filePath);
+
+    expect(analysis.imports.find((i) => i.source === 'foo')?.line).toBe(1);
+    const baz = analysis.imports.find((i) => i.source === 'baz');
+    expect(baz?.line).toBe(3);
+    expect(baz?.importedNames).toEqual(expect.arrayContaining(['a', 'b']));
+    // The collapse must not shift the line of the import below the multi-line block.
+    expect(analysis.imports.find((i) => i.source === 'os')?.line).toBe(8);
+  });
+
+  it('does not let a multi-line NON-import call perturb import line numbers below it', async () => {
+    const src = [
+      'from foo import bar', // 1
+      '', // 2
+      'result = some_call(', // 3
+      '    1,', // 4
+      '    2,', // 5
+      ')', // 6
+      '', // 7
+      'import os', // 8
+    ].join('\n');
+    const filePath = await createFile(tempDir, 'scope.py', src);
+    const analysis = await parseFile(filePath);
+
+    expect(analysis.imports.find((i) => i.source === 'foo')?.line).toBe(1);
+    expect(analysis.imports.find((i) => i.source === 'os')?.line).toBe(8);
+  });
+});
+
+describe('type-only export clauses (adversarial round 13)', () => {
+  it('reads `export type { X }` and its re-export form', () => {
+    // Requiring `export {` read a type-only re-export as no export at all, so a type moved
+    // behind a barrel looked removed from the public surface.
+    const local = parseJSExports('export type { Opts };\n');
+    expect(local.map((e) => [e.name, e.isType, e.isReExport])).toEqual([['Opts', true, false]]);
+    const re = parseJSExports("export type { Opts } from './b.js';\n");
+    expect(re.map((e) => [e.name, e.isType, e.isReExport, e.reExportSource])).toEqual([['Opts', true, true, './b.js']]);
+  });
+});
+
+describe('`$` is an identifier character (adversarial round 15)', () => {
+  it('reads an export whose name starts with `$`', () => {
+    // `\w` excludes `$`, so `export function $fetch` was read as NO export at all — and the
+    // public-surface reader, which gates on this set, called removing one "no change".
+    for (const [src, name] of [
+      ['export function $x(): void {}\n', '$x'],
+      ['export const $y = 1;\n', '$y'],
+      ['export class $Z {}\n', '$Z'],
+      ['export type $T = 1;\n', '$T'],
+      ['export interface $I {}\n', '$I'],
+      ['export enum $E { a }\n', '$E'],
+    ] as Array<[string, string]>) {
+      expect(parseJSExports(src).map((e) => e.name)).toEqual([name]);
+    }
+  });
+});
+
+describe('an identifier is unicode, in both parsers (issue #890)', () => {
+  // `\w` is `[A-Za-z0-9_]`. Every reader built on it was blind to a name spelled with a letter
+  // outside ASCII, in two shapes — and the second is worse than the first:
+  //
+  //   `export function ñoño` → NO export read, so the symbol never enters the compared public
+  //                            surface and removing or re-signing it reports `non-breaking`
+  //                            with a green `patch` bump while `tsc` rejects every consumer;
+  //   `export const café`    → an export read as `caf`, a TRUNCATED name that is not in the
+  //                            file at all, so the surface carries a symbol that does not exist.
+  //
+  // Both are false proven verdicts, the worst class under the north star.
+  it('reads every export form under a non-ASCII name', () => {
+    for (const [src, names] of [
+      ['export function ñoño(): void {}\nexport function plain(): void {}\n', ['ñoño', 'plain']],
+      ['export const café = 1;\nexport const plain = 2;\n', ['café', 'plain']],
+      ['export class Привет {}\n', ['Привет']],
+      ['export type Größe = string;\n', ['Größe']],
+      ['export interface 日本語 { a: string }\n', ['日本語']],
+      ['export enum Ünite { A }\n', ['Ünite']],
+      ['export default function ñoño(): void {}\n', ['ñoño']],
+      ['exports.ñoño = 1;\n', ['ñoño']],
+      ["export * as ñs from './a.js';\n", ['ñs']],
+      ['module.exports = ñoño;\n', ['ñoño']],
+      // A later declarator of one statement: the surface gates membership on this set, so a
+      // dropped declarator hid the symbol entirely.
+      ['export const a = 1, ñoño = 2, b = 3;\n', ['a', 'ñoño', 'b']],
+    ] as Array<[string, string[]]>) {
+      expect(parseJSExports(src).map((e) => e.name)).toEqual(names);
+    }
+  });
+
+  it('reads every import form under a non-ASCII name', () => {
+    for (const [src, names] of [
+      ["import ñoño from './a.js';\n", ['ñoño']],
+      ["import * as ñs from './a.js';\n", ['ñs']],
+      ["import type ñoño from './a.js';\n", ['ñoño']],
+      ["const ñoño = require('./a.js');\n", ['ñoño']],
+      ["import ñoño, { b } from './a.js';\n", ['ñoño', 'b']],
+      // `X as Y` keeps the LOCAL name, which is what a consumer reference resolves against.
+      ["import { ñoño as p } from './a.js';\n", ['p']],
+    ] as Array<[string, string[]]>) {
+      expect(parseJSImports(src).flatMap((i) => i.importedNames)).toEqual(names);
+    }
+  });
+
+  it('still requires a non-digit start, which `[\\w$]+` did not', () => {
+    // `[\w$]+` accepted a leading digit, so `export const 1bad` read as an export named `1bad`.
+    expect(parseJSExports('export const 1bad = 1;\nexport const ok = 2;\n').map((e) => e.name))
+      .toEqual(['ok']);
+    expect(parseJSImports("const 1bad = require('./a.js');\n")).toEqual([]);
+  });
+
+  it('keeps the name class identical to the downstream declaration readers', async () => {
+    // A name this parser admits but `public-surface.ts`'s declaration reader cannot see would be
+    // a new gap of the same kind, so the two classes must not drift apart.
+    //
+    // Comments are stripped first: both files DISCUSS these classes in prose, and an assertion
+    // that a class appears "somewhere in the file" is satisfied by the comment that explains it,
+    // which makes the guard vacuous.
+    const codeOf = async (url: URL): Promise<string> => (await readFile(url, 'utf-8'))
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/^[^\n]*\/\/.*$/gm, (line) => (/^\s*\/\//.test(line) ? ' ' : line));
+    const parser = await codeOf(new URL('./import-parser.ts', import.meta.url));
+    const surface = await codeOf(new URL('../services/mcp-handlers/public-surface.ts', import.meta.url));
+    const CLASS = String.raw`[\p{L}_$][\p{L}\p{N}_$]*`;
+    // The parser declares it once, as the constant every reader in the file is built from.
+    expect(parser).toContain('const JS_IDENT = String.raw`' + CLASS + '`;');
+    // The declaration readers downstream use the same class in their own patterns.
+    expect(surface).toContain(CLASS);
+    // No JS/TS export or import reader may still be built on an ASCII class. Scoped to the
+    // JS/TS section: the Java and Kotlin readers further down have their own identifier rules and
+    // are not what this change is about.
+    const jsStart = parser.indexOf('export function parseJSImports');
+    const jsEnd = parser.indexOf('const PYTHON_BUILTINS');
+    expect(jsStart, 'the JS/TS section was not located').toBeGreaterThan(0);
+    expect(jsEnd).toBeGreaterThan(jsStart);
+    const jsSection = parser.slice(jsStart, jsEnd);
+    for (const dead of ['[\\w$]+)', '[$A-Z_a-z][$\\w]*', '[A-Za-z_$][\\w$]*', '(\\w+)']) {
+      expect(jsSection.includes(dead), `an ASCII identifier class survives: ${dead}`).toBe(false);
+    }
   });
 });

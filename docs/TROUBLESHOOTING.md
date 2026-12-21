@@ -2,6 +2,10 @@
 
 Common issues and solutions when using openlore.
 
+> **Start here:** run `openlore doctor`. It checks your Node version, git repo, config,
+> index freshness, MCP wiring, and LLM/embedding setup,
+> and prints the exact command to fix anything that is missing.
+
 ## Installation Issues
 
 ### CLI Not Found
@@ -189,6 +193,9 @@ Focus on core business domains only. Ignore utilities, helpers, and infrastructu
 
 ### OpenSpec Validation Fails
 
+This section applies only when you keep OpenSpec-format specs. OpenLore needs no `openspec/` folder
+and no `openspec` CLI; see [spec sources](./spec-sources.md).
+
 **Problem**: `openspec validate --all` reports errors
 
 **Common Issues**:
@@ -263,6 +270,34 @@ Focus on core business domains only. Ignore utilities, helpers, and infrastructu
 2. Reduce scope per run
 3. Use the agents.md approach which can work incrementally
 
+### Watch Mode Reports a Stale Region
+
+**Problem**: A watcher debug line reports files as stale, or a recalled anchor has
+`staleRegion: true`.
+
+**Cause**: One edit affected more reverse dependencies than the incremental closure budget can
+recompute without stalling the watcher. OpenLore recomputes the most structurally significant
+files first and explicitly marks every deferred file stale. The reported hub/chokepoint counts
+and top symbol describe the affected region; they do not make a low-significance stale result
+authoritative.
+
+**Solution**: Let the scheduled background rebuild converge. If it cannot run, execute:
+
+```bash
+openlore analyze --reanalyze
+```
+
+The ordering uses fan-in/fan-out from the graph being updated, so it is a best-effort priority
+signal and may temporarily be a lower bound after recent edits. Files with no usable signal fall
+back to stable path order. Test callers receive a bounded budget slot so test-to-production
+reachability is not systematically deferred.
+
+If a closure phase has only one remaining budget slot, it cannot reserve work for both production
+and test callers. This can happen with an explicitly small `closureBudget`, or when direct callers
+consume most of the default budget before Class-P rebind candidates are discovered. OpenLore keeps
+the highest-significance production caller, and the debug summary discloses that test reachability
+was deferred.
+
 ## Drift Detection Issues
 
 ### No Base Branch Detected
@@ -304,6 +339,7 @@ This sends each diff to the LLM for semantic analysis, classifying changes as re
 1. Changes are on the same branch as the base ref
 2. The changed files don't map to any spec domain
 3. The spec was updated alongside the code
+4. The repository has no OpenSpec corpus: the output says `spec drift not assessed: no spec source found (…)`, or `spec drift not assessed: source has no code anchors (…)` when it has Spec Kit, BMAD, ADR or Markdown requirement files. This is a normal state; see [spec sources](./spec-sources.md)
 
 **Debug**: Run with `--verbose` to see what's being analyzed:
 ```bash
@@ -345,7 +381,6 @@ DEBUG=1 openlore generate
 
 1. **Check the docs**:
    - [Philosophy](./PHILOSOPHY.md) — Understanding the approach
-   - [OpenSpec Format](./OPENSPEC-FORMAT.md) — Format reference
    - [Architecture](./ARCHITECTURE.md) — Internal design
    - [OpenSpec Integration](./OPENSPEC-INTEGRATION.md) — Ecosystem integration
 

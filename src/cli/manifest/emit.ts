@@ -9,14 +9,16 @@
  * arrays are sorted, so re-emitting on the same graph + commit is byte-stable.
  */
 
-import { execFileSync } from 'node:child_process';
+import { isModuleCaller } from '../../core/analyzer/call-graph-types.js';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { writeOutputFileConfined } from '../../utils/confined-output.js';
+import { ANALYSIS_ARTIFACT_MAX_BYTES, readArtifactBounded } from '../../utils/bounded-artifact-read.js';
 import { createRequire } from 'node:module';
 import { logger } from '../../utils/logger.js';
 import { readCachedContext } from '../../core/services/mcp-handlers/utils.js';
 import { dependencyFilePath } from '../../core/analyzer/dependency-graph-io.js';
+import { configuredSpecRoot } from '../../core/services/mcp-handlers/spec-paths.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
@@ -24,6 +26,7 @@ import {
   ARTIFACT_ROUTE_INVENTORY,
 } from '../../constants.js';
 import type { FunctionNode, SerializedCallGraph } from '../../core/analyzer/call-graph.js';
+import { execFileGitSync } from '../../utils/git-exec.js';
 import { derivePublicSymbols, type ExportEntry, type PublicSymbol } from './detect/public-symbols.js';
 import { deriveHttpRoutes, type ManifestRoute, type RouteInventoryEntry } from './detect/http-routes.js';
 import {
@@ -45,6 +48,7 @@ export interface ManifestEmitOptions {
   projectRoot?: string;
   includePrivate?: boolean;
   maxSymbols?: number;
+  dryRun?: boolean;
 }
 
 export interface Manifest {
@@ -72,7 +76,7 @@ export interface Manifest {
 
 function git(cwd: string, args: string[]): string | null {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+    return execFileGitSync('git', args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
   } catch {
     return null;
   }
@@ -106,12 +110,17 @@ interface DependencyGraphNode {
 }
 
 /** repo-relative file path → its top-level exports (from dependency-graph.json). */
-function loadExportsByFile(analysisDir: string): Map<string, ExportEntry[]> {
+async function loadExportsByFile(analysisDir: string): Promise<Map<string, ExportEntry[]>> {
   const map = new Map<string, ExportEntry[]>();
   const file = join(analysisDir, ARTIFACT_DEPENDENCY_GRAPH);
   if (!existsSync(file)) return map;
   try {
-    const data = JSON.parse(readFileSync(file, 'utf-8')) as { nodes?: DependencyGraphNode[] };
+    // The bounded reader, not `readFileSync`: these artifacts are repository-controlled, and a
+    // committed FIFO at this path blocks inside `open()` on a libuv worker forever (a hang
+    // `process.exit` cannot interrupt). It also refuses a symlink and an oversized file.
+    const raw = await readArtifactBounded(file, ANALYSIS_ARTIFACT_MAX_BYTES);
+    if (!raw) return map;
+    const data = JSON.parse(raw.text) as { nodes?: DependencyGraphNode[] };
     for (const node of data.nodes ?? []) {
       const path = dependencyFilePath(node);
       if (path && Array.isArray(node.exports)) map.set(path, node.exports);
@@ -122,21 +131,23 @@ function loadExportsByFile(analysisDir: string): Map<string, ExportEntry[]> {
   return map;
 }
 
-function loadRoutes(analysisDir: string): RouteInventoryEntry[] {
+async function loadRoutes(analysisDir: string): Promise<RouteInventoryEntry[]> {
   const file = join(analysisDir, ARTIFACT_ROUTE_INVENTORY);
   if (!existsSync(file)) return [];
   try {
-    const data = JSON.parse(readFileSync(file, 'utf-8')) as { routes?: RouteInventoryEntry[] };
+    const raw = await readArtifactBounded(file, ANALYSIS_ARTIFACT_MAX_BYTES);
+    if (!raw) return [];
+    const data = JSON.parse(raw.text) as { routes?: RouteInventoryEntry[] };
     return data.routes ?? [];
   } catch {
     return [];
   }
 }
 
-function countSpecs(projectRoot: string): number {
+function countSpecs(specRoot: string): number {
   try {
-    // glob is already a dependency; use sync matching against openspec/specs.
-    const specsDir = join(projectRoot, 'openspec', 'specs');
+    // glob is already a dependency; use sync matching against <spec root>/specs.
+    const specsDir = join(specRoot, 'specs');
     if (!existsSync(specsDir)) return 0;
     const { globSync } = require('glob') as typeof import('glob');
     return globSync('*/spec.md', { cwd: specsDir }).length;
@@ -193,7 +204,7 @@ function toolVersion(): string {
 // ── stats / languages ────────────────────────────────────────────────────────
 
 function computeStats(graph: SerializedCallGraph): Manifest['stats'] {
-  const real = graph.nodes.filter(n => !n.isExternal);
+  const real = graph.nodes.filter(n => !n.isExternal && !isModuleCaller(n));
   const files = new Set(real.map(n => n.filePath));
   const clusters = new Set(real.map(n => n.communityId).filter((c): c is string => !!c));
   const mccabe = real.map(n => n.cyclomaticComplexity).filter((c): c is number => typeof c === 'number');
@@ -210,7 +221,7 @@ function computeStats(graph: SerializedCallGraph): Manifest['stats'] {
 function computeLanguages(nodes: FunctionNode[]): Manifest['languages'] {
   const byLang = new Map<string, { files: Set<string>; functions: number }>();
   for (const n of nodes) {
-    if (n.isExternal) continue;
+    if (n.isExternal || isModuleCaller(n)) continue;
     const lang = n.language.toLowerCase();
     let entry = byLang.get(lang);
     if (!entry) { entry = { files: new Set(), functions: 0 }; byLang.set(lang, entry); }
@@ -325,10 +336,10 @@ export async function runManifestEmit(opts: ManifestEmitOptions): Promise<number
     {
       projectRoot,
       graph,
-      exportsByFile: loadExportsByFile(analysisDir),
-      routes: loadRoutes(analysisDir),
+      exportsByFile: await loadExportsByFile(analysisDir),
+      routes: await loadRoutes(analysisDir),
       pkg: readPackageJson(projectRoot),
-      specCount: countSpecs(projectRoot),
+      specCount: countSpecs((await configuredSpecRoot(projectRoot, { readOnly: true })).absolute),
       git: {
         remote: git(projectRoot, ['config', '--get', 'remote.origin.url']),
         commit: git(projectRoot, ['rev-parse', '--short', 'HEAD']),
@@ -342,11 +353,19 @@ export async function runManifestEmit(opts: ManifestEmitOptions): Promise<number
   );
 
   const outPath = resolve(opts.out ?? join(projectRoot, '.well-known', 'openlore.json'));
-  await mkdir(dirname(outPath), { recursive: true });
   const bytes = serializeManifest(manifest);
-  await writeFile(outPath, bytes);
 
-  logger.success(`Wrote ${outPath} (${Buffer.byteLength(bytes)} bytes)`);
+  if (opts.dryRun) {
+    // Preview only: never touch the working tree (manifest emit writes into the
+    // repo, so a dry run lets a user see the destination and size first).
+    logger.success(`Dry run — would write ${outPath} (${Buffer.byteLength(bytes)} bytes); nothing written`);
+  } else {
+    // Confined atomic publish, like every other file OpenLore writes into a repository: a committed
+    // link at `.well-known` or at the file must not redirect the write, and a reader must never see
+    // a half-written manifest. An explicit `--out` outside the project still works.
+    await writeOutputFileConfined(projectRoot, outPath, bytes);
+    logger.success(`Wrote ${outPath} (${Buffer.byteLength(bytes)} bytes)`);
+  }
   logger.info('public symbols', manifest.exports.public_symbols.length + (manifest.exports.truncated ? ' (truncated)' : ''));
   logger.info('http routes', manifest.exports.http_routes.length);
   logger.info('external packages', manifest.imports.external_packages.length);

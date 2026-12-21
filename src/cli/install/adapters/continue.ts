@@ -9,32 +9,45 @@
  * gated behind a follow-up TODO.
  */
 
-import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { mergeEntries, readMeta, removeManaged, isHandEdited } from '../json-managed.js';
 import { previewCreate, previewDiff } from '../diff.js';
 import type { Adapter, ApplyContext, ApplyResult, PlannedChange } from './types.js';
+import { formatPlatformCommand, resolveOpenloreCommand, windowsCommandHazard } from '../../../utils/platform-command.js';
+import { confinedAtomicWriteFile, confinedUnlink, safeJoin } from '../../../utils/path-confinement.js';
 
 const CONFIG_PATH = '.continue/config.json';
 
-const SLASH_COMMAND = {
-  name: 'orient',
-  description: 'Call openlore orient() for the current task context',
-  run: 'npx --yes openlore orient --json',
-};
+/**
+ * The argv the `/orient` slash command runs — ONE definition, because the hazard check below
+ * and the emitter here must ask about the same command. Two copies is how the Windows and
+ * POSIX quoting rules drifted apart in the first place (change: harden-windows-hook-quoting).
+ */
+const ORIENT_ARGS = ['orient', '--json'] as const;
+
+function slashCommand(
+  platform: NodeJS.Platform,
+  runtime: ApplyContext['platformCommandRuntime'],
+): Record<string, string> {
+  return {
+    name: 'orient',
+    description: 'Call openlore orient() for the current task context',
+    run: formatPlatformCommand(resolveOpenloreCommand(ORIENT_ARGS, platform, runtime), platform),
+  };
+}
 
 export const continueAdapter: Adapter = {
   name: 'continue',
   async isConnected(root: string): Promise<boolean> {
     try {
-      const parsed = JSON.parse(await readFile(join(root, CONFIG_PATH), 'utf8')) as Record<string, unknown>;
+      const parsed = JSON.parse(await readFile(safeJoin(root, CONFIG_PATH), 'utf8')) as Record<string, unknown>;
       return readMeta(parsed) !== null;
     } catch {
       return false;
     }
   },
   async apply(ctx: ApplyContext): Promise<ApplyResult> {
-    const configPath = join(ctx.root, CONFIG_PATH);
+    const configPath = safeJoin(ctx.root, CONFIG_PATH);
     let had = true;
     let existing: Record<string, unknown>;
     try {
@@ -59,12 +72,39 @@ export const continueAdapter: Adapter = {
       };
     }
 
+    // A host whose paths cannot be quoted for a shell has no writable `/orient` command, and
+    // the slash command is all this adapter contributes — so it writes nothing and says why,
+    // rather than letting `formatPlatformCommand` throw out of a project-scope adapter, which
+    // `runInstall` rethrows.
+    //
+    // NOT a conflict, for the same reason as in the claude-code adapter: an unquotable path is
+    // a property of the host, not a clash with the user's file. Conflict semantics fail the
+    // whole run, and Continue being unwirable must not undo a Claude Code install that
+    // succeeded in the same pass (change: harden-windows-hook-quoting).
+    const hazard = ctx.platform === 'win32'
+      ? windowsCommandHazard(resolveOpenloreCommand(ORIENT_ARGS, ctx.platform, ctx.platformCommandRuntime))
+      : null;
+    if (hazard) {
+      return {
+        changes: [{
+          path: configPath,
+          kind: 'noop',
+          summary: `${CONFIG_PATH}: /orient not wired — the command path (${hazard.part}) contains ${hazard.reason}`,
+        }],
+        warnings: [
+          `The Continue /orient command was NOT wired, because the command path (${hazard.part}) `
+          + `contains ${hazard.reason}. Reinstall openlore from a path without that character.`,
+        ],
+        conflict: false,
+      };
+    }
+
     // Preserve any non-OpenLore slashCommands already present.
     const existingSlash = Array.isArray(existing.slashCommands) ? existing.slashCommands : [];
     const otherSlash = (existingSlash as Array<Record<string, unknown>>).filter(
       (c) => c?.name !== 'orient'
     );
-    const nextSlash = [...otherSlash, SLASH_COMMAND];
+    const nextSlash = [...otherSlash, slashCommand(ctx.platform, ctx.platformCommandRuntime)];
 
     const { next, action } = mergeEntries(existing, [
       { path: 'slashCommands', value: nextSlash },
@@ -93,15 +133,14 @@ export const continueAdapter: Adapter = {
     ];
 
     if (!ctx.dryRun && (action !== 'noop' || !had)) {
-      await mkdir(dirname(configPath), { recursive: true });
-      await writeFile(configPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+      await confinedAtomicWriteFile(ctx.root, configPath, JSON.stringify(next, null, 2) + '\n', { preserveMode: true });
     }
 
     return { changes: [change], warnings, conflict: false };
   },
 
   async uninstall(ctx: ApplyContext): Promise<ApplyResult> {
-    const configPath = join(ctx.root, CONFIG_PATH);
+    const configPath = safeJoin(ctx.root, CONFIG_PATH);
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(await readFile(configPath, 'utf8'));
@@ -122,14 +161,14 @@ export const continueAdapter: Adapter = {
     }
     const isEmpty = Object.keys(next).length === 0;
     if (isEmpty) {
-      if (!ctx.dryRun) await unlink(configPath);
+      if (!ctx.dryRun) await confinedUnlink(ctx.root, configPath);
       return {
         changes: [{ path: configPath, kind: 'delete', summary: `remove ${CONFIG_PATH} (was OpenLore-only)` }],
         warnings: [],
         conflict: false,
       };
     }
-    if (!ctx.dryRun) await writeFile(configPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+    if (!ctx.dryRun) await confinedAtomicWriteFile(ctx.root, configPath, JSON.stringify(next, null, 2) + '\n', { preserveMode: true });
     return {
       changes: [{ path: configPath, kind: 'update', summary: `strip OpenLore entries from ${CONFIG_PATH}` }],
       warnings: [],

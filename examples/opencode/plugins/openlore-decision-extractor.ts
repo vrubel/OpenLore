@@ -19,7 +19,7 @@
  */
 
 import { execSync } from 'child_process';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, lstatSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { createHash } from 'crypto';
 import type { Plugin } from '@opencode-ai/plugin';
@@ -30,6 +30,7 @@ import {
   HIGH_FILE_SCORE,
 } from './lib/openlore-decision-extractor-helpers.ts';
 import type { FileScore } from './lib/openlore-decision-extractor-helpers.ts';
+import { loadSpecDomains } from './lib/openlore-context-injector-helpers.ts';
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -79,17 +80,9 @@ function getActiveDecisions(): any[] {
   return parseJSON<any[]>(run('decisions --list --json')) ?? [];
 }
 
+// The OpenSpec domain names, or [] when the repository has no OpenSpec corpus (a normal state).
 function getSpecDomains(): string[] {
-  try {
-    return execSync('ls openspec/specs/', {
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-      .split('\n')
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
+  return loadSpecDomains().map((d) => d.name);
 }
 
 function isSource(filePath: string): boolean {
@@ -153,6 +146,10 @@ function buildPrompt(filePath: string, content: string, score: FileScore | null)
 function writeToPending(decision: any, sessionId: string, rootDir = process.cwd()): void {
   const dir = join(rootDir, '.openlore', 'decisions');
   const file = join(dir, 'pending.json');
+  // A repository can commit any of these as a symbolic link, which would redirect the write.
+  for (const path of [join(rootDir, '.openlore'), dir, file]) {
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return;
+  }
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
 
   const store = existsSync(file)

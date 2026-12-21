@@ -7,13 +7,14 @@
  * when killing the consolidation goes wrong: reading the process table can throw (EMFILE),
  * and the consolidation, already stopped with SIGSTOP by then, must still get SIGKILL.
  *
- * The consolidation is a stand-in found first by spawnConsolidateBackground (the target's
- * `node_modules/.bin/openlore`): it ignores SIGTERM, starts a child and waits. A witness
+ * The consolidation is a stand-in on the operator's PATH, outside the target repository.
+ * It ignores SIGTERM, starts a child and waits. A witness
  * process outside the tree must survive.
  *
  * POSIX only (the stand-in is a shell script). The failing process-table walk is Linux
  * only: there the walk reads /proc, elsewhere it runs `ps`.
  */
+import { getDefaultConfig } from '../../core/services/config-manager.js';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, rmSync, realpathSync } from 'node:fs';
@@ -73,6 +74,7 @@ const handles: HttpMcpHandle[] = [];
 
 afterEach(async () => {
   state.failProcWalk = false;
+  vi.unstubAllEnvs();
   while (handles.length) await handles.pop()!.close().catch(() => {});
   for (const p of pids) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } }
   for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
@@ -88,10 +90,11 @@ async function stage(): Promise<Stage> {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'ol-consolidate-close-')));
   dirs.push(base);
   const proj = join(base, 'proj');
-  const binDir = join(proj, 'node_modules', '.bin');
+  const binDir = join(base, 'bin');
+  vi.stubEnv('PATH', binDir + ':' + (process.env.PATH ?? ''));
   mkdirSync(join(proj, '.openlore'), { recursive: true });
   mkdirSync(binDir, { recursive: true });
-  writeFileSync(join(proj, '.openlore', 'config.json'), JSON.stringify({ version: '1.0.0', generation: { provider: 'qwen' } }));
+  writeFileSync(join(proj, '.openlore', 'config.json'), JSON.stringify({ ...getDefaultConfig('nodejs'), generation: { provider: 'qwen', domains: 'auto' } }));
   const mark = join(base, 'consolidation.pids');
   writeFileSync(join(binDir, 'openlore'), [
     '#!/bin/sh',

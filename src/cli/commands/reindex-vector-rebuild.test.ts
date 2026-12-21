@@ -16,6 +16,7 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EdgeStore } from '../../core/services/edge-store.js';
+import { computePortableFingerprint } from '../../core/services/mcp-handlers/utils.js';
 import { McpWatcher } from '../../core/services/mcp-watcher.js';
 import { VectorIndex, _resetVectorIndexCachesForTesting } from '../../core/analyzer/vector-index.js';
 import { openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
@@ -377,9 +378,11 @@ describe('reindex keeps keyword and semantic search in sync', () => {
     const graph = await new CallGraphBuilder().build(inputs);
     const signatures = inputs.map(f => extractSignatures(f.path, f.content));
     const svc = { modelName: 'embed-model', embed: async (texts: string[]) => texts.map(vector) } as EmbeddingService;
-    await VectorIndex.build(out, [...graph.nodes.values()], signatures, new Set(), new Set(),
-      semantic ? svc : null, new Map(Object.entries(files)));
-    await TextLineIndex.build(out, inputs.map(f => ({ filePath: f.path, content: f.content })));
+    const basis = await computePortableFingerprint(root);
+    await VectorIndex.build(out, [...graph.nodes.values()], signatures,
+      new Set(graph.hubFunctions.map(n => n.id)), new Set(graph.entryPoints.map(n => n.id)),
+      semantic ? svc : null, new Map(Object.entries(files)), false, basis, graph.edges);
+    await TextLineIndex.build(out, inputs.map(f => ({ filePath: f.path, content: f.content })), basis);
   }
 
   for (const semantic of [false, true]) {
@@ -420,8 +423,11 @@ describe('reindex keeps keyword and semantic search in sync', () => {
 
       git(['rm', '-q', 'a.ts', 'b.js', 'd.cjs']);
       await apply({ 'c.mjs': edited['c.mjs'] });
-      expect(await VectorIndex.search(analysisDir, 'addInvoice', null)).toHaveLength(0);
-      expect(await TextLineIndex.searchText(analysisDir, 'addInvoice')).toHaveLength(0);
+      // The 3.11 tokenizer can still match sendInvoice through the shared
+      // token "invoice". A warmed cache must never return the deleted file.
+      expect((await VectorIndex.search(analysisDir, 'addInvoice', null)).map(hit => hit.record.filePath))
+        .not.toContain('a.ts');
+      expect(await TextLineIndex.searchText(analysisDir, 'addInvoice', { filePath: 'a.ts' })).toHaveLength(0);
       // A rename deletes the last row before adding it back. The second
       // rename also puts the exact same bytes at a previously indexed path.
       git(['mv', 'c.mjs', 'moved.mjs']);

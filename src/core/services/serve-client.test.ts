@@ -9,12 +9,14 @@
  * discover-only paths against a daemon we start in-process.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
 import { serveCommand, startServe, type ServeHandle } from '../../cli/commands/serve.js';
-import { ensureServeDaemon, callServeTool, serveSpawnArgs } from './serve-client.js';
+import { ensureServeDaemon, callServeTool, isServePresetRejection, ServeHttpError, serveSpawnArgs } from './serve-client.js';
+import { incompatibleServeDescriptorIsLive } from '../../cli/commands/serve-descriptor.js';
 
 let handle: ServeHandle | undefined;
 let root = '';
@@ -34,7 +36,7 @@ async function bootDaemon(): Promise<void> {
 describe('serve-client', () => {
   it('spawn args are accepted by the serve command (no rejected flags)', () => {
     const args = serveSpawnArgs('/some/dir');
-    expect(args).toEqual(['serve', '--directory', '/some/dir']);
+    expect(args).toEqual(['serve', '--directory', '/some/dir', '--preset', 'full']);
     // Regression guard: the daemon must accept exactly these. `serve` exposes
     // `--no-watch`, not `--watch`; commander rejects unknown options, which would
     // silently kill the spawned daemon. Parse the flags (minus the leading
@@ -65,6 +67,37 @@ describe('serve-client', () => {
     }
   });
 
+  it('does not discover a legacy daemon without authenticated enforced health', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'openlore-client-legacy-'));
+    const legacy = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => legacy.listen(0, '127.0.0.1', resolve));
+    const address = legacy.address();
+    if (!address || typeof address === 'string') throw new Error('legacy server did not bind');
+    try {
+      await mkdir(join(dir, '.openlore'), { recursive: true });
+      await writeFile(join(dir, '.openlore', 'serve.json'), JSON.stringify({
+        port: address.port,
+        pid: process.pid,
+        host: '127.0.0.1',
+        startedAt: '',
+        version: 'legacy',
+      }));
+      expect(await ensureServeDaemon(dir, { spawn: false })).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => legacy.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not treat an unreachable legacy announcement as a live incompatible daemon', async () => {
+    const started = Date.now();
+    expect(await incompatibleServeDescriptorIsLive({ host: '127.0.0.1', port: 65534, pid: process.pid }, tmpdir())).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
   it('calls a tool and returns its body (handler error object on a bare root)', async () => {
     await bootDaemon();
     const ep = await ensureServeDaemon(root, { spawn: false });
@@ -78,9 +111,74 @@ describe('serve-client', () => {
     await expect(callServeTool(ep!, 'not_a_real_tool', {}, root)).rejects.toThrow();
   });
 
+  it('preserves the HTTP status when a narrow daemon rejects a registered tool', async () => {
+    await bootDaemon(); // substrate
+    const ep = await ensureServeDaemon(root, { spawn: false });
+    const error = await callServeTool(ep!, 'record_decision', {
+      title: 'hidden',
+      rationale: 'hidden',
+    }, root).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ServeHttpError);
+    expect((error as ServeHttpError).status).toBe(403);
+    expect(isServePresetRejection(error)).toBe(true);
+    expect(isServePresetRejection(new ServeHttpError(500, 'failed'))).toBe(false);
+    expect(isServePresetRejection(new ServeHttpError(403, 'origin rejected'))).toBe(false);
+
+    // The same endpoint is still healthy and serves an in-surface member.
+    const member = await callServeTool(ep!, 'orient', { task: 'x' }, root) as { error?: string };
+    expect(member.error).toMatch(/No analysis/i);
+  });
+
   it('throws when the daemon is unreachable (stale endpoint)', async () => {
     const ep = { baseUrl: 'http://127.0.0.1:1' }; // nothing listening
     await expect(callServeTool(ep, 'orient', { task: 'x' }, '/tmp')).rejects.toThrow();
+  });
+
+  it('treats a poisoned serve.json as absent and issues no fetch (SSRF guard)', async () => {
+    // A hostile repo ships a serve.json naming an attacker-controlled host. The
+    // shared validator rejects the non-loopback host, so the descriptor is
+    // treated as absent — no liveness probe is ever fetched at the poisoned
+    // endpoint (mcp-security: ServeDescriptorValidatedAtEveryReader).
+    const dir = await mkdtemp(join(tmpdir(), 'openlore-poison-'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      const { writeFile, mkdir } = await import('node:fs/promises');
+      await mkdir(join(dir, '.openlore'), { recursive: true });
+      await writeFile(
+        join(dir, '.openlore', 'serve.json'),
+        JSON.stringify({ port: 8080, pid: 99999, host: '169.254.169.254', token: 'x' }),
+        'utf-8',
+      );
+      // spawn:false → with the descriptor rejected as absent, ensureServeDaemon
+      // returns null without probing or spawning.
+      const ep = await ensureServeDaemon(dir, { spawn: false });
+      expect(ep).toBeNull();
+      expect(fetchSpy, 'no fetch may be issued for a poisoned descriptor').not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('treats a malformed-field serve.json (bad port/pid/token) as absent', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'openlore-malformed-'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      const { writeFile, mkdir } = await import('node:fs/promises');
+      await mkdir(join(dir, '.openlore'), { recursive: true });
+      // Loopback host, but an out-of-range port and a non-string token.
+      await writeFile(
+        join(dir, '.openlore', 'serve.json'),
+        JSON.stringify({ port: 70000, pid: -1, host: '127.0.0.1', token: 5 }),
+        'utf-8',
+      );
+      const ep = await ensureServeDaemon(dir, { spawn: false });
+      expect(ep).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('returns null for a stale serve.json pointing at a dead port (kill -9 simulation)', async () => {

@@ -11,16 +11,19 @@ import {
   DECISIONS_EXTRACTION_MAX_FILES,
   DECISIONS_DIFF_MAX_CHARS,
   DECISIONS_CONSOLIDATION_MAX_TOKENS,
+  OPENSPEC_DIR,
 } from '../../constants.js';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { getChangedFiles, getFileDiff, resolveBaseRef } from '../drift/git-diff.js';
-const execFileAsync = promisify(execFile);
+import { gitPathArgs } from '../../utils/git-args.js';
 import { matchFileToDomains, getSpecContent } from '../drift/spec-mapper.js';
 import type { LLMService } from '../services/llm-service.js';
 import type { PendingDecision, SpecMap, DecisionScope } from '../../types/index.js';
 import { makeDecisionId } from './store.js';
 import { parseJSON } from '../../utils/misc.js';
+import { createPromptBoundary } from '../../utils/prompt-boundary.js';
+import { logger } from '../../utils/logger.js';
+import { configuredSpecRoot, isUnderSpecRoot } from '../services/mcp-handlers/spec-paths.js';
+import { execFileGit as execFileAsync } from '../../utils/git-exec.js';
 
 const SYSTEM_PROMPT = `You are an architectural decision extractor for a software project.
 
@@ -59,7 +62,20 @@ interface ExtractedRaw {
   consequences: string;
   affectedFiles: string[];
   proposedRequirement: string | null;
-  scope?: string;
+  scope?: DecisionScope;
+}
+
+const EXTRACTOR_SCOPES = new Set<DecisionScope>(['local', 'component']);
+
+function isExtractedRaw(value: unknown): value is ExtractedRaw {
+  if (!value || typeof value !== 'object') return false;
+  const item = value as Record<string, unknown>;
+  return typeof item.title === 'string'
+    && typeof item.rationale === 'string'
+    && typeof item.consequences === 'string'
+    && Array.isArray(item.affectedFiles) && item.affectedFiles.every((file) => typeof file === 'string')
+    && (item.proposedRequirement === null || typeof item.proposedRequirement === 'string')
+    && (item.scope === undefined || EXTRACTOR_SCOPES.has(item.scope as DecisionScope));
 }
 
 export interface ExtractFromDiffOptions {
@@ -72,10 +88,10 @@ export interface ExtractFromDiffOptions {
   llm: LLMService;
 }
 
-function isRelevantStagedFile(filePath: string): boolean {
+function isRelevantStagedFile(filePath: string, specRoot: string): boolean {
   const ext = filePath.includes('.') ? filePath.slice(filePath.lastIndexOf('.')) : '';
   if (ext === '.md' || ext === '.txt' || ext === '.json' || ext === '.lock') return false;
-  if (filePath.startsWith('openspec/') || filePath.startsWith('.openlore/')) return false;
+  if (isUnderSpecRoot(filePath, specRoot) || filePath.startsWith(`${OPENSPEC_DIR}/`) || filePath.startsWith('.openlore/')) return false;
   if (filePath.includes('.test.') || filePath.includes('.spec.') || filePath.includes('/__tests__/')) return false;
   if (filePath.includes('/dist/') || filePath.includes('/node_modules/')) return false;
   return true;
@@ -83,7 +99,7 @@ function isRelevantStagedFile(filePath: string): boolean {
 
 async function getStagedFiles(rootPath: string): Promise<Array<{ path: string; status: string }>> {
   const { stdout } = await execFileAsync(
-    'git', ['diff', '--cached', '--name-status', '--diff-filter=ACDMR'],
+    'git', gitPathArgs('diff', '--cached', '--name-status', '--diff-filter=ACDMR'),
     { cwd: rootPath },
   );
   return stdout.trim().split('\n').filter(Boolean).map((line) => {
@@ -121,8 +137,10 @@ export async function extractFromDiff(options: ExtractFromDiffOptions): Promise<
     getDiff = (f) => getFileDiff(rootPath, f, baseRef, DECISIONS_DIFF_MAX_CHARS);
   }
 
+  // The spec corpus is not code a decision is mined from, wherever `openspecPath` puts it.
+  const specRoot = (await configuredSpecRoot(rootPath, { readOnly: true })).relative;
   const relevant = files
-    .filter((f) => isRelevantStagedFile(f.path))
+    .filter((f) => isRelevantStagedFile(f.path, specRoot))
     .slice(0, DECISIONS_EXTRACTION_MAX_FILES);
 
   if (relevant.length === 0) return [];
@@ -153,15 +171,40 @@ export async function extractFromDiff(options: ExtractFromDiffOptions): Promise<
       '',
       ...domainFiles.map((f, i) => `=== ${f.path} ===\n${diffs[i]}`),
     ].filter(Boolean).join('\n\n');
+    const boundary = createPromptBoundary();
 
     const response = await llm.complete({
-      systemPrompt: SYSTEM_PROMPT,
-      userPrompt: userContent,
+      systemPrompt: `${SYSTEM_PROMPT}\n\n${boundary.instruction}`,
+      userPrompt: boundary.wrap(userContent),
       maxTokens: DECISIONS_CONSOLIDATION_MAX_TOKENS,
       temperature: 0.1,
     });
 
-    const extracted = parseJSON<ExtractedRaw[]>(response.content, []);
+    if (response.finishReason === 'length') {
+      throw new Error(
+        `decision extraction response truncated at ${DECISIONS_CONSOLIDATION_MAX_TOKENS.toLocaleString('en-US')} tokens — ` +
+        'decisions may be lost; raise the cap or reduce scope',
+      );
+    }
+    if (response.finishReason === 'error') {
+      throw new Error('decision extraction response ended with a provider error; no decisions were accepted');
+    }
+
+    const parsed = parseJSON<unknown>(response.content, null);
+    if (!Array.isArray(parsed)) {
+      if (response.usage?.outputTokens >= DECISIONS_CONSOLIDATION_MAX_TOKENS) {
+        throw new Error(
+          `decision extraction response truncated at ${DECISIONS_CONSOLIDATION_MAX_TOKENS.toLocaleString('en-US')} tokens — ` +
+          'decisions may be lost; raise the cap or reduce scope',
+        );
+      }
+      throw new Error('decision extraction returned invalid structured output');
+    }
+    const extracted = parsed.filter(isExtractedRaw);
+    const malformedCount = parsed.length - extracted.length;
+    if (malformedCount > 0) {
+      logger.warning(`decision extraction skipped ${malformedCount} malformed decision ${malformedCount === 1 ? 'entry' : 'entries'}`);
+    }
 
     for (const e of extracted) {
       const id = makeDecisionId(sessionId, domain, e.title);
@@ -172,13 +215,14 @@ export async function extractFromDiff(options: ExtractFromDiffOptions): Promise<
         rationale: e.rationale,
         consequences: e.consequences,
         proposedRequirement: e.proposedRequirement,
-        scope: (e.scope as DecisionScope) ?? 'component',
+        scope: e.scope ?? 'component',
         affectedDomains: [domain],
         affectedFiles: e.affectedFiles.length ? e.affectedFiles : domainFiles.map((f) => f.path),
         sessionId,
         recordedAt: now,
         consolidatedAt: now,
         confidence: 'medium',
+        contentOrigin: 'llm-extracted',
         syncedToSpecs: [],
       });
     }

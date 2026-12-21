@@ -8,11 +8,13 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ProjectType } from '../../types/index.js';
 import { fileExists } from '../../utils/command-helpers.js';
+import { NESTED_MANIFEST_SKIP_DIRECTORIES } from '../../utils/skip-directories.js';
 
-/** Depth-1 subdirs commonly holding a nested manifest (monorepo / polyglot layout). */
-const NESTED_SCAN_IGNORE = new Set([
-  'node_modules', '.git', 'dist', 'build', 'coverage', '.openlore', 'vendor', '.venv', 'target',
-]);
+/**
+ * Depth-1 subdirs commonly holding a nested manifest (monorepo / polyglot layout), from the one
+ * shared rule.
+ */
+const NESTED_SCAN_IGNORE = NESTED_MANIFEST_SKIP_DIRECTORIES;
 
 /**
  * Project detection result
@@ -39,6 +41,11 @@ const MANIFEST_MAP: { file: string; type: ProjectType; priority: number }[] = [
   { file: 'build.gradle.kts', type: 'java', priority: 2 },
   { file: 'Gemfile', type: 'ruby', priority: 1 },
   { file: 'composer.json', type: 'php', priority: 1 },
+  // A pure-TS/JS project (no package.json — e.g. a Deno or config-only repo) is
+  // still Node.js/TypeScript, not "Unknown". Lowest priority so a real language
+  // manifest above always wins when both are present.
+  { file: 'tsconfig.json', type: 'nodejs', priority: 9 },
+  { file: 'jsconfig.json', type: 'nodejs', priority: 9 },
 ];
 
 /**

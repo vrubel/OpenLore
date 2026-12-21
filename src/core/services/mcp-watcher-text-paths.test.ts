@@ -1,18 +1,9 @@
 /**
- * Every writer of the text-line index must store a file under the same path
- * form, or a later update cannot replace the lines of an earlier one. The full
- * analysis, per-file updates and deletions use the native relative path, which
- * has "\" separators on Windows. Emulate that separator on any OS: on POSIX a
- * backslash is part of a file name, so the name below reads as the Windows path
- * docs\guide.md.
+ * Use the walker's repository key throughout a rebuild and later updates.
+ * A backslash separates directories on Windows and belongs to the name on POSIX.
  */
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-
-vi.mock('node:path', async importOriginal => {
-  const actual = await importOriginal<typeof import('node:path')>();
-  return { ...actual, default: { ...actual, sep: '\\' }, sep: '\\' };
-});
-
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { toRepositoryPath } from '../analyzer/file-walker.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -34,19 +25,20 @@ afterEach(() => {
 it('rebuilds the text index under the path form that later updates replace', async () => {
   const name = 'docs\\guide.md';
   const file = join(root, name);
+  const key = toRepositoryPath(name);
   const hits = async (term: string) => (await TextLineIndex.searchText(output, term)).map(hit => hit.filePath);
   mkdirSync(dirname(file), { recursive: true }); // a real directory on Windows
   writeFileSync(file, 'oldwordalpha\n');
-  // The full analysis writes the walker's relative path.
-  await TextLineIndex.build(output, [{ filePath: name, content: 'oldwordalpha\n' }], null);
+  // The full analysis writes the walker's repository path.
+  await TextLineIndex.build(output, [{ filePath: key, content: 'oldwordalpha\n' }], null);
   const watcher = new McpWatcher({ rootPath: root, outputPath: output, embed: false });
   await watcher.reindexDelta({ rebuild: { text: true } });
-  expect(await hits('oldwordalpha')).toEqual([name]);
+  expect(await hits('oldwordalpha')).toEqual([key]);
 
   writeFileSync(file, 'newwordbeta\n');
   await watcher.reindexDelta({ changed: [file], textOnly: new Set([file]) });
   expect(await hits('oldwordalpha')).toEqual([]);
-  expect(await hits('newwordbeta')).toEqual([name]);
+  expect(await hits('newwordbeta')).toEqual([key]);
 
   rmSync(file);
   await watcher.reindexDelta({ deleted: [file], textOnly: new Set([file]) });

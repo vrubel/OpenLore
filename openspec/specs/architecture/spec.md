@@ -48,12 +48,12 @@ The system SHALL maintain separation between:
 
 ### Requirement: SecurityModel
 
-The system SHALL implement security via: API key-based authentication for LLM providers; no user authentication for CLI tool
+The system SHALL implement security via: API key-based authentication for LLM providers; no user authentication for CLI tool; and an optional `x-openlore-token` on its local HTTP servers (see mcp-security `Local Daemon Authentication and Origin Defense`)
 
 #### Scenario: AuthenticatedAccess
-- **GIVEN** an unauthenticated request
-- **WHEN** accessing protected resources
-- **THEN** access is denied
+- **GIVEN** a local HTTP server started with a token and bound to a non-loopback host
+- **WHEN** a request carries no valid `x-openlore-token` (or session cookie)
+- **THEN** the response is 401 and no tool runs
 
 ### Requirement: DurableAtomicStorePersistence
 
@@ -75,6 +75,23 @@ wait that times out SHALL fail loud rather than write unlocked. ALL writers of a
 single compare-and-swap path; a raw lock-free overwrite is prohibited because it would defeat
 the serialization. Implemented in `src/core/decisions/atomic-store.ts`; guarded by
 `atomic-store.test.ts`.
+
+Writes to the same absolute store path within one process SHALL wait in arrival order
+before acquiring the advisory filesystem lock. Each turn MUST still acquire that lock,
+so writers in other processes remain serialized. A failed write SHALL reject its caller
+without preventing subsequent turns; idle queues SHALL be removed. Queuing one store
+SHALL NOT block writes to another store. On Windows, queue keys SHALL ignore path casing;
+filesystem aliases outside this lexical normalization remain guarded by the advisory lock.
+
+#### Scenario: A failed queued write does not block its successors
+- **GIVEN** multiple writes queued for one store and one mutation that throws
+- **WHEN** the preceding writes complete
+- **THEN** the failing caller receives its error and subsequent writes commit against the freshest store
+
+#### Scenario: Local queues preserve interprocess safety
+- **GIVEN** several processes each enqueueing writes to the same store
+- **WHEN** all successful writes complete
+- **THEN** each mutation is preserved and the sequence advances once per committed write
 
 #### Scenario: A crash mid-write preserves the prior store
 - **GIVEN** a store write interrupted between writing the temporary file and the rename
@@ -104,6 +121,132 @@ quarantine file and lose preserved bytes.
 - **THEN** the file is moved to `*.corrupt-<n>` and a recoverable signal is emitted, rather
   than an empty store being returned silently
 
+### Requirement: ReadPathsNeverDestroyTheIndex
+
+Opening the persisted graph store on a read path SHALL never mutate or destroy it. A schema-version
+mismatch encountered by a read SHALL yield a typed not-ready conclusion — disclosing that the index
+was built by a different OpenLore version and naming the recovery command (`openlore analyze`) —
+which consuming tools SHALL surface to the user rather than serving an empty graph. Destructive
+schema migration (drop-and-rebuild) SHALL be permitted only on analyze/write paths that repopulate
+the store in the same operation. A store reset or version mismatch SHALL be surfaced proactively
+(doctor, and a one-line notice on the next tool call), not merely recorded in an internal flag.
+
+#### Scenario: Upgrade followed by a read command preserves the index
+
+- **GIVEN** an index built under a previous SCHEMA_VERSION
+- **WHEN** the user runs a read command (orient, search, any MCP query) after upgrading OpenLore
+- **THEN** the on-disk store is not modified
+- **AND** the command returns the not-ready conclusion naming `openlore analyze`, never an empty
+  result presented as current fact
+
+#### Scenario: Analyze still rebuilds on schema bump
+
+- **GIVEN** the same version-mismatched store
+- **WHEN** `openlore analyze` runs
+- **THEN** the store is dropped, rebuilt at the current schema, and repopulated in that operation
+
+#### Scenario: The reset is disclosed before the user has to ask
+
+- **GIVEN** a store in the not-ready (version-mismatch or quarantined) state
+- **WHEN** the user runs `openlore doctor` or any MCP tool
+- **THEN** doctor reports the state with the recovery command, and the tool response carries a
+  one-line notice of it
+
+### Requirement: CorruptGraphStoreQuarantineParity
+
+A graph-store database that fails to open (corrupt, truncated, or otherwise unreadable) SHALL be
+handled with the same discipline `CorruptStoreQuarantineNotSilentEmpty` mandates for the decision
+store: the unreadable file (with its WAL/SHM siblings) is moved aside to a quarantine path
+(`*.corrupt-<n>`, suffix derived from the next free on-disk index, claimed atomically so concurrent
+loaders cannot overwrite each other's quarantine) and a recoverable signal is emitted. The caller
+SHALL receive the same honest not-ready conclusion as a schema mismatch — never an uncaught crash,
+and never a silently recreated empty store presented as a healthy index. A transient lock (the DB is
+readable but held by a writer) is NOT corruption and SHALL be surfaced for retry, never quarantined.
+
+#### Scenario: A corrupt database is quarantined, not crashed on
+
+- **GIVEN** a truncated or corrupt `call-graph.db`
+- **WHEN** any command opens the graph store
+- **THEN** the file is moved to the next free `*.corrupt-<n>` path and a recoverable signal is
+  emitted
+- **AND** the command returns the not-ready conclusion instead of throwing
+
+#### Scenario: Concurrent loaders cannot lose preserved bytes
+
+- **GIVEN** two processes opening the same corrupt store concurrently
+- **WHEN** both attempt quarantine
+- **THEN** exactly one atomic claim on the quarantine path succeeds and the corrupt bytes are
+  preserved once; the other process observes the existing quarantine and returns not-ready
+
+#### Scenario: No silent empty substitute
+
+- **GIVEN** a quarantined graph store
+- **WHEN** a read command runs before the next analyze
+- **THEN** the result is the disclosed not-ready conclusion, never an empty graph served as if the
+  codebase had no functions
+
+### Requirement: ArtifactWritesAreAtomic
+
+Every persisted analysis artifact (the JSON/Markdown/Mermaid set under the analysis output
+directory — `llm-context.json`, `repo-structure.json`, `SUMMARY.md`, `dependencies.mermaid`, the
+inventory/style/parse-health/duplicates/refactor artifacts, and `dependency-graph.json`) SHALL be
+written via a single shared atomic-write discipline: the payload goes to a uniquely-named temporary
+file in the same directory, is `fsync`'d, and is moved into place with an atomic rename (the same
+`atomicWriteFile` primitive the durable stores use, `src/core/decisions/atomic-store.ts`). At no
+observable moment SHALL an artifact exist on disk truncated or partially written — a crash or kill
+mid-write leaves either the previous complete artifact or the new complete one. The discipline SHALL
+have ONE implementation adopted by ALL writers — the analyze artifact generator
+(`src/core/analyzer/artifact-generator.ts`) and the watcher's persist path
+(`src/core/services/mcp-watcher.ts`) alike — replacing every bare `writeFile` and every per-site
+inline `tmp + rename`. Guarded by `artifact-write-atomicity.test.ts` (writer adoption) and
+`atomic-store.test.ts` (the primitive's durability).
+
+#### Scenario: A crash mid-write cannot tear the artifact
+- **GIVEN** a writer persisting `llm-context.json` is killed partway through
+- **WHEN** a reader (MCP cache load, CLI command) next opens the artifact
+- **THEN** it parses a complete artifact — the previous or the new version — and never falls back
+  to "re-run analyze" because of a truncated file
+
+#### Scenario: One atomic-write implementation, all writers
+- **GIVEN** the analyze artifact generator and the watcher both persist artifacts
+- **WHEN** either writes any artifact in the set
+- **THEN** the write goes through the shared same-directory temp + rename helper, not a bare
+  `writeFile` and not a per-site inline rename
+
+### Requirement: ConcurrentArtifactWritersSerialize
+
+Concurrent writers of the analysis artifact set (a running watcher's read-patch-write and a full
+`analyze` — including the watcher's own self-heal `analyze --force` spawn) SHALL serialize their
+artifact-write critical sections behind a cross-process advisory lock reusing the decision store's
+established lock shape (exclusive-create lock file, stale-lock steal, bounded wait, best-effort
+proceed on timeout) with its existing constants — no second locking mechanism and no new tuning
+values. The lock SHALL be keyed on the analysis output directory (its file living inside that
+directory) so two writers of the same directory contend and writers of different directories do
+not. Each writer's whole artifact-mutation section — the analyze save-set, and the watcher's change
+and deletion lanes — SHALL be one locked critical section, so overlap resolves to one writer's
+complete, self-consistent output followed by the other's, never an interleaving of the two. The
+per-artifact persist helper SHALL remain lock-free (it runs inside a lane that already holds the
+lock), so a lane never re-acquires the lock it holds. Implemented in `src/core/runtime/advisory-lock.ts`
+(`acquireAnalysisLock`/`withAnalysisLock`); guarded by `advisory-lock.test.ts`.
+
+#### Scenario: Watcher self-heal does not race the watcher
+- **GIVEN** a watcher that has spawned a detached `analyze --force` while continuing to serve and
+  persist
+- **WHEN** both processes reach their artifact-write sections
+- **THEN** the lock serializes them; the final on-disk artifact set is one writer's complete,
+  self-consistent output — never an interleaving of the two
+
+#### Scenario: A crashed lock holder does not wedge analysis
+- **GIVEN** a writer that died holding the analysis lock
+- **WHEN** the next writer arrives after the stale threshold
+- **THEN** it steals the lock and proceeds, matching the decision store's documented recovery
+  behavior
+
+#### Scenario: The analysis lock is independent of the decisions lock
+- **GIVEN** a consolidation holding the decisions lock
+- **WHEN** an analyze or watcher persist takes the analysis lock
+- **THEN** it does not wait on the decisions lock — the two are distinct files and never contend
+
 ### Requirement: AdditiveBitemporalMemorySchema
 
 The memory record schema SHALL be extended additively with optional bitemporal fields:
@@ -129,6 +272,595 @@ inferred.
 > Decision recorded: 48771c59
 > Date: 2026-06-18
 
+### Requirement: DigestFiguresUseOnePopulationPerLabel
+
+Every figure in the generated codebase digest SHALL be computed over the population its
+label names, and adjacent figures presented as a coherent overview SHALL share one
+population definition: a count labeled "internal" SHALL exclude exactly what the adjacent
+internal counts exclude (test and external nodes/edges), or the label SHALL name the true
+population. List-shaped digest sections (e.g. spec domains) SHALL be emitted in a sorted,
+platform-independent order, never raw directory-enumeration order.
+
+#### Scenario: The edge count matches its label
+
+- **GIVEN** a call graph containing production, test-caller, and external-callee edges
+- **WHEN** the digest renders the "internal call edges" figure next to the
+  production-function count
+- **THEN** either the edge figure counts only edges between non-test, non-external nodes,
+  or its label names the wider population it actually counts — the two adjacent figures
+  are never mixed populations under one qualifier
+
+#### Scenario: Spec domains render platform-independently
+
+- **GIVEN** the same spec directory enumerated on two platforms with different readdir
+  ordering
+- **WHEN** the digest is generated on each
+- **THEN** the spec-domain list is identical (sorted), keeping the digest bytes stable
+  across platforms
+
+#### Scenario: A regenerated digest explains a moved headline number
+
+- **GIVEN** a digest regenerated after the edge-population fix
+- **WHEN** the "internal call edges" figure changes
+- **THEN** the change is attributable to the corrected population, with both the old and
+  new definitions stated in the change that moved it
+
+### Requirement: SpecDrivenDevelopmentDelegatedToOpenSpec
+
+OpenLore is a distinct product from OpenSpec and SHALL NOT reimplement OpenSpec's spec-driven-
+development lifecycle. OpenSpec (`@fission-ai/openspec`) is OpenLore's first-class spec format and
+the framework OpenLore itself is built with: it owns authoring change proposals and the
+change→archive lifecycle, folding a change's spec deltas into the main corpus (`openspec archive`),
+and listing / validating / showing changes and specs (`openspec list`, `openspec validate`,
+`openspec show`, `openspec status`).
+
+OpenLore's product surface SHALL be confined to deterministic, locally-computed structural memory
+over code: the call graph, reachability and impact, symbol-anchored memory and decisions, code↔spec
+drift detection, and generating OpenSpec-format specs from code. OpenLore therefore:
+
+- SHALL delegate change-lifecycle operations to the OpenSpec CLI and SHALL NOT ship an
+  `openlore change`, `openlore archive`, or `openlore validate-changes` command, nor an MCP tool,
+  that folds spec deltas or manages the change→archive lifecycle.
+- MAY read the OpenSpec corpus and generate OpenSpec-format specs (the integration surface), and
+  MAY govern its own decision records within that corpus (see
+  [openspec: DecisionSyncWritesOneOwningDomain](../openspec/spec.md)).
+- SHALL NOT require an OpenSpec corpus or the `openspec` CLI for any feature. A check that needs
+  the CLI SHALL report `not assessed` with the reason when the CLI is absent, and a repository with
+  no OpenSpec corpus SHALL still get every answer that is computed from code, tests and decisions.
+
+Every proposed capability SHALL be justified against this boundary: if a capability's value is
+change-lifecycle management, it belongs to OpenSpec, not OpenLore.
+
+#### Scenario: A lifecycle capability is delegated, not rebuilt
+
+- **GIVEN** a need to fold a shipped change's spec deltas into the main corpus and archive it
+- **WHEN** the work is scoped
+- **THEN** it is performed with `openspec archive` and OpenLore adds no equivalent command, fold
+  engine, or MCP tool
+
+#### Scenario: A proposal that rebuilds OpenSpec is rejected as out of scope
+
+- **GIVEN** a proposal to add an `openlore change list` / `openlore change archive` surface
+- **WHEN** it is reviewed against this requirement
+- **THEN** it is rescoped to consume the OpenSpec CLI, retaining only genuinely OpenLore-native
+  structural or decision-governance work
+
+#### Scenario: A repository without OpenSpec loses no code answer
+
+- **GIVEN** a repository with no `openspec/` folder and no `openspec` binary on `PATH`
+- **WHEN** an agent calls `orient`, `blast_radius`, `verify_change`, `verify_claim` or `recall`
+- **THEN** each returns its code, test and decision conclusions
+- **AND** no response is an error that names OpenSpec or `openlore generate` as a prerequisite
+
+### Requirement: UnifiedStructuralSubstrate
+
+OpenLore SHALL be one structural substrate with two faces, not two products. Its navigation
+capabilities (reads that return conclusions about code structure) and its governance capabilities
+(writes and checks that anchor facts to code and gate changes against it) SHALL be grounded in a single
+shared spine:
+
+1. **One graph.** A single deterministically-extracted structural graph — the call graph plus its IaC,
+   cross-service HTTP, and type-hierarchy projections — SHALL be the sole source of structural truth.
+   Every navigation conclusion and every governance check SHALL be computed from this one graph, not
+   from a parallel graph maintained alongside it.
+2. **One anchored-fact store.** Durable facts an agent records — code-anchored memories and recorded
+   architectural decisions — SHALL share one anchoring model: each is bound to a symbol or file,
+   self-invalidates when its anchor changes, and is carried across a rename or move by the same
+   symbol-identity continuity mechanism. A new durable-fact type SHALL reuse this anchoring model
+   rather than introduce a parallel store.
+3. **One freshness lease.** A single deterministic freshness/decay mechanism SHALL govern the staleness
+   of every anchored conclusion — a memory's freshness verdict, a decision citation's currency, and a
+   change certificate's decay — anchored to the same touched symbols and computed by the same rule. A
+   new capability that ages out SHALL decay via this lease rather than define its own staleness rule.
+
+A new capability SHALL attach to this spine — reading the one graph, anchoring to the one fact store,
+and decaying via the one lease — rather than constituting a separate product surface or a parallel
+mechanism. This requirement does not constrain how tools are grouped or surfaced (see `mcp-quality`);
+it constrains the underlying model so that navigation and governance remain faces of one substrate.
+
+#### Scenario: A governance check reads the same graph as navigation
+
+- **GIVEN** the indexed structural graph that navigation tools traverse
+- **WHEN** a governance capability (claim verification, blast radius, a change certificate, the commit
+  gate) computes its result
+- **THEN** it derives that result from the same single graph, not from a separately-maintained one
+- **AND** a change to the graph is reflected identically in both the navigation conclusion and the
+  governance check
+
+#### Scenario: A new durable-fact type reuses the shared spine
+
+- **GIVEN** a proposed capability that records a new kind of durable, code-anchored fact
+- **WHEN** it is designed
+- **THEN** it anchors the fact to a symbol or file using the existing anchoring model, self-invalidates
+  when the anchor changes, and ages via the existing freshness lease
+- **AND** it does not introduce a parallel fact store or a second staleness rule
+
+#### Scenario: The substrate is presented as one product
+
+- **GIVEN** the navigation face and the governance face of the substrate
+- **WHEN** the capabilities are documented or surfaced to an agent
+- **THEN** they are presented as two faces of one substrate over a shared spine, not as two independent
+  products
+
+### Requirement: EveryLongLivedSurfaceHasOneTeardownPath
+
+Each surface that acquires process-lifetime resources — a file watcher, a graph-store handle, an
+interval, a listening socket — SHALL expose exactly one teardown path, and every way that surface can
+end SHALL route through it. A surface SHALL NOT acquire a resource whose handle keeps the process
+alive beyond its own transport unless it also owns the signal that releases it. Where a teardown may
+be missed, the handle SHALL be `unref`'d so the failure mode is an early exit rather than a process
+that never exits.
+
+This generalizes the lesson each surface has learned separately: `serve` grew an idle-timeout reaper
+because orphaned daemons accumulated in RAM, and the stdio server exhibits the same accumulation
+through a different door (stdin EOF). The requirement is on the shape, so a future surface inherits
+it instead of rediscovering it.
+
+#### Scenario: A new local surface cannot leak its watcher
+
+- **GIVEN** a surface that starts a file watcher during request handling
+- **WHEN** its transport closes
+- **THEN** the watcher is stopped by the surface's single teardown path and the process exits
+
+#### Scenario: A missed teardown degrades safely
+
+- **GIVEN** a timer or watcher handle acquired by a surface whose transport has closed
+- **WHEN** teardown does not run for that handle
+- **THEN** the handle does not by itself keep the process alive, so the observable failure is an
+  early exit rather than a hang
+
+### Requirement: TheTrustBoundaryForServedKnowledgeIsHumanReview
+
+The system SHALL state that served knowledge becomes authoritative because a human reviewed and
+accepted it, not because the serving surface is read-only or deterministic. Read-only serving
+protects the store from mutation; determinism returns the same bytes. Neither property SHALL be
+presented as protecting a consuming agent from malicious content.
+
+The published security posture SHALL state what the read-only guarantee covers and what it does
+not, including that content which has not passed human review is outside that guarantee.
+
+The serving path SHALL NOT add a sanitizer, trustworthiness score, or model-computed belief verdict.
+Introducing one SHALL require a superseding architectural decision.
+
+#### Scenario: The published posture names the boundary
+
+- **GIVEN** a user reading the security posture
+- **WHEN** they inspect the read-only serving guarantee
+- **THEN** it states that the guarantee protects the store
+- **AND** it identifies human review as the authority boundary for served content
+
+#### Scenario: A sanitizer requires a superseding decision
+
+- **GIVEN** a proposal to filter, rewrite, or score served content in the serving path
+- **WHEN** it is reviewed
+- **THEN** it is refused unless it supersedes this requirement through a recorded decision
+
+#### Scenario: Determinism is not overclaimed
+
+- **GIVEN** documentation describing deterministic serving
+- **WHEN** it states what determinism guarantees
+- **THEN** it does not claim that repeatable bytes are benign or safe for an agent to obey
+
+### Requirement: FullRebuildIsAtomicForConcurrentReaders
+
+A full rebuild of the edge store SHALL be atomic with respect to concurrent readers: a
+process reading the store while a rebuild is in progress SHALL observe either the complete
+previous graph or the complete new graph, never a partial state (empty nodes, or nodes
+without their edges). A rebuild interrupted by a crash SHALL leave the previous complete
+graph intact, not a half-written store.
+
+#### Scenario: A reader during rebuild never sees a partial graph
+
+- **GIVEN** the MCP server answering `analyze_impact` while `openlore analyze` rebuilds the
+  store in another process
+- **WHEN** the read lands between the store clear and the final insert
+- **THEN** it reads the complete prior graph (or the complete new one), never zero nodes or
+  edge-less nodes, so it does not report a real symbol as dead or callerless
+
+### Requirement: EdgeStoreRebuildIsIdempotentUnderConcurrency
+
+A full rebuild SHALL be idempotent under concurrency: two rebuilds running at once, or a
+retried rebuild, SHALL NOT double the edge set. This SHALL be enforced structurally (edge
+uniqueness or a single-writer rebuild lock), not by convention.
+
+#### Scenario: Cold-start bootstrap and a manual analyze do not double the graph
+
+- **GIVEN** the cold-start bootstrap building the index while the user runs `openlore analyze`
+- **WHEN** both rebuild the store
+- **THEN** the resulting graph has single-count edges and correct fan-in, not doubled caller
+  lists
+
+### Requirement: WatcherLockContentionNeverSilentlyDropsWork
+
+When a watcher write loses the store's write lock past the busy timeout, the watcher SHALL
+retry with bounded backoff and, on continued contention, buffer the stale-mark until the
+store is writable and disclose the deferred work — it SHALL NOT drop the batch with only a
+stderr line, which would leave the graph silently stale for those files.
+
+#### Scenario: A long rebuild lock does not strand stale files
+
+- **GIVEN** a full-rebuild write holding the WAL lock longer than the busy timeout
+- **WHEN** a watcher batch write contends and times out
+- **THEN** the watcher retries or buffers the stale-mark and discloses it, so the affected
+  files are eventually re-analyzed rather than left silently stale
+
+### Requirement: DecisionBoundConstraintsInheritDecisionLifecycle
+
+An architectural decision MAY declare a versioned block of machine-checkable constraints drawn from
+the system's existing declarative rule vocabulary. Each constraint SHALL carry a stable rule
+identifier, a repository-relative path scope, and the fields its rule kind requires. This change
+SHALL NOT introduce rule kinds of its own; it SHALL consume the vocabulary the rule engine already
+defines.
+
+A constraint's authority SHALL be its decision's authority. The system SHALL evaluate the
+constraints of authoritative decisions only. Constraints belonging to a superseded, rejected,
+withdrawn, or not-yet-authoritative decision SHALL NOT be evaluated and SHALL be reported as
+retired, so that reversing a decision reverses its enforcement without any further edit.
+
+Every violation SHALL be emitted in the unified governance-finding shape with a registered stable
+code, and SHALL name the governing decision's identifier and title, the rule identifier, the source
+path, the line where one is available, and the decision's recorded rationale. A violation SHALL NOT
+be reported as an anonymous rule breach.
+
+Evaluation SHALL be deterministic, local, and offline: it SHALL read repository bytes and the
+stored structural graph only, and SHALL NOT make a model call, an embedding lookup, a network
+request, or a semantic judgment about whether code honors a decision's intent. Decisions whose
+intent cannot be reduced to a checkable repository property SHALL remain subject to human review.
+
+Constraint violations SHALL default to the advisory enforcement class and SHALL become blocking
+only through the operator's enforcement policy. A constraint block that is malformed, declares an
+unsupported version, uses an unknown rule kind, or reuses a rule identifier SHALL itself be
+reported as a finding rather than silently skipped.
+
+#### Scenario: A violation cites the decision that governs it
+
+- **GIVEN** an authoritative decision declaring a constraint over a source path
+- **WHEN** a change violates that constraint
+- **THEN** the finding names the decision identifier, its title, the rule identifier, the source
+  path, and the decision's recorded rationale
+
+#### Scenario: Superseding a decision retires its enforcement
+
+- **GIVEN** an authoritative decision whose constraint is currently enforced
+- **WHEN** that decision is superseded by another decision
+- **THEN** the constraint is no longer evaluated
+- **AND** it is reported as retired rather than disappearing without explanation
+
+#### Scenario: A draft decision's constraint does not bind
+
+- **GIVEN** a decision that has been recorded but is not yet authoritative
+- **WHEN** enforcement runs
+- **THEN** its constraints are not evaluated and no violation is emitted from them
+
+#### Scenario: A malformed constraint block is reported, not ignored
+
+- **GIVEN** a decision whose constraint block declares an unsupported version or a duplicate rule
+  identifier
+- **WHEN** the corpus is checked
+- **THEN** a finding names the decision and the defect
+- **AND** the block is not silently skipped
+
+#### Scenario: No model participates in the verdict
+
+- **GIVEN** any constraint evaluation
+- **WHEN** the evaluation runs
+- **THEN** no model call, embedding lookup, or network request occurs
+- **AND** repeated runs over unchanged repository bytes produce byte-identical findings
+
+### Requirement: PerformanceClaimsHoldWithinAPublishedCertifiedEnvelope
+
+The system SHALL publish a certified scale envelope stating the repository size at which its
+performance objectives hold, together with the objectives themselves for cold analysis, warm query
+service, and single-file incremental publication.
+
+Promoting the certified envelope to a larger size SHALL require the complete measurement matrix at
+that size — cold build, warm query, single-file edit, file addition, file deletion, file rename,
+and peak memory — and SHALL require the derived-artifact equivalence suite to pass at that size.
+An envelope SHALL NOT be promoted on the strength of a single favourable measurement.
+
+Operation beyond the certified envelope SHALL remain supported and SHALL be described as
+best-effort. The system SHALL NOT describe an uncertified size as certified, and an uncertified
+size SHALL NOT block improvements or releases within the current envelope.
+
+The complete certified matrix SHALL be checked in as a machine-readable measurement manifest. The
+published envelope SHALL be generated from that manifest. Every observed figure SHALL carry a `measured` or
+`extrapolated` label, measurement date, reference environment, source command, and fixture identity.
+An extrapolated figure SHALL additionally identify its measured basis and method. A figure SHALL
+NOT be published without those provenance fields, and a generated envelope SHALL NOT omit a
+required matrix operation.
+
+#### Scenario: The envelope is stated, not implied
+
+- **GIVEN** a user evaluating the system for a repository of a given size
+- **WHEN** they read the published performance documentation
+- **THEN** the certified repository size and its latency objectives are stated explicitly
+- **AND** behaviour beyond that size is described as best-effort
+
+#### Scenario: A tier promotion requires the whole matrix
+
+- **GIVEN** a proposal to certify a larger repository size
+- **WHEN** the promotion is reviewed
+- **THEN** cold, warm, edit, add, delete, rename, and peak-memory measurements are all present at
+  that size
+- **AND** the equivalence suite passes at that size
+- **AND** the promotion is refused if any element is missing
+
+#### Scenario: A number without provenance is not published
+
+- **GIVEN** a performance figure prepared for publication
+- **WHEN** it lacks a measured-or-extrapolated label or a stated reference machine
+- **THEN** it is not published in that form
+
+#### Scenario: The published envelope is derived from the manifest
+
+- **GIVEN** a checked-in certified-scale measurement manifest
+- **WHEN** the published envelope is validated
+- **THEN** every certified objective and measured matrix result matches the manifest
+- **AND** no certified figure lacks fixture, date, command, environment, or measurement label
+
+#### Scenario: Beyond the envelope still works
+
+- **GIVEN** a repository larger than the certified size
+- **WHEN** the system is used on it
+- **THEN** the repository remains supported without a certified latency objective
+- **AND** its performance is presented as best-effort rather than certified
+
+### Requirement: ColdStartBuildRunsOffTheServerEventLoop
+
+The cold-start index build SHALL run off the MCP server's event loop (a child process, as the
+schema-rebuild path already does), and the server SHALL start its watcher without awaiting the
+initial full scan, so first-run onboarding does not block the server or stall the first tool
+call with synchronous analyzer work.
+
+#### Scenario: Onboarding does not freeze the server
+
+- **GIVEN** a first run on a large repo that triggers the cold-start build
+- **WHEN** the MCP server bootstraps the index
+- **THEN** the build runs in a separate process and the server remains responsive; the first
+  tool call is not gated on the full scan completing
+
+### Requirement: FirstRunServesPartialWithACompletenessReceipt
+
+During an index-absent first build on the interactive/daemon path, the pipeline SHALL flush a
+partial index once the repository structure and dependency graph exist, and SHALL keep its
+receipt current while the build runs. The flush SHALL be atomic, SHALL publish its own
+content-digest commit before its receipt, and SHALL be stamped
+`{filesExtracted, filesTotal, phase, partial: true}`.
+
+A partial index SHALL NOT be an analysis artifact: it SHALL be written outside the analysis
+directory, and SHALL therefore never enter the published generation, the fingerprint, the build
+attestation, or an exported bundle. Export SHALL be refused while a first build is running.
+
+Every read of a partial index SHALL treat it as untrusted repository content — bounded, refusing
+symlinks and non-regular files, and refusing a file that would block the read — including the
+generation-manifest reads that verify it. Its directory SHALL be confined to the repository by
+its REAL path before anything is written to it or removed from it, so a symlinked path component
+cannot redirect the flush or the cleanup outside the repository. Any call-graph-shaped field found in one SHALL be
+discarded rather than served, its receipt SHALL be bound to the analysis directory it was written
+for, and no text read from it SHALL be rendered into the server's own voice.
+
+Reads during the build SHALL adopt the stale case's serving contract rather than the
+index-absent dead end. A read whose facts the partial index holds SHALL be answered from it. A
+read that cannot be answered at all SHALL disclose the running build instead of directing the
+caller to start one. Every such response SHALL carry a receipt naming what the index holds, what
+it does not yet hold, and that facts it has not reached are invisible to the answer rather than
+absent from the repository. The receipt SHALL be attached where all transports meet, so an
+answer cannot lose it by being served over one front end rather than another.
+
+Negative conclusions that partiality can invert — dead-code candidates, coverage gaps, "no
+callers" — SHALL be withheld while partial, citing the boundary. A partial index whose owning
+build is gone, whose receipt has stopped being refreshed, or whose receipt is dated in the
+future SHALL be ignored.
+
+The completed build's output SHALL be byte-identical to a single-write build of the same tree,
+and completion SHALL remove the partial index.
+
+#### Scenario: A tool call during a first build is answered, not deflected
+
+- **GIVEN** a fresh install on a large repository whose first build is still running
+- **WHEN** an agent asks for the architecture overview
+- **THEN** it receives the real cluster, file, and edge counts computed from the flushed
+  dependency graph, together with a receipt naming the call graph and search index as not yet
+  built — never a zeroed answer, and never "no analysis found; run openlore analyze"
+
+#### Scenario: A tool that still cannot answer says why
+
+- **GIVEN** the same build, and a tool that needs the call graph
+- **WHEN** the agent calls it
+- **THEN** it is told the first analysis is running and what the index already holds, rather
+  than being directed to start the build that is already running
+
+#### Scenario: Partiality never fabricates a negative
+
+- **GIVEN** a partial index that has not reached the file containing a symbol's only caller
+- **WHEN** a dead-code or no-reaching-test conclusion would name that symbol
+- **THEN** the conclusion is withheld with the partial boundary cited — never served as an
+  authoritative negative
+
+#### Scenario: Completion converges to the single-write output
+
+- **GIVEN** a first build that flushed a partial index
+- **WHEN** the build completes
+- **THEN** the published artifacts are byte-identical to a non-flushing build of the same tree
+  and no partial index remains
+
+### Requirement: AWatcherFlushNeverSkipsSilently
+
+The incremental watcher's debounced flush drains its pending set destructively — `pending` is
+emptied before the first `await`, so the file events exist only inside the running batch. Every exit
+from that batch SHALL therefore do exactly one of three things: commit the work, put it back in the
+queue, or disclose that it was dropped. A fourth outcome, in which a change simply disappears, SHALL
+NOT exist.
+
+A read failure SHALL be classified rather than assumed. `ENOENT`/`ENOTDIR` means the file really is
+gone between the event and the read, is expected on a watch lane, and is owned by the deletion lane;
+it stays silent. Every other read failure — a confinement or descriptor-identity rejection, a
+sharing violation, a permission error — is a read that could have succeeded, and SHALL be disclosed
+and re-queued rather than treated as a deletion. In particular, a batch that ends with no readable
+candidates because of such a failure SHALL NOT return silently.
+
+A batch that fails for a reason the contention handlers do not recognize (an `EPERM` on the artifact
+rename, a hard-link failure acquiring the advisory lock, `ENOSPC`, `EIO`) SHALL be re-queued, not
+discarded. Both re-queues SHALL be bounded, so a deterministic failure degrades to one loud drop
+instead of an unbounded retry loop. The bound is per path and SHALL reset only on a pass that
+actually consumed that path: a failure occurring AFTER the file was read must not refill the budget,
+or the bound is unreachable for exactly the failures it exists to bound.
+
+When the bound is exhausted the watcher SHALL leave a signal that outlives the log line. A line on
+stderr in a long-lived daemon is not something an agent can read, so where a graph store exists the
+abandoned files SHALL additionally be recorded stale, through the same mechanism and behind the same
+source-candidate filter the bulk-fallback lane uses — a watched non-source file has no graph nodes,
+so a stale row for it could never be cleared by a re-parse.
+
+Shutdown SHALL obey the same rule. A shutdown batch the watcher could not flush SHALL be returned to
+the queue before the "still deferred" disclosure counts it, so a lost batch can never present as a
+clean stop.
+
+A flush that is neither finished nor failed SHALL disclose itself. The analysis lock is acquired
+without a bound by design — a caller promising serialization must not abandon it — so the wait SHALL
+be reported, not shortened.
+
+The VCS settle window SHALL close even when the settle flush finds nothing to do, so a `.git` write
+carrying no indexable file change cannot latch it and leave the hard batch ceiling permanently
+unarmable.
+
+The atomic artifact write SHALL survive a destination that is briefly held by another handle. POSIX
+`rename(2)` replaces the destination unconditionally, but Windows `MoveFileExW(REPLACE_EXISTING)`
+needs DELETE access to the target and fails with `EPERM`/`EACCES`/`EBUSY` while any other handle is
+open on it without `FILE_SHARE_DELETE` — an antivirus or indexer scanning the file it just saw
+written. The commit rename SHALL therefore be retried with a bounded backoff on exactly those codes.
+Atomicity is unaffected: the temp file is still present and fsync'd, so each attempt is the same
+single atomic replace. An error that is not destination contention SHALL NOT be retried, and the
+original error SHALL be rethrown when the bound is reached, so a genuine permission problem or a
+full disk still fails with its own message.
+
+Guarded by `mcp-watcher-flush-durability.test.ts`, which injects each failure deterministically,
+and by `atomic-write-rename-contention.test.ts` for the rename. The
+platform trigger that motivated this (a Windows sharing violation making the confined read's
+descriptor-identity check fail closed) is not reproducible off Windows; the durability contract is
+what the guard pins, on every platform.
+
+#### Scenario: A transient read failure costs one debounce, not the index
+
+- **GIVEN** the only file in a batch cannot be read for a reason other than being deleted
+- **WHEN** the flush runs
+- **THEN** the watcher discloses the failure and re-queues the file, and the next debounce lands the
+  change on disk — rather than returning silently and leaving the artifact at its previous content
+
+#### Scenario: A failure after the read is still bounded
+
+- **GIVEN** a batch whose files read successfully but whose artifact write fails every time
+- **WHEN** the watcher retries
+- **THEN** it makes a bounded number of attempts and then discloses the drop, rather than retrying
+  once per debounce forever
+
+#### Scenario: An abandoned change is discoverable, not merely logged
+
+- **GIVEN** the watcher has exhausted its retry budget on a source file and a graph store exists
+- **WHEN** a later reader asks the store what is stale
+- **THEN** that file is listed, so the gap is disclosed instead of the index being served as complete
+
+#### Scenario: Shutdown cannot report a clean stop over lost work
+
+- **GIVEN** the shutdown drain fails to flush its batch
+- **WHEN** `stop()` finishes
+- **THEN** it names the still-deferred changes and points at `analyze`, instead of printing only
+  `stopped`
+
+#### Scenario: A scanner holding the artifact does not cost the write
+
+- **GIVEN** the commit rename fails because another handle is open on the destination
+- **WHEN** the writer retries within its bound
+- **THEN** the new content is committed — rather than the artifact being left at its previous
+  content with only a log line to say why
+
+#### Scenario: A git operation with no file change cannot stall the ceiling
+
+- **GIVEN** a `.git` write that changes no indexable file, so the settle flush finds an empty queue
+- **WHEN** ordinary file events resume afterwards
+- **THEN** the hard batch ceiling is armed again, so a steady write stream cannot postpone the flush
+  without bound
+
+### Requirement: NewCapabilityArrivesAtAMomentNotAsATool
+
+A new agent-facing capability SHALL reach the agent as evidence at a hook moment, or as a field or
+finding on an existing answer (`orient`, `blast_radius`, `verify_change`, `verify_claim`, `recall`).
+It SHALL NOT add an MCP tool, and existing tools SHALL keep their names with no aliases. This rule
+governs delivery only; the capability SHALL still attach to the one graph, fact store and freshness
+lease that `UnifiedStructuralSubstrate` requires.
+
+#### Scenario: A new check is delivered at a moment
+
+- **GIVEN** a proposed check that finds a new kind of problem in a diff
+- **WHEN** it is designed
+- **THEN** it is delivered as a finding at a hook moment or on an existing answer
+- **AND** the number of registered MCP tools does not change
+
+#### Scenario: An existing tool becomes an evidence source under its own name
+
+- **GIVEN** an existing tool whose result a hook moment starts to use
+- **WHEN** the moment calls its handler
+- **THEN** the tool keeps its name and stays callable wherever it was callable before
+
+### Requirement: SpecSourcesAreReadThroughOneReadOnlyAdapter
+
+OpenLore SHALL read written intent through one local, read-only spec-source interface: detect a
+source, then list its items. Each item SHALL carry only `id`, `text`, `file`, `line` and `kind`.
+OpenSpec SHALL be the first adapter. Sources SHALL be detected in one fixed order and every detected
+source SHALL be read. An adapter SHALL NOT write, create or edit any file of the source it reads.
+
+#### Scenario: The fixed order
+
+- **WHEN** spec sources are detected
+- **THEN** they are checked in this order: OpenSpec, Spec Kit, BMAD, ADR folders, markdown
+  requirements, tests as intent
+
+#### Scenario: Two sources are present
+
+- **GIVEN** a repository with `openspec/specs/` and a `docs/adr/` folder
+- **WHEN** spec sources are detected
+- **THEN** both `openspec` and `adr` are reported as found, in that order
+- **AND** items from both carry a repo-relative `file` and a 1-based `line`
+
+#### Scenario: A Spec Kit folder is not mistaken for OpenSpec
+
+- **GIVEN** a repository with `.specify/` and `specs/001-login/spec.md` that has no
+  `### Requirement:` heading
+- **WHEN** spec sources are detected
+- **THEN** the source found is `spec-kit`, not `openspec`
+
+#### Scenario: A source without code anchors is not assessed for drift
+
+- **GIVEN** a repository whose only source is BMAD planning files
+- **WHEN** a drift, mapping or spec-coverage answer is requested
+- **THEN** the answer says it was not assessed because the source has no code anchors
+- **AND** it does not report zero drift or zero coverage
+
+#### Scenario: Reading leaves the source untouched
+
+- **WHEN** any adapter lists the items of a source
+- **THEN** no file under that source's folders is created, changed or deleted
+
 ## System Diagram
 
 ```mermaid
@@ -149,7 +881,7 @@ graph TB
 ### CLI
 
 **Purpose**: Command-line interface for user interaction and command processing
-**Location**: `src/cli/commands/mcp.ts, src/cli/commands/view.ts, src/cli/commands/openlore.ts`
+**Location**: `src/cli/index.ts, src/cli/commands/mcp.ts, src/cli/commands/view.ts`
 
 ### API
 
@@ -169,7 +901,7 @@ graph TB
 ### Repository
 
 **Purpose**: Data persistence and retrieval
-**Location**: `src/utils/command-helpers.ts, src/core/services/mcp-handlers/utils.ts`
+**Location**: `src/core/services/edge-store.ts, src/core/analyzer/vector-index.ts, src/core/decisions/atomic-store.ts`
 
 ## Data Flow
 

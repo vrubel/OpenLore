@@ -8,8 +8,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { confinedWriteFileSync } from '../../utils/path-confinement.js';
 
 export type Condition = 'with' | 'without';
 
@@ -28,18 +28,29 @@ export interface Metrics {
   error?: string;
 }
 
-/** Parse a `claude -p --output-format json` result blob into raw metrics (no scoring). */
+/** Coerce any value to a finite number, falling back to 0 (NaN/Infinity/non-numeric → 0). */
+const finite = (v: unknown): number => {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
+ * Parse a `claude -p --output-format json` result blob into raw metrics (no
+ * scoring). Every numeric is coerced through `finite()` so a malformed agent
+ * payload (e.g. a non-numeric `total_cost_usd`) can never propagate NaN/Infinity
+ * downstream into the scorecard or the JSON contract.
+ */
 export function parseAgentJson(raw: string): Omit<Metrics, 'correct'> {
   const j = JSON.parse(raw) as Record<string, unknown>;
   const usage = (j.usage ?? {}) as Record<string, number>;
-  const fresh = (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+  const fresh = finite(usage.input_tokens) + finite(usage.cache_creation_input_tokens);
   return {
     freshInputTokens: fresh,
-    cacheReadTokens: usage.cache_read_input_tokens ?? 0,
-    outputTokens: usage.output_tokens ?? 0,
-    costUsd: Number(j.total_cost_usd ?? 0),
-    numTurns: Number(j.num_turns ?? 0),
-    durationMs: Number(j.duration_ms ?? 0),
+    cacheReadTokens: finite(usage.cache_read_input_tokens),
+    outputTokens: finite(usage.output_tokens),
+    costUsd: finite(j.total_cost_usd),
+    numTurns: finite(j.num_turns),
+    durationMs: finite(j.duration_ms),
     answer: String(j.result ?? ''),
   };
 }
@@ -78,7 +89,7 @@ export const claudeRunner: AgentRunner = (input) => {
   ];
   if (input.systemPrompt) args.push('--append-system-prompt', input.systemPrompt);
   try {
-    return execFileSync('claude', args, { cwd: input.cwd, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024 });
+    return execFileSync('claude', args, { cwd: input.cwd, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, windowsHide: true });
   } catch (err) {
     // Some non-zero exits still emit the result JSON on stdout.
     const e = err as { stdout?: Buffer | string };
@@ -94,16 +105,16 @@ export function writeProveMcpConfigs(
   cliEntry: string,
 ): { withPath: string; withoutPath: string; systemPrompt: string } {
   const withPath = join(workDir, 'openlore-prove-with.json');
-  writeFileSync(
+  confinedWriteFileSync(
+    workDir,
     withPath,
     JSON.stringify(
       { mcpServers: { openlore: { command: 'node', args: [cliEntry, 'mcp', '--no-watch-auto', '--preset', 'navigation'] } } },
       null, 2,
     ),
-    'utf-8',
   );
   const withoutPath = join(workDir, 'openlore-prove-without.json');
-  writeFileSync(withoutPath, JSON.stringify({ mcpServers: {} }, null, 2), 'utf-8');
+  confinedWriteFileSync(workDir, withoutPath, JSON.stringify({ mcpServers: {} }, null, 2));
   return { withPath, withoutPath, systemPrompt: ORIENT_NUDGE };
 }
 

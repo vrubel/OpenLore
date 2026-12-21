@@ -15,6 +15,12 @@ import {
 } from '../constants.js';
 import { lookupPricing } from '../core/services/llm-service.js';
 import type { LLMContext } from '../core/analyzer/artifact-generator.js';
+import {
+  resolveGenerationProvider,
+  type ProviderName,
+} from '../core/runtime/llm-provider-resolution.js';
+
+export type { ProviderName };
 
 /**
  * Check whether a file or directory exists at the given path.
@@ -70,14 +76,18 @@ export function formatDuration(ms: number): string {
 /**
  * Format an elapsed time (ms) as a human-readable age string.
  * @example formatAge(30000)    // "just now"
+ * @example formatAge(90000)    // "1 minute ago"
  * @example formatAge(300000)   // "5 minutes ago"
  * @example formatAge(7200000)  // "2 hours ago"
  */
 export function formatAge(ms: number): string {
   if (ms < 60_000) return 'just now';
-  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)} minutes ago`;
-  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)} hours ago`;
-  return `${Math.floor(ms / 86_400_000)} days ago`;
+  // Singular when it is one. "1 minutes ago" had been invisible in a one-line discovery
+  // message; `openlore status` now prints this in a panel of prose, where it reads as a bug.
+  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'} ago`;
+  if (ms < 3_600_000) return plural(Math.floor(ms / 60_000), 'minute');
+  if (ms < 86_400_000) return plural(Math.floor(ms / 3_600_000), 'hour');
+  return plural(Math.floor(ms / 86_400_000), 'day');
 }
 
 /**
@@ -88,8 +98,6 @@ export function parseList(value: string): string[] {
   return value.split(',').map((s) => s.trim()).filter(Boolean);
 }
 
-export type ProviderName = 'anthropic' | 'openai' | 'openai-compat' | 'gemini' | 'claude-code' | 'mistral-vibe' | 'copilot' | 'gemini-cli' | 'cursor-agent' | 'gigacode' | 'qwen';
-
 /**
  * Resolve the LLM provider and base URL from environment variables.
  * Returns null when no key is found, allowing callers to handle the error their own way.
@@ -97,32 +105,12 @@ export type ProviderName = 'anthropic' | 'openai' | 'openai-compat' | 'gemini' |
  * Priority: ANTHROPIC_API_KEY > GEMINI_API_KEY > OPENAI_COMPAT_API_KEY > OPENAI_API_KEY
  */
 export function resolveLLMProvider(openloreConfig?: {
-  generation?: { provider?: string; openaiCompatBaseUrl?: string };
+  generation?: { provider?: string; model?: string; openaiCompatBaseUrl?: string };
 }): { provider: ProviderName; openaiCompatBaseUrl?: string } | null {
-  const anthropicKey = process.env.ANTHROPIC_API_KEY;
-  const geminiKey = process.env.GEMINI_API_KEY;
-  const openaiCompatKey = process.env.OPENAI_COMPAT_API_KEY;
-  const openaiKey = process.env.OPENAI_API_KEY;
-
-  const configProvider = openloreConfig?.generation?.provider as ProviderName | undefined;
-
-  // These providers don't need an API key
-  if (configProvider === 'claude-code' || configProvider === 'mistral-vibe' || configProvider === 'copilot' || configProvider === 'gemini-cli' || configProvider === 'cursor-agent' || configProvider === 'gigacode' || configProvider === 'qwen') {
-    return { provider: configProvider };
-  }
-
-  if (!anthropicKey && !geminiKey && !openaiCompatKey && !openaiKey) return null;
-
-  const envProvider: ProviderName = anthropicKey ? 'anthropic'
-    : geminiKey ? 'gemini'
-    : openaiCompatKey ? 'openai-compat'
-    : 'openai';
-
-  const provider = configProvider ?? envProvider;
-  const openaiCompatBaseUrl = process.env.OPENAI_COMPAT_BASE_URL
-    ?? openloreConfig?.generation?.openaiCompatBaseUrl;
-
-  return { provider, openaiCompatBaseUrl };
+  const resolved = resolveGenerationProvider(openloreConfig);
+  return resolved
+    ? { provider: resolved.provider, openaiCompatBaseUrl: resolved.openaiCompatBaseUrl }
+    : null;
 }
 
 /**

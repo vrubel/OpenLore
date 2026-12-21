@@ -29,14 +29,25 @@ export const OPENLORE_BACKUPS_SUBDIR = 'backups';
 /** Generation intermediate files sub-directory */
 export const OPENLORE_GENERATION_SUBDIR = 'generation';
 
-/** Run metadata sub-directory */
-export const OPENLORE_RUNS_SUBDIR = 'runs';
+/** Persisted `openlore prove` scorecards sub-directory */
+export const OPENLORE_PROVE_SUBDIR = 'prove';
+
+/** Relative path to the persisted prove-scorecards directory */
+export const OPENLORE_PROVE_REL_PATH = `${OPENLORE_DIR}/${OPENLORE_PROVE_SUBDIR}`;
 
 /** Config file name inside OPENLORE_DIR */
 export const OPENLORE_CONFIG_FILENAME = 'config.json';
 
 /** Relative path to the openlore config file */
 export const OPENLORE_CONFIG_REL_PATH = `${OPENLORE_DIR}/${OPENLORE_CONFIG_FILENAME}`;
+
+/** Version-controlled identities frozen by enforcement.policy (change: add-enforcement-baseline-ratchet). */
+export const ENFORCEMENT_BASELINE_FILENAME = 'enforcement-baseline.jsonl';
+export const ENFORCEMENT_BASELINE_REL_PATH = `${OPENLORE_DIR}/${ENFORCEMENT_BASELINE_FILENAME}`;
+
+/** Version-controlled accepted public-surface breakages (change: add-public-surface-acceptance-baseline). */
+export const PUBLIC_SURFACE_BASELINE_FILENAME = 'public-surface-baseline.jsonl';
+export const PUBLIC_SURFACE_BASELINE_REL_PATH = `${OPENLORE_DIR}/${PUBLIC_SURFACE_BASELINE_FILENAME}`;
 
 /** Relative path to the analysis output directory */
 export const OPENLORE_ANALYSIS_REL_PATH = `${OPENLORE_DIR}/${OPENLORE_ANALYSIS_SUBDIR}`;
@@ -82,6 +93,14 @@ export const ARTIFACT_SOURCE_STAMPS = 'source-stamps.json';
 /** In distributed mode this is a logical address for root checks, never a graph file. */
 export const SNAPSHOT_GRAPH = process.env.PDLC_TRANSPORT === 'distributed';
 export const ARTIFACT_CALL_GRAPH_DB = SNAPSHOT_GRAPH ? 'call-graph.pg' : 'call-graph.db';
+/** Factual origin of the live analysis corpus (`source-derived` or `imported`). */
+export const ARTIFACT_ANALYSIS_ORIGIN = 'analysis-origin.json';
+/** The once-per-session slim digest beside `CODEBASE.md` (change: adopt-agent-context-interop). */
+export const ARTIFACT_SLIM_DIGEST = 'CODEBASE.slim.md';
+
+
+/** Filename for the index integrity attestation (change: add-index-integrity-attestation) */
+export const ARTIFACT_INDEX_ATTESTATION = 'index-attestation.json';
 
 /** Filename for the repository map artifact (saved by RepositoryMapper) */
 export const ARTIFACT_REPOSITORY_MAP = 'repository-map.json';
@@ -114,8 +133,57 @@ export const ARTIFACT_UI_INVENTORY = 'ui-inventory.json';
 /** Filename for the environment variable inventory artifact */
 export const ARTIFACT_ENV_INVENTORY = 'env-inventory.json';
 
+/** Filename for the datastore access index: which code reads and writes each table (change: add-datastore-access-graph) */
+export const ARTIFACT_DATASTORE_ACCESS = 'datastore-access.json';
+
+/** Filename for the codebase style fingerprint artifact (change: add-codebase-style-fingerprint) */
+export const ARTIFACT_STYLE_FINGERPRINT = 'style-fingerprint.json';
+
+/** Filename for the per-file parse-health artifact (change: add-parse-health-boundary-disclosure) */
+export const ARTIFACT_PARSE_HEALTH = 'parse-health.json';
+
+/**
+ * Filename for the skipped-tracked-source artifact (change: index-committed-build-sources): the
+ * source files git tracks that the walk did not index, each with the skip reason. A fail-soft
+ * disclosure sidecar like `parse-health.json`: absent means the walk skipped no tracked source,
+ * so a clean repository pays nothing. Read by every answer that can report a symbol as not found,
+ * which names the file and the reason instead of "no function matching".
+ */
+export const ARTIFACT_SKIPPED_SOURCE = 'skipped-source.json';
+
+/**
+ * Filename for the dynamic-boundary site artifact (change: disclose-dynamic-boundary-regions).
+ * A fail-soft disclosure sidecar like `parse-health.json`: absent when the repository records no
+ * site, so every consumer reads "no artifact" as "no boundary" and a clean repo pays nothing.
+ */
+export const ARTIFACT_DYNAMIC_BOUNDARY = 'dynamic-boundary.json';
+
+/**
+ * Filename for the log and error message template index (change: add-log-anchor-conclusions):
+ * the ordered constant parts of each logging call and thrown message, by file. Written whenever
+ * analyze walked a file of a template language; absent means "not indexed", never "no template".
+ */
+export const ARTIFACT_LOG_TEMPLATES = 'log-templates.json';
+
+/**
+ * Filename for the cross-language binding index (change: add-ffi-boundary-edges): each declared
+ * binding (napi-rs, pyo3, wasm-bindgen, cgo) and each computed foreign-name site, by file. Absent
+ * when the repository has none. Read by the watcher (to join a changed caller to an unchanged
+ * binding) and by the conclusions that disclose computed foreign names.
+ */
+export const ARTIFACT_FFI_BINDINGS = 'ffi-bindings.json';
+
 /** Filename for the external package inventory artifact */
 export const ARTIFACT_EXTERNAL_PACKAGES = 'external-packages.json';
+
+/**
+ * Filename for the precomputed reachability structure — SCC condensation, topological
+ * order, and CSR forward/backward adjacency over the resolved call graph
+ * (change: optimize-reachability-precompute). Bound to the `llm-context.json` it was
+ * built from by a content digest; a mismatch means "rebuild in memory", never "serve
+ * the stale one".
+ */
+export const ARTIFACT_TRAVERSAL_INDEX = 'traversal-index.json';
 
 // ============================================================================
 // LLM / PROVIDER LIMITS
@@ -129,6 +197,21 @@ export const MISTRAL_VIBE_MAX_CONTEXT_TOKENS = 128_000;
 
 /** Default maximum output tokens for Claude models */
 export const CLAUDE_MAX_OUTPUT_TOKENS = 16_000;
+
+/** Default maximum output tokens for Anthropic API models */
+export const ANTHROPIC_MAX_OUTPUT_TOKENS = 16_000;
+
+/** Default maximum output tokens for OpenAI API models */
+export const OPENAI_MAX_OUTPUT_TOKENS = 16_000;
+
+/** Default maximum output tokens for OpenAI-compatible API models */
+export const OPENAI_COMPAT_MAX_OUTPUT_TOKENS = 16_000;
+
+/** Default maximum output tokens for the Copilot API proxy */
+export const COPILOT_MAX_OUTPUT_TOKENS = 16_000;
+
+/** Default maximum output tokens for Gemini API models */
+export const GEMINI_MAX_OUTPUT_TOKENS = 8_192;
 
 /** Default maximum output tokens for Mistral Vibe */
 export const MISTRAL_VIBE_MAX_OUTPUT_TOKENS = 4_096;
@@ -152,8 +235,32 @@ export const DEFAULT_DRIFT_MAX_FILES = 100;
 /** How old (ms) an analysis can be before being considered stale (1 hour) */
 export const ANALYSIS_STALE_THRESHOLD_MS = 60 * 60 * 1000;
 
-/** How old (ms) an analysis can be before being re-used in 'run' (1 hour) */
-export const ANALYSIS_REUSE_THRESHOLD_MS = 60 * 60 * 1000;
+/**
+ * Explicit-stale-region size that trips a read-path background repair
+ * (change: make-index-self-healing). At or above this many files marked stale by
+ * a budget-exceeded incremental update, the read path schedules the same
+ * at-most-once background rebuild instead of serving an ever-growing stale region.
+ * 1 = any explicit staleness heals; kept as a named constant so the threshold is
+ * tunable without touching the trigger logic.
+ */
+export const STALE_REGION_REPAIR_THRESHOLD = 1;
+
+/**
+ * How many offending paths the fingerprint byte-budget error names (issue #504).
+ * The budget aborts mid-read, so the message is the only place a user learns what
+ * filled it; without a list they are left scanning the filesystem by hand. Kept
+ * small deliberately: the entries are disjoint subtrees ordered by size, so the
+ * first few already account for the overflow, and a long list in an error message
+ * is skimmed rather than read.
+ */
+export const FINGERPRINT_BUDGET_TOP_OFFENDERS = 5;
+
+/**
+ * Smallest share of the corpus a path must hold to be named as a byte-budget offender.
+ * Below it a path is filler, not a cause: `src/a.ts (17 B)` beside a 1.3 GB directory
+ * tells a user nothing they can act on.
+ */
+export const FINGERPRINT_BUDGET_OFFENDER_MIN_SHARE = 0.01;
 
 /** Grace period after consolidation during which the gate skips the no_decisions_recorded check (1 hour) */
 export const CONSOLIDATION_GRACE_PERIOD_MS = 60 * 60 * 1000;
@@ -195,6 +302,26 @@ export const MCP_TOOL_TIMEOUT_OVERRIDES: Record<string, number> = {
 /** Byte budget for a single MCP tool result before deterministic truncation. */
 export const MCP_TOOL_MAX_BYTES = 256 * 1024;
 
+// ── MCP tool-surface defaults (change: default-to-lean-tool-surface) ─────────────
+/**
+ * The default MCP surface wired when no `--preset` is given: the `substrate`
+ * preset — the navigation graph-traversal core PLUS the governance READS
+ * (recall + verify_claim + blast_radius) that give an out-of-box agent the read face
+ * on top of navigation (the write face — remember + record_decision — stays opt-in). Flipped
+ * from `navigation` after the DefaultSurfaceRevealsAllFaces benchmark (decision
+ * c79ec7ca, superseding ADR-0022 a6c916ed): across two models and both repo tiers the
+ * wider surface showed NO task-completion or selection-accuracy regression and stayed
+ * within the token-economy budget, while navigation alone hid the governance face from
+ * a default install. Breadth beyond substrate stays opt-in (`--preset full`); the lean
+ * navigate-only core stays a one-flag reversible escape (`--preset navigation`).
+ * Defined here — not in mcp.ts — so the lightweight install adapters can name the
+ * default without importing the heavy MCP module. Single source of truth.
+ */
+export const LEAN_DEFAULT_PRESET = 'substrate';
+/** Explicit selector that restores the full `TOOL_DEFINITIONS` surface (and its alias). */
+export const FULL_PRESET = 'full';
+export const FULL_PRESET_ALIAS = 'all';
+
 /** Maximum search query length (characters) */
 export const MAX_QUERY_LENGTH = 1_000;
 
@@ -222,27 +349,76 @@ export const GENERATION_OUTPUT_RATIO = 0.4;
 // DEFAULT MODELS (per provider)
 // ============================================================================
 
+/**
+ * gpt-6-luna, and its context window from OpenAI's model page (1,050,000 tokens). The id is a
+ * constant of its own because the window belongs to THIS model, not to whichever model happens to
+ * be the OpenAI default: OpenAIProvider keeps its gpt-4o-class 128,000 for every other model, gpt-6
+ * models included, since only this one's window is evidenced. Too low a local ceiling refuses work
+ * the API would take, which is visible and recoverable; too high a one promises a window the model
+ * may not have.
+ */
+export const GPT6_LUNA_MODEL_ID = 'gpt-6-luna';
+export const GPT6_LUNA_MAX_CONTEXT_TOKENS = 1_050_000;
+
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-6';
-export const DEFAULT_OPENAI_MODEL = 'gpt-4o';
+export const DEFAULT_OPENAI_MODEL = GPT6_LUNA_MODEL_ID;
 export const DEFAULT_OPENAI_COMPAT_MODEL = 'mistral-large-latest';
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.0-flash';
+/**
+ * Left on gpt-4o deliberately (#873): this one goes through the copilot-api proxy to GitHub's
+ * Copilot catalog, not to the OpenAI API, so OpenAI's 14 Jan 2027 shutdown does not decide its
+ * fate. Which date does has not been checked.
+ */
 export const DEFAULT_COPILOT_MODEL = 'gpt-4o';
-/** Lighter model used for interactive chat (lower cost, faster) */
-export const DEFAULT_CHAT_OPENAI_MODEL = 'gpt-4o-mini';
+/**
+ * Model used for interactive chat. gpt-6-luna is OpenAI's named replacement for both gpt-4o and
+ * gpt-4o-mini, so this is the same id as DEFAULT_OPENAI_MODEL today; the two stay separate
+ * constants so chat can move to a lighter model again without moving generation.
+ */
+export const DEFAULT_CHAT_OPENAI_MODEL = GPT6_LUNA_MODEL_ID;
+/**
+ * Model-name prefix of OpenAI's gpt-6 models, matched case-insensitively against the model id as
+ * configured. Two request-shape differences from gpt-4o on Chat Completions:
+ *
+ * - Function calling. OpenAI's model page states it outright: "Chat Completions supports function
+ *   calling only with `reasoning_effort` set to `none`." The default effort is `medium`.
+ * - `max_completion_tokens` in place of `max_tokens`, and a temperature other than 1 only at
+ *   `reasoning_effort: 'none'`. Not in the model page; measured against the live API on
+ *   2026-12-08 (#886), where `max_tokens` and a temperature of 0.3 at the default effort each
+ *   returned 400, and `max_completion_tokens` with `reasoning_effort: 'none'` and a temperature
+ *   of 0.3 returned 200.
+ *
+ * Applied to OpenAIProvider and the chat loop, the two paths that reach api.openai.com by default.
+ * NOT applied to OpenAICompatibleProvider or CopilotProvider, which still send `max_tokens`, and a
+ * vendor-prefixed id (`openai/gpt-6-luna`) does not match this prefix at all — a gpt-6 model
+ * configured through either route is not adjusted for. #873 scoped the change to the defaults.
+ */
+export const OPENAI_GPT6_MODEL_PREFIX = 'gpt-6';
 
 // ============================================================================
 // DOCTOR / ENVIRONMENT CHECKS
 // ============================================================================
 
 /**
- * Minimum Node.js version required. The floor is 22.5, not 20: the EdgeStore
- * refactor moved onto `node:sqlite` / `DatabaseSync`, which is unavailable
- * before Node 22.5 (and matches `engines.node` in package.json). doctor checks
- * the minor version so a `.nvmrc`-pinned Node 20 shell fails fast with a clear
- * `nvm use` remediation instead of a cryptic module-load crash (Spec 26 B7).
+ * Minimum Node.js version required. The floor is 22.22, not 20: the EdgeStore
+ * uses `node:sqlite` / `DatabaseSync`, and runtime dependencies require Node
+ * 22.22 or newer (chokidar 6). `node:sqlite` was available only behind `--experimental-sqlite`
+ * until Node 22.13.0 / 23.4.0 (unflagged in nodejs/node#55854), and nothing in the
+ * tree passes that flag. Must equal the
+ * FLOOR declared by `engines.node` in package.json and `MIN_NODE` in
+ * node-version-guard.ts (a test asserts all three).
+ *
+ * `engines.node` is a two-branch range (`^22.22.0 || >=23.5.0`) rather than a bare
+ * `>=22.22.0`, because that floor alone also admits 23.0-23.4, where `node:sqlite`
+ * was still flagged. The 23.x branch sits at 23.5 rather than 23.4 because
+ * @inquirer/prompts requires it. This constant is the 22.x floor; the capability
+ * probe below is what actually rejects a version that satisfies the arithmetic but
+ * cannot load the builtin. doctor checks the minor version AND probes `node:sqlite`
+ * so an unsupported Node fails fast with a clear `nvm use` remediation instead of
+ * a cryptic module-load crash (Spec 26 B7).
  */
 export const MIN_NODE_MAJOR_VERSION = 22;
-export const MIN_NODE_MINOR_VERSION = 5;
+export const MIN_NODE_MINOR_VERSION = 22;
 
 /** Analysis age (hours) beyond which doctor warns it may be stale */
 export const ANALYSIS_AGE_WARNING_HOURS = 24;
@@ -271,6 +447,13 @@ export const DEFAULT_LLM_TIMEOUT_MS = 120_000;
 
 /** Default cost warning threshold (USD) */
 export const DEFAULT_LLM_COST_WARNING_THRESHOLD = 10.0;
+
+/**
+ * Local LLM request logs retain at most the same six 50 MB generations as
+ * telemetry (change: harden-llm-log-and-telemetry-honesty).
+ */
+export const LLM_LOG_RETENTION_MAX_BYTES = 6 * 50 * 1024 * 1024;
+export const LLM_LOG_RETENTION_MAX_FILES = 6;
 
 /** Fraction of max context tokens at which a warning is emitted */
 export const CONTEXT_LIMIT_WARNING_RATIO = 0.9;
@@ -380,6 +563,9 @@ export const RISK_SCORE_MEDIUM_THRESHOLD = 45;
 /** Fan-out at or above which a function is treated as a god-function */
 export const GOD_FUNCTION_FAN_OUT_THRESHOLD = 8;
 
+/** Minimum internal fan-in for a function to be classified as a structural hub. */
+export const HUB_THRESHOLD = 5;
+
 /** Fan-out threshold for SRP (single-responsibility) refactoring recommendation */
 export const REFACTOR_SRP_FAN_OUT_THRESHOLD = 5;
 
@@ -403,6 +589,11 @@ export const TRACE_PATH_DEFAULT_MAX_DEPTH = 6;
 
 /** Maximum number of paths returned by trace_execution_path */
 export const TRACE_PATH_MAX_PATHS = 10;
+/**
+ * Upper bound on DFS node expansions in one trace_execution_path call. The search is
+ * synchronous, so it must stay bounded or it blocks the whole MCP server.
+ */
+export const TRACE_PATH_EXPANSION_BUDGET = 200_000;
 
 /** Criticality score weight for fan-in */
 export const CRITICALITY_FAN_IN_WEIGHT = 3;
@@ -580,6 +771,8 @@ export const DECISIONS_PENDING_FILE = 'pending.json';
  * the tree's reach (PDLC-3414). An older binary ignores the variable.
  */
 export const OWNED_CONSOLIDATION_ENV = 'OPENLORE_OWNED_CONSOLIDATION';
+/** Filename for the append-only decision transition ledger (JSONL, one entry per status transition) */
+export const DECISIONS_LEDGER_FILE = 'ledger.jsonl';
 
 /** Sub-directory inside OPENLORE_DIR where code-anchored agent memory (notes) is stored */
 export const OPENLORE_MEMORY_SUBDIR = 'memory';
@@ -627,10 +820,36 @@ export const WATCH_BULK_THRESHOLD = 25;
 export const WATCH_EMBED_FILE_CEILING = 5000;
 
 /**
+ * Above this many files in the tree, a BACKGROUND auto-init build sheds its
+ * semantic-embedding pass and builds signatures + the keyword (BM25) index only,
+ * disclosing the degradation (change: unify-onboarding-entrypoint).
+ *
+ * Deliberately the same number as {@link WATCH_EMBED_FILE_CEILING}: it is the same
+ * judgment — "this tree is too big to embed continuously in the background" — and
+ * two constants for one judgment would drift. An EXPLICIT `openlore analyze` is
+ * never degraded by this ceiling; the user asked for it.
+ */
+export const AUTO_INIT_DEGRADED_FILE_CEILING = WATCH_EMBED_FILE_CEILING;
+
+/**
  * Quiet period (ms) after a detected VCS bulk operation (.git/HEAD or index
  * churn) before a single coalesced refresh runs, so the whole op settles first.
  */
 export const WATCH_VCS_SETTLE_MS = 750;
+
+/**
+ * Per-changed-file work budget for the incremental call-graph closure
+ * (change: fix-transitive-incremental-staleness). Caps how many OTHER files a
+ * single save re-parses to keep the graph converged with `analyze --force`:
+ * the changed file's direct callers PLUS prior non-callers whose previously-
+ * `external` call sites a newly-added symbol should now bind. Replaces the old
+ * fixed depth-1 `CALLER_REPARSE_LIMIT` of 10. When the closure exceeds this
+ * budget (a hub change), the un-recomputed files are marked explicitly `stale`
+ * rather than silently left divergent — sound over-approximation. Large enough
+ * to converge ordinary edits in one pass; small enough that a hub edit degrades
+ * to the honest stale flag instead of stalling the watch loop.
+ */
+export const INCREMENTAL_CLOSURE_BUDGET = 40;
 
 /**
  * Max number of raw call edges a `conclusion`-class MCP tool may include as
@@ -639,6 +858,14 @@ export const WATCH_VCS_SETTLE_MS = 750;
  * Tunable in one place so the bound stays consistent across the surface.
  */
 export const MAX_PROVENANCE_EDGES = 25;
+
+/**
+ * Ranked functions `orient` draws from when a `tokenBudget` is set (change:
+ * refine-orient-context-budgeting). Without a budget the entry cap (`limit`, at most 20) decides; with
+ * one the budget decides, over this bounded pool — the previous search width (`limit` × 3 at the
+ * largest limit). A bound on work, not a tuning weight.
+ */
+export const ORIENT_BUDGET_CANDIDATE_POOL = 60;
 
 // ============================================================================
 // PAGERANK
@@ -656,3 +883,234 @@ export const PAGERANK_CONVERGENCE_TOLERANCE = 1e-6;
 
 /** Hard cap on power-iteration passes — a termination bound, not a tuning weight. */
 export const PAGERANK_MAX_ITERATIONS = 100;
+
+// ============================================================================
+// PASS-1 EXTRACTION POOL
+// ============================================================================
+// Bounds for the worker-thread lane that runs per-file tree-sitter extraction
+// (change: optimize-parallel-extraction-pool). Pass 1 is embarrassingly parallel
+// per file; these are the only tuning knobs — everything else about the lane is a
+// determinism or fail-soft rule, not a weight.
+
+/**
+ * Hard ceiling on extraction worker threads, regardless of core count. Each worker
+ * holds its own tree-sitter parsers and grammar handles (native `.node` bindings
+ * plus, for Dart, an isolated web-tree-sitter WASM heap), so pool size is
+ * bounded by memory, not just cores. Beyond this the marginal parse throughput no
+ * longer pays for the resident grammar set.
+ */
+export const EXTRACTION_POOL_MAX = 8;
+
+/**
+ * Minimum Pass-1 file count before the pool is worth starting. Below this the worker
+ * spawn + module-load cost exceeds the parse work the pool would absorb, so small builds
+ * stay on the serial lane.
+ *
+ * This is a cost heuristic, not a safety boundary. The watcher's per-save subset rebuild can
+ * exceed it (its closure budget alone is INCREMENTAL_CLOSURE_BUDGET files) and so does use
+ * the pool — measured on this repo, a 33-file subset rebuild goes 516ms serial → 292ms
+ * pooled, so it is a win on the interactive path too. What bounds the daemon's exposure is
+ * EXTRACTION_POOL_MAX applied per PROCESS, not this floor.
+ */
+export const EXTRACTION_POOL_MIN_FILES = 32;
+
+/**
+ * How long a freshly spawned extraction worker has to load its modules, pass its parse
+ * probe, and report ready. A worker that neither reports ready nor dies within this window
+ * (a hung module load or grammar dlopen) is dropped from the pool rather than allowed to
+ * stall analyze — a liveness bound, not a performance weight. Kept modest because this is
+ * also the stall an environment where workers CANNOT start pays before falling back: a
+ * healthy worker reports ready in well under a second, so a slow one is a broken one.
+ */
+export const EXTRACTION_POOL_STARTUP_TIMEOUT_MS = 10_000;
+
+/**
+ * How long a worker has to answer for ONE file before it is retired and that file is
+ * re-extracted on the main thread. Deliberately generous — a pathological source file can
+ * legitimately take seconds to parse, and a false timeout costs correctness nothing but
+ * does cost the pool a worker. The serial lane needs no equivalent bound because it cannot
+ * go silent; a wedged worker emits neither a reply nor an exit, so without this the pass
+ * would wait on it forever while its siblings finish and the process looks idle.
+ */
+export const EXTRACTION_POOL_REQUEST_TIMEOUT_MS = 120_000;
+
+/**
+ * How long to wait for a terminated extraction worker to actually exit before reclaiming its
+ * slot in the process budget anyway. V8 can only interrupt a thread at a JS boundary, so a
+ * thread wedged inside a synchronous native call may never exit; waiting forever would turn
+ * cleanup into the hang the other deadlines exist to prevent.
+ */
+export const EXTRACTION_POOL_TERMINATE_TIMEOUT_MS = 5_000;
+
+/**
+ * How many worker-reported FAILURES may be re-checked on the main thread before the pool is
+ * retired for the rest of the build (change: fix-recheck-failed-worker-extractions).
+ *
+ * A worker's failure is never a verdict about the FILE — only the main thread's own attempt is —
+ * so every worker failure costs a second extraction of that file. This is the bound on that
+ * DUPLICATED work, not a bound on completeness: past the cap the pool stops claiming files and
+ * the remainder runs on the main thread ONCE, so the worst case is roughly one serial pass plus
+ * this many double-extracted files, and never a file missing from the graph.
+ *
+ * Sized so no healthy build can reach it (a worker failure is a rare event) while a
+ * systematically broken lane is abandoned early rather than shadowing the whole repository.
+ *
+ * Approximate by one round of concurrency, deliberately: a worker already holding a file when the
+ * cap fires still answers for it, so the realized count can exceed this by up to one per worker.
+ * Serializing the decision would buy an exact number at the cost of the lane's parallelism, and
+ * the disclosure reports the count actually re-checked rather than this constant.
+ */
+export const EXTRACTION_POOL_FAILURE_RECHECK_CAP = 128;
+
+/**
+ * Wall-clock ceiling on the whole EXTRACTION of ONE file — the tree-sitter parse AND every
+ * post-parse phase the language extractor runs over the tree (changes:
+ * fix-analyze-native-abort-and-file-cost-budget, bound-large-literal-extraction).
+ *
+ * `MAX_READ_SIZE` bounds how much of a file is read; nothing bounded how long one file may
+ * be *worked on*. A 300 KB file of a repeated unterminated block-comment opener parses for
+ * 84 s and yields a 100,002-deep tree — measured, not hypothetical — and a minified bundle
+ * or generated client in an ordinary repository reaches the same path. So the parse itself
+ * is bounded, in-band: tree-sitter checks this deadline inside its own parse loop and
+ * returns no tree, which is the only bound that can actually interrupt a synchronous native
+ * parse (a `setTimeout` cannot preempt one, and terminating a worker mid-parse is what turns
+ * the failure into a process-level abort).
+ *
+ * It bounds the parse ALONE no longer, and the rename says so. A generated `demo.pb.go`
+ * parsed in milliseconds and then spent 82 s in a post-parse tree walk, so this constant
+ * read as a 20 s per-file bound while an 82 s file sailed through undisclosed. The clock now
+ * starts when the file enters `dispatchFileExtract` and is checked at cooperative checkpoints
+ * through every phase — see `extraction-budget.ts` for which, and for what a cooperative
+ * bound can and cannot promise.
+ *
+ * Generous on purpose: it is a runaway bound, not a performance weight. The slowest file in
+ * this repository extracts in well under a second, and the largest ordinary generated files
+ * measured (1.5 MB) stay far below it — so no real source file is affected, and any file that
+ * IS abandoned is disclosed with its elapsed time rather than silently dropped. Override with
+ * `OPENLORE_PARSE_BUDGET_MS`; `0` disables the bound entirely.
+ *
+ * The OVERRIDE keeps its original name: it is an operator-facing contract that appears in
+ * documented runbooks, and renaming an environment variable to match an internal rename would
+ * silently ignore the setting of everyone who already uses it.
+ */
+export const PER_FILE_EXTRACTION_BUDGET_MS = 20_000;
+
+/**
+ * Operator override for {@link PER_FILE_EXTRACTION_BUDGET_MS}, in milliseconds. `0` disables the
+ * bound (restoring the pre-change unbounded behavior byte-for-byte).
+ */
+export const PARSE_BUDGET_ENV = 'OPENLORE_PARSE_BUDGET_MS';
+
+/**
+ * How long ONE file's extraction may run before the CLI names it in progress output. Purely a
+ * disclosure threshold — nothing is abandoned at this point — so a user waiting on a slow run
+ * can identify the responsible file without attaching a debugger. Well below
+ * {@link PER_FILE_EXTRACTION_BUDGET_MS} so a file that will eventually be abandoned is named long
+ * before it is.
+ */
+export const SLOW_FILE_DISCLOSURE_MS = 5_000;
+
+/**
+ * Largest HTML file whose inline `<script>` blocks are extracted. Bounds the same-length
+ * char-array allocation in `extractHtmlScripts` (the scan itself is O(N)).
+ *
+ * Shared rather than local to the analyzer because the incremental watcher must apply the SAME
+ * bound: it re-derives a changed file's parse-health record, and without this it would clear a
+ * `size-cap` exclusion the full build had recorded — leaving `doctor` reporting a clean repository
+ * that the next `analyze` excludes a file from again (change:
+ * fix-analyze-native-abort-and-file-cost-budget).
+ */
+export const MAX_HTML_INLINE_SCRIPT_CHARS = 1_000_000;
+/** The same bounded extraction budget applies to Vue/Svelte/Astro script containers. */
+export const MAX_SCRIPT_CONTAINER_CHARS = MAX_HTML_INLINE_SCRIPT_CHARS;
+
+/**
+ * How many files ONE repository-wide source scan may hold open at a time (change:
+ * fix-unbounded-file-scan-oom).
+ *
+ * The enrichment extractors used to fan out with `Promise.all(files.map(...))`, which issues
+ * every read simultaneously — so peak heap was a function of the REPOSITORY's size, not of any
+ * bound, and `analyze` ran five such scans at once. Past a few hundred megabytes of source that
+ * is a fatal OOM rather than a slowdown: V8 dies inside the read-completion path with no partial
+ * result and no diagnosis (issue #302).
+ *
+ * Small on purpose. File scanning is I/O plus regex over the decoded text, and eight concurrent
+ * reads already saturate a local disk; raising it buys no throughput and costs residency
+ * linearly. Bounding concurrency alone is not sufficient — see
+ * {@link SOURCE_SCAN_MAX_FILE_BYTES}, which bounds the other axis.
+ */
+export const SOURCE_SCAN_CONCURRENCY = 8;
+
+/**
+ * Hard ceiling on a source scan's width, whatever a caller asks for (change:
+ * fix-unbounded-file-scan-oom).
+ *
+ * Without it the clamp is one-sided: `mapFilesBounded(paths, fn, 1_000_000)` would open a million
+ * files at once — the exact fan-out this module exists to prevent, from the function that is
+ * supposed to prevent it. A caller asking for more than this is asking for something the module
+ * does not offer, so it is clamped rather than honoured.
+ */
+export const SOURCE_SCAN_MAX_CONCURRENCY = 32;
+
+/**
+ * Largest file a repository-wide source scan will read (change: fix-unbounded-file-scan-oom).
+ *
+ * The companion bound to {@link SOURCE_SCAN_CONCURRENCY}: concurrency bounds how MANY files are
+ * resident, this bounds how large ONE may be. Both are required, because either alone still
+ * admits an OOM — a repository of many ordinary files exhausts the heap through fan-out, and a
+ * repository with one generated blob exhausts it through a single read.
+ *
+ * The multiplier is what makes this small. A scanned file is resident several times over at the
+ * peak: the decoded string, the length-preserving comment mask each parser builds beside it, and
+ * the `split('\n')` line array it measures offsets against. So the real ceiling is roughly
+ * `SOURCE_SCAN_CONCURRENCY × SOURCE_SCAN_MAX_FILE_BYTES × ~5`, and 4 MB keeps that inside a few
+ * hundred megabytes on the default heap.
+ *
+ * 4 MB of hand-written source is on the order of 100,000 lines; a file above it is generated,
+ * minified, or vendored in practice. This is deliberately BELOW the file-walker's 10 MB read cap,
+ * which gates cheap single-pass reads (line counting) rather than multi-copy text scanning.
+ *
+ * A file excluded here is disclosed by `analyze`, never silently dropped, and it is excluded only
+ * from the enrichment inventories (components, schemas, routes, middleware, env vars). The CALL
+ * GRAPH is unaffected — but not automatically, and it is worth saying how. Its route-handler
+ * synthesis calls the same route extractors, so it would have inherited this cap and lost the
+ * edges of every file above it, surfacing live handlers as dead code. It does not, because it
+ * passes those extractors the source it ALREADY holds in memory instead of having them re-read
+ * it: the cap exists to stop a scan allocating, and there is nothing to allocate for text that is
+ * already resident. `bounded-computation.test.ts` fails the build if that wiring is undone.
+ */
+export const SOURCE_SCAN_MAX_FILE_BYTES = 4 * 1024 * 1024;
+
+/** Configuration reviews are opt-in and coalesced at host idle points. */
+export const CONFIGURATION_REVIEW_INTERVAL_MS = 5 * 60 * 1000;
+/** Minimum observed declared-output directory subscriptions for a passive review. */
+export const CONFIGURATION_MATERIAL_WATCH_DIRECTORIES = 50;
+
+/** Bounded, provider-free repository configuration discovery. */
+export const CONFIGURATION_SURVEY_BUDGET = {
+  entries: 10_000,
+  depth: 8,
+  bytes: 1024 * 1024,
+  fileBytes: 64 * 1024,
+  milliseconds: 2000,
+};
+export const CONFIGURATION_HARD_BUDGET = {
+  entries: 50_000,
+  depth: 16,
+  bytes: 4 * 1024 * 1024,
+  fileBytes: 1024 * 1024,
+  milliseconds: 10_000,
+};
+export const CONFIGURATION_SOURCE =
+  /\.(?:[cm]?[jt]sx?|py|go|rs|rb|java|kt|php|cs|c|cpp|h|swift|vue|svelte|astro|graphql|proto)$/;
+// The directory names configuration inspection does not descend used to live here. They moved to
+// the one shared rule (`utils/skip-directories.ts`, `CONFIGURATION_PRUNED_DIRECTORIES`) so
+// the ten scans in this codebase cannot disagree about a tree; this file imports nothing, so the
+// set cannot be composed here (change: index-committed-build-sources).
+
+export const CONFIGURATION_POLICY_VERSION = 1;
+export const CONFIGURATION_MAX_RULES = 100;
+export const CONFIGURATION_MAX_STRING = 1024;
+
+/** A host-owned verification probe must stop waiting and disclose unknown cleanup after this deadline. */
+export const CONFIGURATION_CANARY_TIMEOUT_MS = 5000;

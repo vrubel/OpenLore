@@ -24,10 +24,21 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { TOOL_DEFINITIONS, toolAnnotations } from './mcp.js';
+import { TOOL_DEFINITIONS, toolAnnotations, TOOL_PRESETS } from './mcp.js';
+import { LEAN_DEFAULT_PRESET } from '../../constants.js';
 
 // src/cli/commands/<this> → repo root is three levels up.
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
+// change: default-to-lean-tool-surface — the documented DEFAULT surface count must
+// track the lean default preset (LEAN_DEFAULT_PRESET = substrate since ADR-0023),
+// exactly as the full-surface count tracks TOOL_DEFINITIONS.length. Sourced from the
+// preset so it can't drift.
+const LEAN_DEFAULT_COUNT = TOOL_PRESETS[LEAN_DEFAULT_PRESET].size;
+// The navigation preset is no longer the default (decision c79ec7ca flipped the default
+// to substrate) but is still a documented named preset and a one-flag escape, so docs that
+// cite its size legitimately mention NAV_COUNT alongside the substrate default count.
+const NAV_COUNT = TOOL_PRESETS['navigation'].size;
 
 // Files whose every "<N> tools" mention the regex catches is the live full surface.
 // cli-reference.md: its sole match ("all <count> tools on a fixed port") is the full
@@ -40,25 +51,47 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 // visible preset ("6 tools"), so that known preset size is allowlisted there — the file is
 // still guarded for its full-surface claims (it drifted to "61" while the surface was 62
 // precisely because nothing tied it to the code).
+// The lean default count (navigation size) is allowlisted in the docs that now state
+// it alongside the full surface (change: default-to-lean-tool-surface); a dedicated
+// guard below asserts those docs cite exactly LEAN_DEFAULT_COUNT so it can't drift either.
 const GUARDED_DOCS: Array<{ rel: string; allowPresetCounts?: number[] }> = [
-  { rel: 'README.md' },
-  { rel: 'docs/mcp-tools.md' },
-  { rel: 'docs/cli-reference.md' },
+  { rel: 'README.md', allowPresetCounts: [LEAN_DEFAULT_COUNT, NAV_COUNT] },
+  { rel: 'docs/mcp-tools.md', allowPresetCounts: [LEAN_DEFAULT_COUNT, NAV_COUNT] },
+  // cli-reference.md documents the per-command surfaces: the `substrate` default
+  // (LEAN_DEFAULT_COUNT), the `navigation` escape (NAV_COUNT), and the `minimal`
+  // governance core (6); all are allowlisted preset sizes, while the file is still
+  // guarded for its full-surface claims.
+  { rel: 'docs/cli-reference.md', allowPresetCounts: [LEAN_DEFAULT_COUNT, NAV_COUNT, 6] },
   { rel: 'docs/governance-dogfooding.md' },
-  { rel: 'docs/agent-setup.md', allowPresetCounts: [6] },
-  { rel: 'openspec/specs/cli/spec.md' },
+  { rel: 'docs/agent-setup.md', allowPresetCounts: [LEAN_DEFAULT_COUNT, NAV_COUNT, 6] },
+  { rel: 'openspec/specs/cli/spec.md', allowPresetCounts: [LEAN_DEFAULT_COUNT, NAV_COUNT] },
+  // CLAUDE.md and install.md drifted to a stale "65" (in `not all 65 tools` / `full 65-tool
+  // surface` phrasings) while every guarded doc was green, because they were NOT guarded and
+  // the regex missed the hyphenated `N-tool` form. Both are now guarded and the regex below
+  // catches `N-tool` too, so this class of drift fails CI here.
+  { rel: 'CLAUDE.md', allowPresetCounts: [LEAN_DEFAULT_COUNT, NAV_COUNT] },
+  { rel: 'docs/install.md', allowPresetCounts: [LEAN_DEFAULT_COUNT, NAV_COUNT] },
 ];
+
+// Docs that document the lean DEFAULT surface must cite exactly its preset size, so the
+// default figure is guarded against drift the same way the full count is.
+const LEAN_DEFAULT_DOCS = ['README.md', 'docs/mcp-tools.md'];
 
 describe('documented MCP tool count', () => {
   const expected = TOOL_DEFINITIONS.length;
 
   it.each(GUARDED_DOCS)('the "N tools" full-surface count in $rel matches TOOL_DEFINITIONS.length', ({ rel, allowPresetCounts = [] }) => {
     const text = readFileSync(join(repoRoot, rel), 'utf8');
-    // "58 tools", and also "58 MCP tools" / "58 graph-native tools" — one optional
-    // adjective word is allowed between the count and "tools" (those phrasings drifted
-    // to a stale "50" once precisely because a bare `\d+\s+tools` regex skipped them).
-    // Still excludes "7-tool" (hyphenated preset sizes) and "tool-calls" (no plural).
-    const counts = [...text.matchAll(/(\d+)\s+(?:[A-Za-z][\w-]*\s+)?tools\b/g)].map(m => Number(m[1]));
+    // Two phrasings, by design:
+    //   (a) spaced PLURAL "58 tools" / "58 MCP tools" / "58 graph-native tools" (one optional
+    //       adjective word) — the original.
+    //   (b) hyphenated "58-tool surface" (singular or plural) — added after `full 65-tool
+    //       surface` / `not all 65 tools` drifted unnoticed because the old regex skipped it.
+    // The spaced SINGULAR form is deliberately NOT matched, so the dated historical record
+    // "loading all ~45 MCP tool definitions" stays preserved (not rewritten). Preset sizes
+    // (e.g. "10-tool navigation") are permitted via allowPresetCounts; "tool-calls" (no
+    // leading count) is not matched.
+    const counts = [...text.matchAll(/(\d+)(?:-tools?\b|\s+(?:[A-Za-z][\w-]*\s+)?tools\b)/g)].map(m => Number(m[1]));
     expect(counts.length, `expected at least one "N tools" mention in ${rel}`).toBeGreaterThan(0);
     for (const n of counts) {
       if (allowPresetCounts.includes(n)) continue; // documented preset size, not the full surface
@@ -67,6 +100,19 @@ describe('documented MCP tool count', () => {
     // The full surface must actually be stated — guard against a file that only ever
     // mentions preset sizes (which would let the full-surface count vanish unnoticed).
     expect(counts.includes(expected), `${rel} never states the full surface of ${expected} tools`).toBe(true);
+  });
+});
+
+// change: default-to-lean-tool-surface — the documented lean DEFAULT count must equal
+// the navigation preset size, so neither the default nor the full figure can drift.
+describe('documented lean default tool count', () => {
+  it.each(LEAN_DEFAULT_DOCS)('%s cites the default surface as the substrate preset size', (rel) => {
+    const text = readFileSync(join(repoRoot, rel), 'utf8');
+    const counts = [...text.matchAll(/(\d+)(?:-tools?\b|\s+(?:[A-Za-z][\w-]*\s+)?tools\b)/g)].map(m => Number(m[1]));
+    expect(
+      counts.includes(LEAN_DEFAULT_COUNT),
+      `${rel} should state the lean default surface of ${LEAN_DEFAULT_COUNT} tools (the ${LEAN_DEFAULT_PRESET} preset size); update it if the preset membership changed`,
+    ).toBe(true);
   });
 });
 

@@ -27,6 +27,7 @@
  * POSIX only: the stand-in is a shell script, and process groups do not exist on
  * Windows. The Windows path (`taskkill /T`) is not exercised here.
  */
+import { getDefaultConfig } from '../../core/services/config-manager.js';
 import { describe, it, expect, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, existsSync, readdirSync, rmSync, realpathSync } from 'node:fs';
@@ -142,7 +143,7 @@ async function stage(): Promise<Stage> {
   const bin = join(base, 'bin');
   mkdirSync(join(proj, '.openlore'), { recursive: true });
   mkdirSync(bin);
-  writeFileSync(join(proj, '.openlore', 'config.json'), JSON.stringify({ version: '1.0.0', generation: { provider: 'qwen' } }));
+  writeFileSync(join(proj, '.openlore', 'config.json'), JSON.stringify({ ...getDefaultConfig('nodejs'), generation: { provider: 'qwen', domains: 'auto' } }));
   // `openlore` on PATH is this tree's CLI: the consolidation runs the code under test.
   writeFileSync(join(bin, 'openlore'), `#!/bin/sh\nexec "${process.execPath}" --import "${TSX_LOADER}" "${CLI}" "$@"\n`);
   chmodSync(join(bin, 'openlore'), 0o755);
@@ -233,7 +234,7 @@ async function stage(): Promise<Stage> {
 /** After the close: the consolidation and its descendants are gone, foreign processes live. */
 async function expectReaped(s: Stage, { siblingSurvives }: { siblingSurvives: boolean }): Promise<void> {
   const leaked = () => [s.consolidation, s.agent, s.agentChild].filter(isAlive);
-  await waitFor(() => leaked().length === 0, 3000);
+  await waitFor(() => !isAlive(s.server) && leaked().length === 0, 3000);
   expect(isAlive(s.server), 'server is still alive').toBe(false);
   expect(leaked(), 'consolidation or its descendants outlived the server').toEqual([]);
   expect(isAlive(s.witness), 'witness outside the tree was hit').toBe(true);
@@ -245,17 +246,17 @@ async function expectReaped(s: Stage, { siblingSurvives }: { siblingSurvives: bo
 
 /**
  * A project whose `openlore` for the consolidation is a stand-in: spawnConsolidateBackground
- * finds the target's `node_modules/.bin/openlore` first. The stand-in ignores SIGTERM,
+ * finds it on the operator's PATH outside the target repository. The stand-in ignores SIGTERM,
  * starts a child of its own and waits; its pid and the child's land in the returned mark.
  */
-function standInProject(prefix: string): { proj: string; mark: string } {
+function standInProject(prefix: string): { proj: string; mark: string; binDir: string } {
   const base = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   dirs.push(base);
   const proj = join(base, 'proj');
-  const binDir = join(proj, 'node_modules', '.bin');
+  const binDir = join(base, 'bin');
   mkdirSync(join(proj, '.openlore'), { recursive: true });
   mkdirSync(binDir, { recursive: true });
-  writeFileSync(join(proj, '.openlore', 'config.json'), JSON.stringify({ version: '1.0.0', generation: { provider: 'qwen' } }));
+  writeFileSync(join(proj, '.openlore', 'config.json'), JSON.stringify({ ...getDefaultConfig('nodejs'), generation: { provider: 'qwen', domains: 'auto' } }));
   const mark = join(base, 'consolidation.pids');
   writeFileSync(join(binDir, 'openlore'), [
     '#!/bin/sh',
@@ -266,7 +267,7 @@ function standInProject(prefix: string): { proj: string; mark: string } {
     '',
   ].join('\n'));
   chmodSync(join(binDir, 'openlore'), 0o755);
-  return { proj, mark };
+  return { proj, mark, binDir };
 }
 
 /** A process outside every tree under test, in a group of its own. */
@@ -298,11 +299,11 @@ const exitOf = (child: ChildProcess, ms: number): Promise<{ code: number | null;
 
 describe.skipIf(process.platform === 'win32')('record_decision: the consolidation leaves the host process its own way out', () => {
   it('openlore serve: on SIGTERM the daemon finishes its teardown (serve.json removed, exit code 0)', async () => {
-    const { proj, mark } = standInProject('ol-serve-consolidate-');
+    const { proj, mark, binDir } = standInProject('ol-serve-consolidate-');
     const witness = spawnWitness();
     const token = randomUUID();
-    const daemon = spawn(process.execPath, ['--import', TSX_LOADER, CLI, 'serve', '-d', proj, '--port', '0', '--token', token, '--idle-timeout', '0'],
-      { cwd: proj, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, OPENLORE_TELEMETRY: '0' } });
+    const daemon = spawn(process.execPath, ['--import', TSX_LOADER, CLI, 'serve', '--preset', 'all', '-d', proj, '--port', '0', '--token', token, '--idle-timeout', '0'],
+      { cwd: proj, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PATH: binDir + delimiter + (process.env.PATH ?? ''), OPENLORE_TELEMETRY: '0' } });
     spawned.push(daemon);
     ownPids.add(daemon.pid!);
     let log = '';
@@ -333,11 +334,11 @@ describe.skipIf(process.platform === 'win32')('record_decision: the consolidatio
   }, 90_000);
 
   it('stdio without --exit-on-stdin-close: the server exits once the client closes stdin, as before, and takes the consolidation along', async () => {
-    const { proj, mark } = standInProject('ol-stdio-consolidate-');
+    const { proj, mark, binDir } = standInProject('ol-stdio-consolidate-');
     const witness = spawnWitness();
     // Under --root the watcher stays off, so nothing but stdin keeps the server up.
     const server = spawn(process.execPath, ['--import', TSX_LOADER, CLI, 'mcp', '--root', proj, '--write-root', proj],
-      { cwd: proj, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, OPENLORE_TELEMETRY: '0' } });
+      { cwd: proj, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PATH: binDir + delimiter + (process.env.PATH ?? ''), OPENLORE_TELEMETRY: '0' } });
     spawned.push(server);
     ownPids.add(server.pid!);
     let log = '';

@@ -7,12 +7,13 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { logger } from '../../utils/logger.js';
+import { confinedWriteFile, operatorFileWriteRoot, safeJoin } from '../../utils/path-confinement.js';
 import { readCachedContext } from '../../core/services/mcp-handlers/utils.js';
-import { exportScip, type ExportReport } from '../../core/scip/index.js';
+import type { ExportReport } from '../../core/scip/index.js';
+import { loadOptionalFeature } from '../commands/optional-features.js';
 import type { PackageInfo } from '../../core/scip/moniker.js';
 
 const require = createRequire(import.meta.url);
@@ -80,6 +81,9 @@ export async function runScipExport(opts: ScipExportOptions): Promise<number> {
 
   let buffer: Buffer;
   try {
+    const { exportScip } = await loadOptionalFeature(
+      () => import('../../core/scip/index.js'), 'SCIP export', ['protobufjs'],
+    );
     buffer = exportScip(graph, {
       projectRoot,
       package: derivePackageInfo(projectRoot),
@@ -94,7 +98,16 @@ export async function runScipExport(opts: ScipExportOptions): Promise<number> {
   }
 
   const outPath = resolve(opts.out ?? join(projectRoot, 'index.scip'));
-  await writeFile(outPath, buffer);
+  // The default path is inside the repository, where a committed symlink could redirect it.
+  if (!opts.out) {
+    try {
+      safeJoin(projectRoot, 'index.scip');
+    } catch (err) {
+      logger.error(err instanceof Error ? err.message : String(err));
+      return 2;
+    }
+  }
+  await confinedWriteFile(operatorFileWriteRoot(projectRoot, outPath), outPath, buffer);
 
   logger.success(`Wrote ${outPath} (${buffer.byteLength} bytes)`);
   logger.info('documents', report.documentCount);

@@ -87,6 +87,19 @@ function isReadOnlyDbOpen(src: string, at: number): boolean {
  */
 const PERIMETER_GATED = new Set([
   'core/services/write-target.ts',
+  'utils/path-confinement.ts',
+  'core/analyzer/workspace-shard-analysis.ts',
+  'core/analyzer/vector-store.ts',
+  'core/analyzer/vector-index.ts',
+  'core/decisions/continuity-carry-forward.ts',
+  'core/runtime/seed-from-sibling.ts',
+  'core/services/cold-start-bootstrap.ts',
+  'core/services/file-briefing.ts',
+  'core/services/hook-health.ts',
+  'core/services/hook-session.ts',
+  'core/services/one-shot-index-build.ts',
+  'core/services/session-catch-up.ts',
+  'core/services/mcp-handlers/public-surface.ts',
   'core/drift/reindex-state.ts',
   'core/services/edge-store-access.ts',
   'core/services/telemetry.ts',
@@ -119,19 +132,6 @@ const PERIMETER_GATED = new Set([
  * point. "It seemed fine" is not on this list.
  */
 /**
- * The analyzer/generator writers do not choose a directory: they are HANDED one,
- * and the two places that derive it (`handleAnalyzeCodebase`, the watcher) now
- * derive it through the perimeter, so what arrives is already canonical and
- * approved. This is the honest reason; "analysis output dir" was not — it justified
- * the CHOICE of directory and said nothing about a symlink carrying the write out
- * of the root, which is exactly what happened.
- */
-const RECEIVES_APPROVED_DIR =
-  'Writes into an output directory it is GIVEN. The deriving call sites (handleAnalyzeCodebase, ' +
-  'McpWatcher) resolve that directory through openloreWriteTarget, so it arrives canonical and ' +
-  'inside the write perimeter; this module never builds a project path of its own.';
-
-/**
  * The documented boundary of the whole feature: the allowlist is a property of the
  * MCP SERVER, and a CLI process declares none. That is not an oversight to be fixed
  * later — `openlore federation add /elsewhere/repo` is PDLC registering a product's
@@ -145,62 +145,39 @@ const CLI_NO_PERIMETER =
   'reachable from a perimeter-bearing server.';
 
 const EXEMPT: Record<string, string> = {
-  // ── The primitive itself ────────────────────────────────────────────────────
-  'core/services/edge-store.ts':
-    'The SQLite primitive. Callers reach it through edge-store-access, which asks the perimeter; ' +
-    'openReadOnly is immutable=1 and provably writes nothing.',
-
-  // ── Reached only under a WRITE-gated tool, on its own approved root ─────────
-  // analyze_codebase / generate are classified writers, so the transport already
-  // required write access to `directory`; and their output dir is the analysis dir
-  // under it. These do not accept a second, independent path from the caller.
-  'core/analyzer/architecture-writer.ts': RECEIVES_APPROVED_DIR,
-  'core/analyzer/ai-config-generator.ts': RECEIVES_APPROVED_DIR,
-  'core/analyzer/codebase-digest.ts': RECEIVES_APPROVED_DIR,
-  'core/analyzer/repository-mapper.ts': RECEIVES_APPROVED_DIR,
-  'core/analyzer/spec-vector-index.ts': RECEIVES_APPROVED_DIR,
-  'core/analyzer/vector-index.ts': RECEIVES_APPROVED_DIR,
-  'core/analyzer/vector-store.ts': RECEIVES_APPROVED_DIR,
-  'core/generator/mapping-generator.ts': RECEIVES_APPROVED_DIR,
-  'core/generator/openspec-writer.ts': 'openspec tree; generate only (CLI + write-gated tool).',
-  'core/generator/openspec-compat.ts':
-    'Writes the openspec config during generate/init, into a root the caller already owns; not ' +
-    'reachable from a read-only or foreign root, and it derives no project path of its own.',
-  'core/generator/spec-pipeline.ts': RECEIVES_APPROVED_DIR,
-  'core/verifier/verification-engine.ts': 'Verifier output dir, supplied by the CLI command.',
-  'core/test-generator/test-writer.ts':
-    'generate_tests output. Confines every write with safeJoin (canonical, symlink-aware) against the ' +
-    'root it was given, and generate_tests is itself a write-gated tool, so the root has already passed ' +
-    'the perimeter; this module derives no project path of its own.',
-  'core/decisions/syncer.ts': 'Writes under openspecPath during sync_decisions (write-gated tool).',
-  'core/decisions/atomic-store.ts':
-    'Generic atomic-write mechanism. It writes wherever it is told; its callers ' +
-    '(decisions/store.ts, memory-store.ts) derive that path through the perimeter.',
-  'core/decisions/lock.ts':
-    'Lock beside the decisions store; the directory comes from decisionsDir, whose write ' +
-    'twin is perimeter-derived, and the lock is created only on a write that already passed.',
-  'core/services/config-manager.ts': 'Writes .openlore/config.json during init/analyze (CLI + write-gated).',
-  'core/services/gitignore-manager.ts': 'Writes .gitignore during init/run (CLI only).',
-  'core/services/llm-service.ts': 'LLM request log under a configured logDir; no caller-supplied project path.',
-
-  // ── Process-local scratch ───────────────────────────────────────────────────
-  'core/agent-eval/measure.ts': 'Writes only into the mkdtemp workdir created by the prove command.',
-  'core/services/mcp-handlers/live-data/report.ts': 'Writes into openlore\'s own live-data cache, never a served repo.',
-
-  // ── Not the MCP server: CLI commands and installers ─────────────────────────
-  // The documented boundary: a CLI process declares no allowlist, and must not.
-  // `openlore federation add <path>` is PDLC registering a product's repo set.
-  'cli/commands/blast-radius.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: installs a git hook.',
-  'cli/commands/decisions.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: hooks and agent files.',
-  'cli/commands/digest.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: writes the requested output file.',
-  'cli/commands/drift.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: installs a git hook.',
-  'cli/commands/generate.ts': CLI_NO_PERIMETER,
-  'cli/commands/gryph-watch.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: pid file.',
-  'cli/commands/impact-certificate.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: installs a git hook.',
-  'cli/commands/panic-hotspots.ts': CLI_NO_PERIMETER,
-  'cli/commands/refresh-stories.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: installs a git hook.',
+  // The upstream confined-write guard independently checks open flags, raw writers,
+  // imported aliases and the exact list of native database entry points.
+  'core/analyzer/cfg-spill.ts': 'Writes to a private spill file opened through confinedOpenSync.',
+  'core/analyzer/contract/project-graphql.ts': 'Local link() connects GraphQL nodes in memory. It does not link files.',
+  'core/analyzer/contract/project-protobuf.ts': 'Local link() connects protobuf nodes in memory. It does not link files.',
+  'core/analyzer/repo-vocabulary.ts': 'Opens the vocabulary with O_RDONLY and O_NOFOLLOW.',
+  'core/analyzer/spec-vector-index.ts': 'Opens existing corpus data for reading. All writes use confined primitives.',
+  'core/configuration/watch-policy.ts': 'Opens the ignore file with O_RDONLY and nonblocking flags.',
+  'core/decisions/atomic-store.ts': 'Uses a handle from a confined open on a perimeter-approved decision store.',
+  'core/runtime/advisory-lock.ts': 'Writes through a confined handle in the approved state or runtime directory.',
+  'core/runtime/analysis-ownership.ts': 'The owner and its watchdog use the same approved runtime directory. The standalone watchdog is pinned by confined-write-guard.',
+  'core/services/llm-service.ts': 'Writes only to a confined handle under the configured request log directory.',
+  'core/services/mcp-handlers/live-data/report.ts': 'Writes into the live-data test harness cache, never a served repository.',
+  'utils/regular-file.ts': 'Only reads with O_RDONLY. A FIFO or non-regular file is rejected.',
+  // Tools, fixtures, CLI and benchmarks. Their lack of reachability is checked below.
+  'bench/accuracy/edit-replay.ts': CLI_NO_PERIMETER,
+  'bench/agent-outcomes/held-out.ts': CLI_NO_PERIMETER,
+  'bench/agent-outcomes/result-store.ts': CLI_NO_PERIMETER,
+  'bench/agent-outcomes/run.ts': CLI_NO_PERIMETER,
+  'bench/agent-outcomes/suite.ts': CLI_NO_PERIMETER,
+  'bench/pinned-repository.ts': CLI_NO_PERIMETER,
+  'cli/commands/briefing-since.ts': CLI_NO_PERIMETER,
+  'cli/commands/doctor.ts': CLI_NO_PERIMETER,
+  'cli/commands/hook-fixture.ts': CLI_NO_PERIMETER,
+  'cli/commands/import.ts': CLI_NO_PERIMETER,
+  'cli/commands/prove.ts': CLI_NO_PERIMETER,
   'cli/commands/reindex.ts': CLI_NO_PERIMETER,
-  'cli/commands/run.ts': CLI_NO_PERIMETER,
+  'cli/commands/review.ts': CLI_NO_PERIMETER,
+  'cli/commands/setup.ts': CLI_NO_PERIMETER,
+  'cli/export/bundle.ts': CLI_NO_PERIMETER,
+  'core/analyzer/fixtures/call-profile-fixture.ts': CLI_NO_PERIMETER,
+  'core/analyzer/index-bundle.ts': CLI_NO_PERIMETER,
+  'core/services/file-briefing-fixture.ts': CLI_NO_PERIMETER,
   // NOT CLI_NO_PERIMETER: this module IS reachable — serve-client imports readDescriptor
   // dynamically to reuse its strict parser. What is unreachable is its writing body.
   'cli/commands/serve.ts':
@@ -208,22 +185,6 @@ const EXEMPT: Record<string, string> = {
     'spawn or delegate to a daemon (resolveDaemon and maybeStartWatcher both bail before reading a ' +
     'descriptor), so the writes here run only in the `openlore serve` process, which declares no ' +
     'perimeter. The one function reachable from the server, readDescriptor, writes nothing.',
-  'cli/commands/setup.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: agent integration files.',
-  'cli/commands/prove.ts': CLI_NO_PERIMETER + ' Specifically: CLI command: mkdtemp workdir.',
-  'cli/export/scip.ts': CLI_NO_PERIMETER + ' Specifically: CLI export: writes the --out path the operator named.',
-  'cli/manifest/emit.ts': CLI_NO_PERIMETER + ' Specifically: CLI export: writes the --out path the operator named.',
-  'cli/install/adapters/claude-code.ts': CLI_NO_PERIMETER + ' Specifically: Installer: writes agent config under the detected project root.',
-  'cli/install/adapters/continue.ts': CLI_NO_PERIMETER + ' Specifically: Installer.',
-  'cli/install/adapters/cursor.ts': CLI_NO_PERIMETER + ' Specifically: Installer.',
-  'cli/install/adapters/markdown-block.ts': CLI_NO_PERIMETER + ' Specifically: Installer.',
-  // NOT CLI_NO_PERIMETER: reachable through live-data/analyze-repo.ts.
-  'api/analyze.ts':
-    'Library entry point. Reachable from the server only via the live-data harness, which points it ' +
-    'at openlore\'s OWN cached clones — never at a served repository — and its writes land in the ' +
-    'analysis directory of the root it is given. The CLI path (openlore analyze) declares no perimeter.',
-  'api/generate.ts': CLI_NO_PERIMETER,
-  'api/run.ts': CLI_NO_PERIMETER,
-  'utils/shutdown.ts': 'Shutdown state file for the process that owns the directory.',
 };
 
 /** Import specifiers that count as "this module consults the perimeter". */
@@ -343,6 +304,9 @@ const CONFIG_PATH_IS_TEXT =
   'stat-ed or written; the artifact it appears in is itself written to a perimeter-derived path.';
 
 const DERIVATION_EXCEPTIONS: Record<string, { sites: number; why: string }> = {
+  'utils/config-layers.ts': { sites: 1, why: 'The user-wide configuration under homedir(), independent of the served repository.' },
+  'core/analyzer/local-embedding-service.ts': { sites: 1, why: 'The local model cache under homedir(), never derived from a served path.' },
+  'core/drift/git-diff.ts': { sites: 1, why: 'A display name passed alongside the already loaded configuration text for diagnostic messages.' },
   [MCP_ENTRY]: {
     sites: 3,
     why: 'The module that DECLARES the perimeter. Two joins build the `--watch` probe path passed ' +
@@ -418,9 +382,8 @@ describe('Write-Site Census Gate', () => {
     // If a refactor breaks the scan, every other assertion here passes vacuously —
     // which is the failure mode this whole file exists to prevent.
     expect(writers.size).toBeGreaterThan(40);
-    // The NUL-carrying file with real writes must be visible; `grep` without -a misses it.
-    expect(writers.has('core/services/mcp-handlers/analysis.ts'),
-      'NUL-byte source not scanned — the enumeration is reading files the way grep does').toBe(true);
+    expect(writers.get('utils/path-confinement.ts')).toContain('writeFileSync');
+    expect([...code('const x = "\0"; writeFileSync(x, data)').matchAll(WRITE_RE)]).toHaveLength(1);
   });
 
   it('every module that writes is either perimeter-gated or explicitly exempt with a reason', () => {

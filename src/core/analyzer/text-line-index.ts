@@ -24,14 +24,24 @@
  * Table name: "text_lines"
  */
 
+import { createHash } from 'node:crypto';
+import { hasLancedb, indexDigestRow, needsGeneration, usesStoredBackend, hasStoredVectorIndex, openStoredVectorIndex, publishVectorIndex, type VectorRecord } from './vector-store.js';
+import { getHeapStatistics } from 'node:v8';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { connectIndexDb } from './lance-db.js';
+import { quietNativeLoggingOnce } from './lance-logging.js';
+import { noteUpdateAndMaybeCompact } from './index-compaction.js';
 import {
   buildBm25Corpus,
   tokenize,
+  bm25MatchEvidence,
   bm25Score,
   type Bm25Corpus,
 } from './vector-index.js';
-import { hasStoredVectorIndex, openStoredVectorIndex, publishVectorIndex, type VectorRecord } from './vector-store.js';
+import type { MatchEvidence } from './retrieval-evidence.js';
+import { compareVocabularyRank, expandVocabularyQuery, scoredExpansionTerms } from './repo-vocabulary.js';
+import { confinedRename, confinedRm, outputWriteRoot } from '../../utils/path-confinement.js';
 
 // ============================================================================
 // TYPES
@@ -54,6 +64,8 @@ export interface TextSearchResult {
   text: string;
   /** BM25 relevance score, higher = more relevant. */
   score: number;
+  matchEvidence: MatchEvidence;
+  expansionTerms?: string[];
 }
 
 /** A file to index: its repo-relative path and full content. */
@@ -67,23 +79,91 @@ export interface TextFileInput {
 // ============================================================================
 
 const DB_FOLDER = 'text-line-index';
-const TABLE_NAME = 'text_lines';
-
-/** The full analysis and delta updater must agree about oversized files. */
 export const TEXT_INDEX_MAX_FILE_BYTES = 2_000_000;
+
+/**
+ * Prefix of a staging directory. Exported so a leaked one can be recognised: the build stages the
+ * new index here and renames it into place, so a process killed mid-build (an OOM-kill, a Ctrl-C)
+ * leaves a directory the size of a full index behind.
+ */
+export const STAGING_PREFIX = `${DB_FOLDER}.building-`;
+const TABLE_NAME = 'text_lines';
 
 /** Lines longer than this are truncated (not dropped) to keep rows bounded. */
 const MAX_LINE_LEN = 1000;
 
-// At most one current generation per database path.
+/**
+ * How many line records accumulate before {@link TextLineIndex.build} flushes them to the table.
+ *
+ * The build used to hold one record object per source line for the WHOLE repository before
+ * writing anything, which is what exhausted the heap on a large repository. Flushing in batches
+ * makes peak residency a function of this constant instead of the corpus.
+ *
+ * Large enough that the per-append overhead stays amortized (a flush is a LanceDB write, not a
+ * per-row cost), small enough that a batch is a few tens of MB rather than gigabytes.
+ */
+let BUILD_FLUSH_LINES = 200_000;
+
+/**
+ * Test-only: lower the flush threshold so a small fixture exercises the MULTI-BATCH path.
+ *
+ * Without this a test would need ~500k lines to cross the production threshold twice, because a
+ * file's lines are appended whole before the threshold is checked. A fixture that never crosses
+ * it twice silently tests only the single-flush path — which is exactly how a mutation that
+ * re-created the table on every flush (clobbering earlier batches) passed a first draft of these
+ * tests. Returns the previous value so callers can restore it.
+ */
+export function _setBuildFlushLinesForTesting(n: number): number {
+  const previous = BUILD_FLUSH_LINES;
+  BUILD_FLUSH_LINES = n;
+  return previous;
+}
+
+// Module-level BM25 corpus cache, keyed by dbPath. Invalidated by build();
+// patched in place by updateFiles().
 const _bm25Cache = new Map<
   string,
-  { key: string; corpus: Bm25Corpus; rows: TextLineRecord[] }
+  { key?: string; corpus: Bm25Corpus; rows: TextLineRecord[] }
 >();
+
+/**
+ * The in-memory corpus costs ~0.7 KB per line on real code (measured) and more with
+ * short-token lines, so 1 KB is the planning figure. An index whose corpus would take more
+ * than a quarter of the heap is searched by streaming instead: loading 5.5M lines needed a
+ * 7.4 GB heap and crashed smaller ones (#806).
+ */
+const CACHED_BYTES_PER_LINE = 1024;
+const CACHE_HEAP_SHARE = 0.25;
+let cacheLineLimitOverride: number | null = null;
+
+/** The budget covers every index cached in this process (several repositories can be open). */
+function corpusFitsInMemory(lines: number): boolean {
+  const limit = cacheLineLimitOverride
+    ?? (getHeapStatistics().heap_size_limit * CACHE_HEAP_SHARE) / CACHED_BYTES_PER_LINE;
+  let cached = 0;
+  for (const entry of _bm25Cache.values()) cached += entry.rows.length;
+  return cached + lines <= limit;
+}
+
+/** Test-only: force the streaming path above `n` lines (`null` restores the heap-derived limit). */
+export function _setCacheLineLimitForTesting(n: number | null): void {
+  cacheLineLimitOverride = n;
+}
+
+// Corpus-wide line count and token total for the streaming path. Keyed by the dataset's
+// identity, not its version alone: a rebuild writes a NEW dataset whose version restarts at 1,
+// so a same-size rebuild by any process would otherwise reuse the old totals.
+const _streamStats = new Map<string, { identity: string; N: number; totalLen: number }>();
+
+/** Test-only: is this output directory's text index held in the in-memory cache? */
+export function _isTextIndexCachedForTesting(outputDir: string): boolean {
+  return _bm25Cache.has(join(outputDir, DB_FOLDER));
+}
 
 /** Test-only: clear the in-memory BM25 cache to force the cold path. */
 export function _resetTextLineIndexCachesForTesting(): void {
   _bm25Cache.clear();
+  _streamStats.clear();
 }
 
 // ============================================================================
@@ -107,6 +187,19 @@ export function extractLines(filePath: string, content: string): TextLineRecord[
   return out;
 }
 
+/**
+ * Build a LanceDB `` `filePath` IN (...) `` predicate, SQL-escaping each path.
+ * Backtick-quoting is required to bind to the camelCase column (see the matching
+ * note in vector-index.ts).
+ */
+function filePathInPredicate(paths: Set<string>): string | null {
+  if (paths.size === 0) return null;
+  const list = Array.from(paths)
+    .map((p) => `'${p.replace(/'/g, "''")}'`)
+    .join(', ');
+  return `\`filePath\` IN (${list})`;
+}
+
 function recordsToCorpusInput(rows: TextLineRecord[]): Array<{ id: string; text: string }> {
   return rows.map((r) => ({ id: r.id, text: r.text }));
 }
@@ -116,51 +209,209 @@ function recordsToCorpusInput(rows: TextLineRecord[]): Array<{ id: string; text:
 // ============================================================================
 
 export class TextLineIndex {
+  /**
+   * Remove staging directories left by builds that died before they could rename or clean up.
+   *
+   * Only directories whose owning process is gone are removed — a staging directory belongs to a
+   * live build until it is renamed, and a build on a large repository legitimately runs for a long
+   * time, so age alone is not a safe signal. Best effort: a sweep that cannot run must never stop
+   * an analysis.
+   */
+  static async sweepLeakedStaging(outputDir: string): Promise<void> {
+    if (process.env.OPENLORE_PINNED_INDEX === '1') return;
+    try {
+      for (const name of await readdir(outputDir)) {
+        if (!name.startsWith(STAGING_PREFIX)) continue;
+        const pid = Number(name.slice(STAGING_PREFIX.length));
+        if (pid === process.pid) continue;
+        if (Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, 0);
+            continue; // still running — not ours to remove
+          } catch {
+            /* no such process: the owner is gone */
+          }
+        }
+        await confinedRm(outputWriteRoot(outputDir), join(outputDir, name), { recursive: true, force: true }).catch(() => {});
+      }
+    } catch {
+      /* unreadable output dir — nothing to sweep */
+    }
+  }
+
   /** Returns true if a text-line index has been built for this output dir. */
   static exists(outputDir: string): boolean {
     return hasStoredVectorIndex(join(outputDir, DB_FOLDER), TABLE_NAME);
+  }
+
+  /** Whether the literal-text index contains at least one row for a file. */
+  static async hasFile(outputDir: string, filePath: string): Promise<boolean> {
+    if (!TextLineIndex.exists(outputDir)) return false;
+    try {
+      const dbPath = join(outputDir, DB_FOLDER);
+      const stored = usesStoredBackend(dbPath, TABLE_NAME) ? await openStoredVectorIndex(dbPath, TABLE_NAME) : null;
+      if (stored && !stored.backend.openReadTable) {
+        return (await stored.backend.loadAll()).some(row => row.filePath === filePath);
+      }
+      const table = stored
+        ? await stored.backend.openReadTable!()
+        : await (await connectIndexDb(dbPath, 'read')).openTable(TABLE_NAME);
+      const escaped = filePath.replace(/'/g, "''");
+      const rows = await table.query().where(`\`filePath\` = '${escaped}'`).limit(1).toArray();
+      return rows.length > 0;
+    } catch {
+      return false;
+    }
   }
 
   /**
    * Build (or rebuild) the text-line index from a set of files. Overwrites any
    * existing table. Files that yield no indexable lines contribute nothing.
    * Returns the number of lines indexed.
+   *
+   * `files` may be an array OR an async iterable, and the async form is the one that matters at
+   * scale: this used to materialize ONE RECORD OBJECT PER SOURCE LINE for the entire repository
+   * before handing the whole array to LanceDB. On a large repository that is millions of live
+   * objects on top of every file's text, and it was the point at which `openlore install` ran out
+   * of heap — measured on microsoft/TypeScript (80,113 files), which died here after the call
+   * graph and the keyword index had both completed successfully.
+   *
+   * Records are flushed every {@link BUILD_FLUSH_LINES} lines, so peak residency is one batch
+   * rather than the whole corpus. Passing an async iterable additionally lets the CALLER avoid
+   * holding every file's content at once; an array argument keeps working unchanged.
+   *
+   * The build is ATOMIC, and that is not incidental. Flushing incrementally into the live table
+   * would mean the first flush destroys the previous index and every later failure leaves a
+   * TRUNCATED one — verified by killing a build mid-flush: the old rows were gone, some new ones
+   * were present, and `exists()` still reported a healthy index, so the watcher would have gone
+   * on patching a permanently partial corpus forever. It also meant a concurrent reader saw a
+   * half-built index for the whole build, and two concurrent builds failed outright on a LanceDB
+   * commit conflict.
+   *
+   * So the batches go into a private per-process directory and the finished index is moved into
+   * place with a single rename. A build that throws, is killed, or races another build leaves the
+   * previous index untouched; the only observable states are "the old index" and "the new one".
    */
   static async build(
-    outputDir: string, files: TextFileInput[], analysisFingerprint: string | null = null,
+    outputDir: string,
+    files: Iterable<TextFileInput> | AsyncIterable<TextFileInput>,
+    analysisFingerprint?: string | null,
+    { ordered = false } = {},
   ): Promise<{ lines: number; files: number }> {
-    const records: TextLineRecord[] = [];
-    let indexedFiles = 0;
-    for (const f of files) {
-      const lines = extractLines(f.filePath, f.content);
-      if (lines.length > 0) indexedFiles++;
-      for (const l of lines) records.push(l);
-    }
-
     const dbPath = join(outputDir, DB_FOLDER);
-    await publishVectorIndex(dbPath, TABLE_NAME, records as unknown as VectorRecord[], null, analysisFingerprint);
-    _bm25Cache.delete(dbPath);
-    return records.length === 0
-      ? { lines: 0, files: 0 }
-      : { lines: records.length, files: indexedFiles };
+    const portable = needsGeneration(dbPath, TABLE_NAME, analysisFingerprint ?? null);
+    if (portable && (!ordered || !hasLancedb())) {
+      let count = 0;
+      const records: TextLineRecord[] = [];
+      for await (const file of files) {
+        const lines = extractLines(file.filePath, file.content);
+        if (lines.length) count++;
+        for (const line of lines) records.push(line);
+      }
+      await publishVectorIndex(dbPath, TABLE_NAME, records as unknown as VectorRecord[], null, analysisFingerprint ?? null);
+      _bm25Cache.delete(dbPath);
+      _streamStats.delete(dbPath);
+      return { lines: records.length, files: count };
+    }
+    // Sibling of the real index, not the OS temp dir: the rename below must stay on one
+    // filesystem to be atomic. The pid keeps two concurrent builds from sharing a staging area.
+    const stagePath = join(outputDir, `${STAGING_PREFIX}${process.pid}`);
+    quietNativeLoggingOnce();
+
+    const digest = portable ? createHash('sha256') : null;
+    let lastId = '';
+    let batch: TextLineRecord[] = [];
+    let total = 0;
+    let indexedFiles = 0;
+
+    try {
+      const stageDb = await connectIndexDb(stagePath);
+      let table: Awaited<ReturnType<typeof stageDb.createTable>> | null = null;
+
+      const flush = async (): Promise<void> => {
+        if (batch.length === 0) return;
+        const rows = batch as unknown as Record<string, unknown>[];
+        batch = []; // a fresh array, so the flushed one can be collected immediately
+        if (table === null) {
+          table = await stageDb.createTable(TABLE_NAME, rows, { mode: 'overwrite' });
+        } else {
+          await table.add(rows);
+        }
+        total += rows.length;
+      };
+
+      // `for await` accepts a plain sync iterable too, so array callers are unaffected.
+      for await (const f of files) {
+        const lines = extractLines(f.filePath, f.content);
+        if (lines.length === 0) continue;
+        indexedFiles++;
+        if (digest) lines.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+        // Checked per LINE, not per file. Testing only after a whole file is appended makes the
+        // real bound `BUILD_FLUSH_LINES + (lines in the largest file)`, which is not the bound
+        // this is documented to provide.
+        for (const l of lines) {
+          if (digest) {
+            // The caller sorted files by id prefix. Check that precondition
+            // and uniqueness before committing a descriptor.
+            if (l.id <= lastId) throw new Error('Expected unique text rows in ascending id order.');
+            lastId = l.id;
+            digest.update(indexDigestRow(l));
+          }
+          batch.push(l);
+          if (batch.length >= BUILD_FLUSH_LINES) await flush();
+        }
+      }
+      await flush();
+
+      if (digest) {
+        // Keep the previous generation available until the new table has
+        // been inspected and the descriptor atomically replaced.
+        await publishVectorIndex(dbPath, TABLE_NAME, total > 0
+          ? { stagePath, count: total, sourceSha256: digest.digest('hex') }
+          : [], null, analysisFingerprint ?? null);
+        await confinedRm(outputWriteRoot(outputDir), stagePath, { recursive: true, force: true });
+        _bm25Cache.delete(dbPath);
+        _streamStats.delete(dbPath);
+        return { lines: total, files: indexedFiles };
+      }
+
+      if (total === 0) {
+        // Nothing to index: remove any previous index rather than leaving a stale one, and leave
+        // no empty table behind where the old code left none.
+        await confinedRm(outputWriteRoot(outputDir), stagePath, { recursive: true, force: true });
+        await confinedRm(outputWriteRoot(outputDir), dbPath, { recursive: true, force: true });
+        _bm25Cache.delete(dbPath);
+        _streamStats.delete(dbPath);
+        return { lines: 0, files: 0 };
+      }
+
+      // Swap. The previous index is removed only once the replacement is complete on disk, so a
+      // failure anywhere above leaves it exactly as it was.
+      await confinedRm(outputWriteRoot(outputDir), dbPath, { recursive: true, force: true });
+      await confinedRename(outputWriteRoot(outputDir), stagePath, dbPath);
+      _bm25Cache.delete(dbPath);
+      _streamStats.delete(dbPath);
+      return { lines: total, files: indexedFiles };
+    } catch (err) {
+      await confinedRm(outputWriteRoot(outputDir), stagePath, { recursive: true, force: true }).catch(() => { /* best effort */ });
+      throw err;
+    }
   }
 
   /**
    * Incrementally update the index for changed and deleted files. Changed files
    * have their old lines replaced; deleted files have their lines removed. The
-   * cache is invalidated on publication. No-op if the index does not exist.
+   * cached BM25 corpus is patched in place. No-op if the index does not exist.
    */
   static async updateFiles(
     outputDir: string,
     changed: TextFileInput[],
     deletedPaths: string[] = [],
-    analysisFingerprint: string | null = null,
+    analysisFingerprint?: string | null,
   ): Promise<{ lines: number }> {
     if (!TextLineIndex.exists(outputDir)) return { lines: 0 };
 
     const dbPath = join(outputDir, DB_FOLDER);
-    const { backend } = await openStoredVectorIndex(dbPath, TABLE_NAME);
-
     const affectedPaths = new Set<string>([
       ...changed.map((c) => c.filePath),
       ...deletedPaths,
@@ -171,10 +422,43 @@ export class TextLineIndex {
       for (const l of extractLines(f.filePath, f.content)) newRecords.push(l);
     }
 
-    const existing = (await backend.loadAll()) as unknown as TextLineRecord[];
-    const survivors = existing.filter((r) => !affectedPaths.has(r.filePath));
-    await publishVectorIndex(dbPath, TABLE_NAME, [...survivors, ...newRecords] as unknown as VectorRecord[], null, analysisFingerprint);
-    _bm25Cache.delete(dbPath);
+    if (usesStoredBackend(dbPath, TABLE_NAME)) {
+      const { backend } = await openStoredVectorIndex(dbPath, TABLE_NAME);
+      const survivors = (await backend.loadAll()).filter(row => !affectedPaths.has(row.filePath as string));
+      await publishVectorIndex(dbPath, TABLE_NAME, [...survivors, ...newRecords] as unknown as VectorRecord[],
+        null, analysisFingerprint ?? null);
+      _bm25Cache.delete(dbPath);
+      _streamStats.delete(dbPath);
+      return { lines: newRecords.length };
+    }
+    quietNativeLoggingOnce();
+    const db = await connectIndexDb(dbPath);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let table: any;
+    try {
+      table = await db.openTable(TABLE_NAME);
+    } catch {
+      // No table yet (e.g. previous build had zero lines) — build from scratch
+      // using just the changed files.
+      return TextLineIndex.build(outputDir, changed).then((r) => ({ lines: r.lines }));
+    }
+
+    const predicate = filePathInPredicate(affectedPaths);
+    const deletedRows = predicate ? await table.countRows(predicate) as number : 0;
+    if (predicate) await table.delete(predicate);
+    if (newRecords.length > 0) {
+      await table.add(newRecords as unknown as Record<string, unknown>[]);
+    }
+
+    TextLineIndex._patchCache(dbPath, affectedPaths, newRecords);
+    // Reclaim the versions this delete+add left behind. LanceDB is append-only, so without this
+    // the index grows without bound for as long as the watcher runs — measured at 401 MB holding
+    // 36 MB of live rows on a repository whose source is ~9 MB.
+    await noteUpdateAndMaybeCompact(
+      dbPath,
+      table as unknown as Parameters<typeof noteUpdateAndMaybeCompact>[1],
+      deletedRows,
+    );
     return { lines: newRecords.length };
   }
 
@@ -185,52 +469,227 @@ export class TextLineIndex {
   static async searchText(
     outputDir: string,
     query: string,
-    opts: { limit?: number; filePath?: string } = {},
+    opts: { limit?: number; filePath?: string; traceCandidates?: boolean; vocabularyExpansion?: boolean } = {},
   ): Promise<TextSearchResult[]> {
-    const { limit = 10, filePath } = opts;
+    const { limit = 10, filePath, traceCandidates = false, vocabularyExpansion = true } = opts;
+    if (!TextLineIndex.exists(outputDir)) return [];
 
     const dbPath = join(outputDir, DB_FOLDER);
-    const { backend, cacheKey } = await openStoredVectorIndex(dbPath, TABLE_NAME);
     let cached = _bm25Cache.get(dbPath);
-    if (cached?.key !== cacheKey) {
-      const rows = await backend.loadAll();
+    if (usesStoredBackend(dbPath, TABLE_NAME)) {
+      const { backend, cacheKey } = await openStoredVectorIndex(dbPath, TABLE_NAME);
+      if (cached?.key !== cacheKey) {
+        _bm25Cache.delete(dbPath);
+        if (backend.openReadTable) {
+          const table = await backend.openReadTable();
+          const count = await table.countRows();
+          if (!corpusFitsInMemory(count)) {
+            return streamSearchText(table, dbPath, outputDir, query, count,
+              { limit, filePath, traceCandidates, vocabularyExpansion }, cacheKey);
+          }
+        }
+        const rows = (await backend.loadAll()) as unknown as TextLineRecord[];
+        cached = { key: cacheKey, corpus: buildBm25Corpus(recordsToCorpusInput(rows)), rows };
+        if (corpusFitsInMemory(rows.length)) _bm25Cache.set(dbPath, cached);
+      }
+    } else if (!cached || cached.key) {
+      quietNativeLoggingOnce();
+      const db = await connectIndexDb(dbPath, 'read');
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let table: any;
+      try {
+        table = await db.openTable(TABLE_NAME);
+      } catch {
+        return [];
+      }
+      const lineCount = (await table.countRows()) as number;
+      if (!corpusFitsInMemory(lineCount)) {
+        return streamSearchText(table, dbPath, outputDir, query, lineCount, { limit, filePath, traceCandidates, vocabularyExpansion });
+      }
+      const rows = (await table.query().toArray()) as Record<string, unknown>[];
       const records: TextLineRecord[] = rows.map((r) => ({
         id: r.id as string,
         filePath: r.filePath as string,
         lineNumber: r.lineNumber as number,
         text: r.text as string,
       }));
-      cached = { key: cacheKey, corpus: buildBm25Corpus(recordsToCorpusInput(records)), rows: records };
+      cached = { corpus: buildBm25Corpus(recordsToCorpusInput(records)), rows: records };
       _bm25Cache.set(dbPath, cached);
     }
 
     const { corpus, rows } = cached;
     const queryTokens = tokenize(query);
     if (queryTokens.length === 0) return [];
+    const expandedQuery = expandVocabularyQuery(outputDir, queryTokens, vocabularyExpansion);
 
     const recById = new Map(rows.map((r) => [r.id, r]));
 
     return corpus.docs
-      .map((_, i) => ({ idx: i, score: bm25Score(corpus, queryTokens, i) }))
-      .filter(({ score }) => score > 0)
+      .map((doc, i) => ({
+        idx: i,
+        score: bm25Score(corpus, queryTokens, i),
+        expansionScore: bm25Score(corpus, expandedQuery.expansionTokens, i),
+        id: doc.id,
+      }))
+      .filter(({ score, expansionScore }) => score > 0 || expansionScore > 0)
       // Deterministic ordering: score desc, then id asc on ties.
-      .sort((a, b) =>
-        b.score - a.score ||
-        (corpus.docs[a.idx].id < corpus.docs[b.idx].id ? -1 : 1),
-      )
-      .map(({ idx, score }) => {
+      .sort(compareVocabularyRank)
+      .map(({ idx, score, expansionScore }) => {
         const rec = recById.get(corpus.docs[idx].id);
-        return rec ? { rec, score } : null;
+        return rec ? { rec, idx, score, expansionScore } : null;
       })
-      .filter((x): x is { rec: TextLineRecord; score: number } => x !== null)
+      .filter((x): x is { rec: TextLineRecord; idx: number; score: number; expansionScore: number } => x !== null)
       .filter(({ rec }) => (filePath ? rec.filePath === filePath : true))
-      .slice(0, limit)
-      .map(({ rec, score }) => ({
+      .slice(0, traceCandidates ? limit * 3 : limit)
+      .map(({ rec, idx, score, expansionScore }) => ({
         filePath: rec.filePath,
         lineNumber: rec.lineNumber,
         text: rec.text,
-        score,
+        score: score > 0 ? score : expansionScore,
+        matchEvidence: bm25MatchEvidence(
+          corpus,
+          score > 0 ? queryTokens : expandedQuery.expansionTokens,
+          idx,
+          { body: rec.text },
+          score > 0 ? 1 : 2,
+        ),
+        ...(() => {
+          const terms = scoredExpansionTerms(expandedQuery.expansionTokens, corpus.docs[idx].tfMap);
+          return terms.length > 0 ? { expansionTerms: terms } : {};
+        })(),
       }));
   }
 
+  /**
+   * Patch the cached BM25 corpus: drop rows for `affectedPaths`, splice in
+   * `newRecords`, rebuild the corpus. No-op when nothing is cached (the next
+   * search rebuilds from the table).
+   */
+  private static _patchCache(
+    dbPath: string,
+    affectedPaths: Set<string>,
+    newRecords: TextLineRecord[],
+  ): void {
+    const entry = _bm25Cache.get(dbPath);
+    if (!entry) return;
+    const kept = entry.rows.filter((r) => !affectedPaths.has(r.filePath));
+    for (const r of newRecords) kept.push(r);
+    _bm25Cache.set(dbPath, {
+      corpus: buildBm25Corpus(recordsToCorpusInput(kept)),
+      rows: kept,
+    });
+  }
+}
+
+// ============================================================================
+// STREAMING SEARCH (#806)
+// ============================================================================
+
+/** A one-document corpus view: BM25 over it reads only `df`, `N` and `avgLength` of the corpus. */
+function docView(
+  doc: { id: string; tfMap: Map<string, number>; length: number },
+  df: Map<string, number>,
+  N: number,
+  avgLength: number,
+): Bm25Corpus {
+  return { docs: [doc], df, N, avgLength };
+}
+
+/**
+ * Search the text index without loading it: memory is one Arrow batch plus the result list.
+ * Scores, ties and evidence are the in-memory path's exactly. Pass 1 counts each query term's
+ * document frequency (and, once per dataset state, the corpus line and token totals); pass 2
+ * scores the lines that contain a query term and keeps the best ones. A token is a lowercase
+ * substring of its line, so `includes` skips lines that cannot match without tokenizing them.
+ */
+async function streamSearchText(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  table: any,
+  dbPath: string,
+  outputDir: string,
+  query: string,
+  lineCount: number,
+  opts: { limit: number; filePath?: string; traceCandidates: boolean; vocabularyExpansion: boolean },
+  generation?: string,
+): Promise<TextSearchResult[]> {
+  const queryTokens = tokenize(query);
+  const keep = opts.traceCandidates ? opts.limit * 3 : opts.limit;
+  if (queryTokens.length === 0 || !(keep > 0)) return [];
+  const { expansionTokens } = expandVocabularyQuery(outputDir, queryTokens, opts.vocabularyExpansion);
+  const terms = [...new Set([...queryTokens, ...expansionTokens])];
+  const mayContain = (text: string): boolean => {
+    const lower = text.toLowerCase();
+    return terms.some((t) => lower.includes(t));
+  };
+  const termFrequencies = (tokens: string[]): Map<string, number> => {
+    const tf = new Map<string, number>();
+    for (const t of tokens) if (terms.includes(t)) tf.set(t, (tf.get(t) ?? 0) + 1);
+    return tf;
+  };
+
+  // Pass 1: document frequencies, plus the corpus totals when this table version lacks them.
+  const dataset = generation ?? await stat(join(dbPath, `${TABLE_NAME}.lance`)).then((st) => `${st.ino}:${st.birthtimeMs}`, () => '');
+  const identity = `${dataset}:${(await table.version()) as number}:${lineCount}`;
+  let stats = _streamStats.get(dbPath);
+  if (stats?.identity !== identity) stats = undefined;
+  const df = new Map<string, number>();
+  let N = 0;
+  let totalLen = 0;
+  for await (const batch of table.query().select(['text'])) {
+    const text = batch.getChild('text');
+    for (let i = 0; i < batch.numRows; i++) {
+      const line = text.get(i) as string;
+      if (stats && !mayContain(line)) continue;
+      const tokens = tokenize(line);
+      N++;
+      totalLen += tokens.length;
+      for (const t of termFrequencies(tokens).keys()) df.set(t, (df.get(t) ?? 0) + 1);
+    }
+  }
+  if (!stats) {
+    stats = { identity, N, totalLen };
+    _streamStats.set(dbPath, stats);
+  }
+  const avgLength = stats.N > 0 ? stats.totalLen / stats.N : 1;
+
+  // Pass 2: score the lines that contain a query term; keep the best `keep`.
+  type Hit = { rec: TextLineRecord; doc: { id: string; tfMap: Map<string, number>; length: number }; id: string; score: number; expansionScore: number };
+  const best: Hit[] = [];
+  for await (const batch of table.query().select(['id', 'filePath', 'lineNumber', 'text'])) {
+    const ids = batch.getChild('id');
+    const paths = batch.getChild('filePath');
+    const lineNumbers = batch.getChild('lineNumber');
+    const text = batch.getChild('text');
+    for (let i = 0; i < batch.numRows; i++) {
+      const line = text.get(i) as string;
+      if (!mayContain(line)) continue;
+      const path = paths.get(i) as string;
+      if (opts.filePath && path !== opts.filePath) continue;
+      const tokens = tokenize(line);
+      const doc = { id: ids.get(i) as string, tfMap: termFrequencies(tokens), length: tokens.length };
+      const view = docView(doc, df, stats.N, avgLength);
+      const score = bm25Score(view, queryTokens, 0);
+      const expansionScore = bm25Score(view, expansionTokens, 0);
+      if (score <= 0 && expansionScore <= 0) continue;
+      const hit: Hit = { rec: { id: doc.id, filePath: path, lineNumber: Number(lineNumbers.get(i)), text: line }, doc, id: doc.id, score, expansionScore };
+      if (best.length === keep && compareVocabularyRank(hit, best[best.length - 1]) >= 0) continue;
+      let at = best.length;
+      while (at > 0 && compareVocabularyRank(hit, best[at - 1]) < 0) at--;
+      best.splice(at, 0, hit);
+      if (best.length > keep) best.pop();
+    }
+  }
+
+  return best.map(({ rec, doc, score, expansionScore }) => {
+    const view = docView(doc, df, stats.N, avgLength);
+    const terms = scoredExpansionTerms(expansionTokens, doc.tfMap);
+    return {
+      filePath: rec.filePath,
+      lineNumber: rec.lineNumber,
+      text: rec.text,
+      score: score > 0 ? score : expansionScore,
+      matchEvidence: bm25MatchEvidence(view, score > 0 ? queryTokens : expansionTokens, 0, { body: rec.text }, score > 0 ? 1 : 2),
+      ...(terms.length > 0 ? { expansionTerms: terms } : {}),
+    };
+  });
 }

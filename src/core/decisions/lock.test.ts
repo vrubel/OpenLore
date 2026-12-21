@@ -8,7 +8,7 @@ import { statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir, hostname } from 'node:os';
 import { join } from 'node:path';
-import { acquireDecisionsLock } from './lock.js';
+import { acquireDecisionsLock } from '../runtime/advisory-lock.js';
 import { decisionsDir } from './store.js';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));

@@ -19,6 +19,8 @@ import {
 import { atomicWriteFile, casUpdate, quarantineCorrupt } from './atomic-store.js';
 import { openloreReadTarget, openloreWriteTarget } from '../services/write-target.js';
 import type { MemoryStore, StructuralAnchor } from '../../types/index.js';
+import { safeJoin } from '../../utils/path-confinement.js';
+import { symbolAnchorKey } from './anchor.js';
 
 export function memoryDir(rootPath: string): string {
   return openloreReadTarget(rootPath, OPENLORE_MEMORY_SUBDIR);
@@ -30,16 +32,26 @@ export function memoryWriteDir(rootPath: string): string {
 }
 
 function memoryPath(rootPath: string): string {
-  return join(memoryDir(rootPath), MEMORY_NOTES_FILE);
+  return safeJoin(memoryDir(rootPath), MEMORY_NOTES_FILE);
 }
 
 function emptyStore(): MemoryStore {
   return { version: '1', updatedAt: '', sequence: 0, memories: [] };
 }
 
-export async function loadMemoryStore(rootPath: string): Promise<MemoryStore> {
+/**
+ * Load the memory store. A torn or malformed store is quarantined and read as empty.
+ * With `readOnly`, a gate that must not change the working tree, and must not read
+ * a broken store as "no memories", gets an error instead (add-memory-anchor-verdicts).
+ */
+export async function loadMemoryStore(rootPath: string, opts: { readOnly?: boolean } = {}): Promise<MemoryStore> {
   const path = memoryPath(rootPath);
   if (!(await fileExists(path))) return emptyStore();
+  const corrupt = async (reason: string): Promise<MemoryStore> => {
+    if (opts.readOnly) throw new Error(`memory store is unreadable (${reason})`);
+    await quarantineCorrupt(rootPath, path, reason);
+    return emptyStore();
+  };
   let raw: string;
   try {
     raw = await readFile(path, 'utf-8');
@@ -47,8 +59,7 @@ export async function loadMemoryStore(rootPath: string): Promise<MemoryStore> {
     // A read error that is not "missing file" is an I/O fault, not corruption —
     // do not quarantine (the bytes may be fine); degrade to empty loudly.
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyStore();
-    await quarantineCorrupt(path, `read failed: ${(err as Error).message}`);
-    return emptyStore();
+    return corrupt(`read failed: ${(err as Error).message}`);
   }
   let parsed: Partial<MemoryStore> | null;
   try {
@@ -56,12 +67,10 @@ export async function loadMemoryStore(rootPath: string): Promise<MemoryStore> {
   } catch (err) {
     // Torn / hand-corrupted JSON: quarantine, never silently empty (a torn store
     // presented as empty is absence-as-current-fact). (harden-memory-integrity-invariant)
-    await quarantineCorrupt(path, `invalid JSON: ${(err as Error).message}`);
-    return emptyStore();
+    return corrupt(`invalid JSON: ${(err as Error).message}`);
   }
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.memories)) {
-    await quarantineCorrupt(path, 'invalid shape (missing memories array)');
-    return emptyStore();
+    return corrupt('invalid shape (missing memories array)');
   }
   return {
     version: '1',
@@ -77,9 +86,7 @@ export async function saveMemoryStore(rootPath: string, store: MemoryStore): Pro
     updatedAt: new Date().toISOString(),
     sequence: (store.sequence ?? 0) + 1,
   };
-  // Write path goes through the perimeter-derived directory (see memoryWriteDir):
-  // `join` would not follow a symlinked `.openlore` and would land outside the root.
-  await atomicWriteFile(join(memoryWriteDir(rootPath), MEMORY_NOTES_FILE), JSON.stringify(updated, null, 2) + '\n');
+  await atomicWriteFile(rootPath, join(memoryWriteDir(rootPath), MEMORY_NOTES_FILE), JSON.stringify(updated, null, 2) + '\n', 0o600);
 }
 
 /**
@@ -93,6 +100,7 @@ export async function updateMemoryStore(
   mutate: (store: MemoryStore) => MemoryStore,
 ): Promise<MemoryStore> {
   return casUpdate<MemoryStore>({
+    root: rootPath,
     storePath: join(memoryWriteDir(rootPath), MEMORY_NOTES_FILE),
     load: () => loadMemoryStore(rootPath),
     mutate: (current) => ({ ...mutate(current), updatedAt: new Date().toISOString() }),
@@ -107,7 +115,11 @@ export async function updateMemoryStore(
  */
 function anchorIdentity(anchors: readonly StructuralAnchor[]): string {
   return [...anchors]
-    .map((a) => (a.nodeId ? `sym:${a.stableId ?? a.nodeId}` : `file:${a.filePath}`))
+    .map((a) => (a.nodeId
+      // A span anchor is a different anchor from its whole symbol, or from another
+      // span in it; plain anchors keep their pre-span key (add-memory-anchor-verdicts).
+      ? `sym:${symbolAnchorKey(a)}`
+      : `file:${a.filePath}`))
     .sort()
     .join('|');
 }

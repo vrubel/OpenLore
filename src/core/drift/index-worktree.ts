@@ -1,20 +1,17 @@
-import { execFile } from 'node:child_process';
+import { execFileGit } from '../../utils/git-exec.js';
 import { lstat } from 'node:fs/promises';
 import { join, parse, sep } from 'node:path';
-import { promisify } from 'node:util';
-
-const git = promisify(execFile);
 
 async function names(cwd: string, args: string[]): Promise<string[]> {
   // Git always emits slash-delimited names. -z preserves tabs, spaces and non-ASCII paths.
-  const { stdout } = await git('git', ['--no-optional-locks', ...args], { cwd, maxBuffer: 64 * 1024 * 1024 });
+  const { stdout } = await execFileGit('git', ['--no-optional-locks', ...args], { cwd, maxBuffer: 64 * 1024 * 1024 });
   return stdout.split('\0').filter(Boolean);
 }
 
 export async function gitIgnoredDirectory(root: string, dir: string): Promise<boolean> {
   if (!dir) return false;
   try {
-    await git('git', ['--no-optional-locks', 'check-ignore', '-q', '--', dir + '/'], { cwd: root });
+    await execFileGit('git', ['--no-optional-locks', 'check-ignore', '-q', '--', dir + '/'], { cwd: root });
     return true;
   } catch { return false; }
 }
@@ -33,7 +30,7 @@ export async function dirtyPaths(root: string): Promise<string[]> {
 // `reason` names the first obstacle so a publisher can remove it.
 export async function cleanBuildState(root: string): Promise<{ commit?: string; reason?: string }> {
   let before: string;
-  const sha = async () => (await git('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root })).stdout.trim();
+  const sha = async () => (await execFileGit('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root })).stdout.trim();
   try {
     before = await sha();
   } catch {
