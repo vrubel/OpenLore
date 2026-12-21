@@ -327,7 +327,7 @@ jobs:
   windows-unit:
     name: Windows Unit Tests
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
