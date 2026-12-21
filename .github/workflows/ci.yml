@@ -255,6 +255,7 @@ jobs:
       - name: Check answers against the compiler, Python's ast, and the edit replay
         timeout-minutes: 15
         env:
+          NODE_OPTIONS: --max-old-space-size=6144
           TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -272,7 +273,11 @@ jobs:
             set -- "$@" --base-ref "origin/$BASE_REF"
           fi
           unset TOKEN
-          npm run check:accuracy -- "$@"
+          # The accuracy oracle also checks a file with mode 000.
+          if [ "$(id -u)" = 0 ]; then
+            exec setpriv --bounding-set=-dac_override,-dac_read_search --no-new-privs npm run check:accuracy -- "$@"
+          fi
+          exec npm run check:accuracy -- "$@"
 
       - name: Upload the accuracy report
         if: always() && github.server_url == 'https://github.com'
