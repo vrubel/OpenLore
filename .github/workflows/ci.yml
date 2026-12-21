@@ -149,6 +149,8 @@ jobs:
         run: npx vitest run --config vitest.integration.config.ts src/api/analyze-parity.integration.test.ts src/api/run-dry-run.integration.test.ts
 
       - name: Verify published API consumer contract
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run test:api-consumer
 
       - name: Verify MCP preset dispatch boundary
@@ -317,6 +319,8 @@ jobs:
         run: npm run build
 
       - name: Verify the public API consumer contract
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: npm run test:api-consumer
 
       - name: Run deterministic integration tests
