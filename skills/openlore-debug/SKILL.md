@@ -68,8 +68,8 @@ that can recur elsewhere (ordering, caller contract, external state), append it 
 
 - **Fix it**, with the failing test as proof.
 - **Record a decision** when you chose one fix over another:
-  `openlore decisions record --title "<choice>" --rationale "<proof>" --files <paths>` where the
-  CLI is installed; with the plugin alone, state the decision and its proof in your final message.
+  `openlore decisions record --title "<choice>" --rationale "<proof>" --files <paths>` when the CLI is available.
+  Otherwise, state the decision and its proof in your final message.
 - **Raise it to the human** in your final message only when the evidence warrants it: a breaking
   change to a contract used outside the repository, overriding an accepted decision, an added
   secret, or a finding you cannot settle from the evidence.

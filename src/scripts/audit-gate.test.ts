@@ -90,9 +90,7 @@ describe.skipIf(process.platform === 'win32')('audit-gate malformed report handl
   });
 });
 
-// A lockfile the gate does not audit is a dependency tree nothing gates: that is how a batch of
-// high `tar` advisories accumulated in plugin/runtime while the root-only gate reported OK. These
-// cases pin both halves — that the gate really visits every tree, and that TREES lists them all.
+// Check both the gate's output and coverage of all tracked lockfiles.
 describe('audit-gate tree coverage', () => {
   const gateSource = readFileSync('scripts/audit-gate.mjs', 'utf-8');
 
@@ -121,7 +119,7 @@ describe('audit-gate tree coverage', () => {
       metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: allowlistedIds.length, critical: 0 } },
     });
     expect(result.code).toBe(0);
-    expect(result.output).toContain('root, plugin/runtime, bench/container');
+    expect(result.output).toContain('root, bench/container');
   });
 
   it.skipIf(process.platform === 'win32')('blocks a high advisory and says which tree it came from', async () => {
@@ -135,6 +133,6 @@ describe('audit-gate tree coverage', () => {
       metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 1, critical: 0 } },
     });
     expect(result.code).toBe(1);
-    expect(result.output).toContain('GHSA-test-0000-0000  [root, plugin/runtime, bench/container]');
+    expect(result.output).toContain('GHSA-test-0000-0000  [root, bench/container]');
   });
 });

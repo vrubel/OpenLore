@@ -21,7 +21,7 @@ they work.**
   to a human only when the evidence warrants it: a breaking change to a contract used outside the
   repository, overriding an accepted decision, an added secret, or a finding it cannot settle.
 - **Simple and local.** No new MCP tools, integrations, services, or network calls. No LLM in the
-  hot path. No renames or aliases. npm CLI, MCP server, Pi, and the Claude Code plugin stay supported.
+  hot path. No renames or aliases. The npm CLI, MCP server, and Pi stay supported.
 - **Proof from daily use.** `openlore status` shows which pushed lines the agent acts on. A kind
   it never uses is cut.
 
@@ -70,7 +70,7 @@ and put on hold (cost +22%, limit +10%). OpenCode has no work planned; it can us
 
 | # | Change | What it does for the agent | Needs |
 |---|--------|----------------------------|-------|
-| 1 | `adopt-agent-context-interop` (shipped; [archived](openspec/changes/archive/2026-11-27-adopt-agent-context-interop)) | A 9-line digest once per session, and five short plugin skills | — |
+| 1 | `adopt-agent-context-interop` (shipped; [archived](openspec/changes/archive/2026-11-27-adopt-agent-context-interop)) | A 9-line digest once per session | — |
 | 2 | `trim-standing-agent-instructions` (shipped; [archived](openspec/changes/archive/2026-11-27-trim-standing-agent-instructions)) | Standing instructions are a few lines; tool descriptions are 800 characters or fewer; the full-digest `@`-import goes | — |
 | 3 | `add-incremental-early-cutoff` (shipped; [archived](openspec/changes/archive/2026-11-28-add-incremental-early-cutoff)) | A comment or format edit no longer marks answers stale, so "stale" can be trusted | — |
 | 4 | `add-pushed-evidence-yield` (shipped; [archived](openspec/changes/archive/2026-11-28-add-pushed-evidence-yield)) | We see which pushed lines the agent uses, so dead weight is cut | — |
@@ -78,7 +78,6 @@ and put on hold (cost +22%, limit +10%). OpenCode has no work planned; it can us
 | 6 | `add-session-catch-up-briefing` (shipped; [archived](openspec/changes/archive/2026-11-28-add-session-catch-up-briefing)) | A new session starts with what changed since the last one, only when it matters | — |
 | 7 | `add-verification-feedback-loop` (shipped; [archived](openspec/changes/archive/2026-11-28-add-verification-feedback-loop)) | New breaks are handed back to the agent at stop, once, with proof; breaking exports, contract breaks, still-set env keys, new architecture violations, added credentials, and new import cycles join the receipt | — |
 | 8 | `add-log-anchor-conclusions` (shipped; [archived](openspec/changes/archive/2026-11-28-add-log-anchor-conclusions)) | A failed command's error points at the line that emitted it | — |
-| 9 | [`ship-claude-code-plugin`](openspec/changes/ship-claude-code-plugin) (finish) | One install, no setup: a week of daily use on three OS, the `doctor` double-wiring check, the directory submission | — |
 
 ## After that
 
@@ -174,11 +173,10 @@ Reports that sat in `openspec/changes/` but were not changes. Restore with
 | Accuracy in CI (2026-12-13) | A CI check against the compiler, Python's `ast` and a 28-edit replay; its baseline only goes up | ADR-0043; `gate-releases-on-agent-outcomes` group 1 |
 | Direction (2026-11-27) | Trusted like grep: exact or silent, pushed while the agent works, the agent settles governance, a human only when warranted | ADR-0038 |
 | A fifth moment (2026-11-27) | The first touch of a file is a moment (`after-read`) | ADR-0038; `add-first-touch-file-briefing` |
-| Plugin tool set | `verify_change` stays out of `substrate`; `plugin` is `substrate`'s evidence tools plus `verify_change`, with no spec-generation tool | ADR-0039 (supersedes ADR-0037) |
+| MCP tool presets | `verify_change` stays out of the default `substrate` preset. It remains available in the `plugin` and `full` presets. | ADR-0039 (supersedes ADR-0037) |
 | Spec frameworks | Detect OpenSpec, Spec Kit and BMAD; require none | `spec-framework-neutrality` |
 | No specs found | Spec numbers are `null` with reason `no-spec-source` and a `no spec source found` note, never 0 | `spec-framework-neutrality` design 3 |
 | Index-building message | Progress in the status line and `openlore status`; nothing in the agent's context | `hook-reliability` (shipped) |
-| Spec skills in the plugin | No; the plugin ships evidence skills only | `curate-product-surface` |
 
 - `honour-npmrc-in-update-check` is archived as shipped. One task is manual: check the update
   notifier against a private registry (Nexus) on a machine set up for one.

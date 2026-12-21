@@ -57,9 +57,6 @@ import gives a teammate with no prompt hook only the path line. An older generat
 keeps its import line; `openlore status` names it while the slim digest reaches the agent, names a
 path line while a setting stops the slim digest, and never edits the file.
 
-The Claude Code plugin ships five short skills: `openlore-orient`, `openlore-debug`,
-`openlore-review-changes`, `openlore-write-tests`, and `openlore-implement-story`.
-
 `CODEBASE.md` is structural signal, not prose. It pairs with `openspec/specs/overview/spec.md`, which provides the functional view: what the system does, what domains exist, data-flow requirements. Together they give agents both the architectural topology and the business intent — **at the cost of two small file reads instead of an unbounded exploration loop**.
 
 ### Setup

@@ -26,8 +26,6 @@ npm install -g openlore && openlore install
 `openlore install` finds the agents on your machine, wires each one, and builds the index. A new
 repository indexes itself the first time you work in it. `openlore doctor` checks the setup.
 
-- **Claude Code plugin:** `claude plugin marketplace add clay-good/OpenLore`, then
-  `claude plugin install openlore@openlore`. See [the plugin README](plugin/README.md).
 - **Pi:** `pi install npm:openlore`. See [the Pi guide](docs/install.md#pi-pidev).
 - **Any MCP client:**
   `{ "mcpServers": { "openlore": { "command": "npx", "args": ["-y", "openlore", "mcp"] } } }`
@@ -96,22 +94,12 @@ graph. See [language support](docs/language-support.md), [infrastructure](docs/i
 [contracts](docs/contracts.md). Written intent is read where it is: OpenSpec, Spec Kit, BMAD, ADR
 folders, and plain requirements. None is required. See [spec sources](docs/spec-sources.md).
 
-## Reuse a full analysis in a fresh clone
-
-Use a trusted build of the same commit with identical source bytes, specs, analysis settings and a compatible OpenLore version. This is a manual transfer. Cross-OS compatibility and automatic distribution through OpenSpec Store are outside its scope.
-
-1. **Build** in a clean, initialized checkout with no previous index. Run `openlore analyze --force --no-embed` for keyword search or `openlore analyze --force --embed` for semantic search. Check for skipped files, truncation and embedding fallback. Stop writers and watchers, close database connections and confirm SQLite has checkpointed the WAL. Never discard a live WAL.
-2. **Review** the snapshot before sharing. Search tables contain source text. Even a clean build can put decisions, author emails and commit history in `call-graph.db`. Share only with readers authorized for the code and all included data. Keep personal data, secrets and private history out of the transfer. If unsure, build locally.
-3. **Prepare the clone** with `openlore init` if needed. Match the storage backend, embedding model and vector dimensions. LanceDB requires its runtime. Qdrant descriptors require access to the original collections. Copy only the complete `.openlore/analysis/` directory into the same empty location in the clone. Leave existing indexes, local configuration, memory and logs untouched.
-4. **Check** the saved tables with `openlore doctor --index-only --json` and try `openlore orient --task "known symbol"`. After edits, run `openlore reindex` to update search and the graph. Retry an interrupted update after fixing the cause. For missing history, incompatible data or fresh repository summaries, repeat the full build locally.
-
-
-
 ## Documentation
 
 | I want to | Read |
 |---|---|
 | Install and wire an agent | [Install guide](docs/install.md) |
+| Reuse a full analysis in a fresh clone | [Transfer guide](docs/install.md#reuse-a-full-analysis-in-a-fresh-clone) |
 | Find a page by task | [Documentation index](docs/README.md) |
 | Look up a command or a setting | [CLI](docs/cli-reference.md) · [Configuration](docs/configuration.md) |
 | Fix a problem | [Troubleshooting](docs/TROUBLESHOOTING.md) |

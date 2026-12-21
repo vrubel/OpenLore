@@ -302,7 +302,7 @@ interface ManagedHook {
 
 const EDIT_TOOLS = 'Edit|Write|MultiEdit|NotebookEdit';
 
-/** Exported so the Claude Code plugin's hooks are checked against the same moments (plugin-manifest.test.ts). */
+/** Hooks managed by the Claude Code CLI adapter. */
 export const MANAGED_HOOKS: ReadonlyArray<ManagedHook> = [
   { key: 'SessionStart', args: ['orient', '--json'] },
   { key: 'UserPromptSubmit', args: ['orient', '--inject'] },

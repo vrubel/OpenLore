@@ -28,10 +28,6 @@ Available only in the current project. From this OpenLore repo:
 cp -R skills/openlore-orient /path/to/your-project/.claude/skills/
 ```
 
-### Option 3 — the Claude Code plugin
-
-The OpenLore plugin for Claude Code ships this skill with four other loop skills (implement, debug, review, write tests). `openlore install` and `openlore setup` do not copy it.
-
 ## What's in the bundle
 
 | File | Purpose |

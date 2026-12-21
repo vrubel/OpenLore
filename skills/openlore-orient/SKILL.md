@@ -69,8 +69,8 @@ Always tell the user when you fell back to grep, so they can rebuild the index.
 
 - **Fix it**, with the caller, edge, or test from the answer as proof.
 - **Record a decision** when the answer made you choose: `openlore decisions record --title
-  "<choice>" --rationale "<proof>" --files <paths>` where the CLI is installed; with the plugin
-  alone, state the decision and its proof in your final message.
+  "<choice>" --rationale "<proof>" --files <paths>` when the CLI is available.
+  Otherwise, state the decision and its proof in your final message.
 - **Raise it to the human** only when the evidence warrants it: a breaking change to a contract used
   outside the repository, overriding an accepted decision, an added secret, or a finding you cannot
   settle from the evidence.

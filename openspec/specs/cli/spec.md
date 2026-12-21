@@ -3960,24 +3960,6 @@ SHALL keep its name and content.
 - **WHEN** the slim digest is written for a repository with no specs and no decisions
 - **THEN** it has no spec or decision line and names no spec framework
 
-### Requirement: PluginSkillsAreFewShortAndCallable
-
-The Claude Code plugin SHALL ship exactly five skills: `openlore-orient`, `openlore-debug`,
-`openlore-review-changes`, `openlore-write-tests`, and `openlore-implement-story`. Each `SKILL.md`
-SHALL be 80 lines or fewer, SHALL name only OpenLore tools that both the `plugin` preset and the
-preset the plugin's `.mcp.json` wires expose, and SHALL be byte-identical to the canonical file
-under `skills/`.
-
-#### Scenario: A skill names a tool the plugin does not expose
-
-- **WHEN** a plugin skill names a tool outside the `plugin` preset
-- **THEN** the skill guard test fails
-
-#### Scenario: The plugin copy drifts from the canonical skill
-
-- **WHEN** `plugin/skills/openlore-debug/SKILL.md` differs from `skills/openlore-debug/SKILL.md`
-- **THEN** the skill guard test fails
-
 ### Requirement: SlimDigestIsExactOrAbsent
 
 The slim digest SHALL be printed only when it is byte-for-byte what `openlore analyze` writes, an

@@ -58,8 +58,8 @@ Call `recall` for facts recorded about the symbol; a stale memory is not evidenc
 
 - **Fix it** (or name the fix, since this skill does not edit), with the proof.
 - **Record a decision** when the author accepted a risk on purpose:
-  `openlore decisions record --title "<choice>" --rationale "<proof>" --files <paths>` where the
-  CLI is installed; with the plugin alone, state the decision and its proof in your final message.
+  `openlore decisions record --title "<choice>" --rationale "<proof>" --files <paths>` when the CLI is available.
+  Otherwise, state the decision and its proof in your final message.
 - **Raise it to the human** only when the evidence warrants it: a breaking change to a contract used
   outside the repository, overriding an accepted decision, an added secret, or a finding that
   cannot be settled from the evidence.

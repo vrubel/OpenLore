@@ -1590,7 +1590,7 @@ hold for every harness that runs the moments.
 
 ### Requirement: PluginToolSetIsFixedAndSmall
 
-The server SHALL define a `plugin` preset of at most 12 tools for the Claude Code plugin, and it
+The server SHALL define a `plugin` preset of at most 12 tools for MCP clients, and it
 SHALL contain `orient`, `blast_radius`, `verify_change`, `verify_claim` and `recall`. Every `plugin`
 tool except `verify_change` SHALL also be in the `substrate` preset, and the `plugin` preset SHALL
 NOT contain a spec-generation tool. The npm default SHALL stay the `substrate` preset with its

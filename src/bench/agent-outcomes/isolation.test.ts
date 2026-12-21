@@ -107,10 +107,10 @@ describe('checkDisk, the arm WITHOUT OpenLore', () => {
     put(join(homeDir, '.claude', 'plugins', 'installed_plugins.json'), '{}');
     expect(diskLeaks().some(l => l.kind === 'plugin')).toBe(true);
     rmSync(join(homeDir, '.claude'), { recursive: true });
-    put(join(homeDir, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'openlore@openlore': true } }));
-    expect(diskLeaks().some(l => l.kind === 'plugin' && l.item.includes('openlore@openlore'))).toBe(true);
+    put(join(homeDir, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'example@marketplace': true } }));
+    expect(diskLeaks().some(l => l.kind === 'plugin' && l.item.includes('example@marketplace'))).toBe(true);
     rmSync(join(homeDir, '.claude'), { recursive: true });
-    put(join(cloneDir, '.claude-plugin', 'plugin.json'), '{"name":"openlore"}');
+    put(join(cloneDir, '.claude-plugin', 'plugin.json'), '{"name":"example"}');
     expect(diskLeaks().some(l => l.kind === 'plugin')).toBe(true);
   });
 
@@ -337,7 +337,7 @@ describe('checkSession, the arm WITH OpenLore', () => {
   });
 
   it('stops on a plugin: the arm is the repository install, which adds none', () => {
-    expect(sessionLeaks({ arm: 'with', init: { plugins: ['openlore@openlore'] } })).toEqual(['plugin']);
+    expect(sessionLeaks({ arm: 'with', init: { plugins: ['example@marketplace'] } })).toEqual(['plugin']);
   });
 });
 

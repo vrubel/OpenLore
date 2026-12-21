@@ -116,7 +116,7 @@ The tool list and schemas are emitted in a fixed, deterministic order with no pe
 
 #### The `plugin` preset
 
-`openlore mcp --preset plugin` serves the evidence set the Claude Code plugin needs (eleven in all):
+Any MCP client can use `openlore mcp --preset plugin` to access
 `orient`, `search_code`, `get_subgraph`, `analyze_impact`, `suggest_insertion_points`,
 `get_function_skeleton`, `find_path`, `recall`, `verify_claim`, `blast_radius` and
 `verify_change`. It leaves out spec generation (`prepare_spec_generation`, `prepare_spec_repair`)
@@ -269,9 +269,8 @@ All six commands ask which directory to use, call the MCP tools directly, and gu
 
 ### Claude Skills
 
-For Claude Code, run `openlore setup --tools claude`, or install the plugin (see [install.md](install.md)).
-`setup` copies the workflow skills from `skills/<name>/SKILL.md` in the package to `.claude/skills/`;
-the plugin ships the five loop skills (orient, implement, debug, review, write tests).
+For Claude Code, run `openlore setup --tools claude`. This copies the workflow skills from
+`skills/<name>/SKILL.md` in the package to `.claude/skills/`.
 
 ### Tools
 

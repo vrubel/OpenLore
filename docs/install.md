@@ -26,6 +26,15 @@ and LLM/embedding setup, and prints the exact command to fix anything that is mi
 > (or a transparent rebuild if it is stale). Producer provenance is verified only for a trusted
 > signature. See [shareable-bundle.md](shareable-bundle.md).
 
+## Reuse a full analysis in a fresh clone
+
+Use a trusted build of the same commit with identical source bytes, specs, analysis settings and a compatible OpenLore version. This is a manual transfer. Cross-OS compatibility and automatic distribution through OpenSpec Store are outside its scope.
+
+1. **Build** in a clean, initialized checkout with no previous index. Run `openlore analyze --force --no-embed` for keyword search or `openlore analyze --force --embed` for semantic search. Check for skipped files, truncation and embedding fallback. Stop writers and watchers, close database connections and confirm SQLite has checkpointed the WAL. Never discard a live WAL.
+2. **Review** the snapshot before sharing. Search tables contain source text. Even a clean build can put decisions, author emails and commit history in `call-graph.db`. Share only with readers authorized for the code and all included data. Keep personal data, secrets and private history out of the transfer. If unsure, build locally.
+3. **Prepare the clone** with `openlore init` if needed. Match the storage backend, embedding model and vector dimensions. LanceDB requires its runtime. Qdrant descriptors require access to the original collections. Copy only the complete `.openlore/analysis/` directory into the same empty location in the clone. Leave existing indexes, local configuration, memory and logs untouched.
+4. **Check** the saved tables with `openlore doctor --index-only --json` and try `openlore orient --task "known symbol"`. After edits, run `openlore reindex` to update search and the graph. Retry an interrupted update after fixing the cause. For missing history, incompatible data or fresh repository summaries, repeat the full build locally.
+
 ## Scopes: user and repository
 
 | Scope | Files (Claude Code, Codex) | Effect |
@@ -86,16 +95,6 @@ one already say they are partial. The progress record is `.openlore/build-progre
 at most once a second and removed when the build ends; one whose process is gone, or that has not
 moved for 2 minutes, is ignored.
 
-**With the Claude Code plugin,** OpenLore cannot set your status line (plugins have no way to). To
-see build progress, wire it yourself in `~/.claude/settings.json`:
-
-```json
-{ "statusLine": { "type": "command", "command": "openlore statusline" } }
-```
-
-This needs the `openlore` CLI on your `PATH` (`npm install -g openlore`). Without it, a plugin user
-sees no progress; the briefings start once the build finishes.
-
 Claude Code documents custom shell-command status lines and ANSI color output in its
 [status-line guide](https://code.claude.com/docs/en/statusline). Codex CLI's
 [`/statusline` command](https://learn.chatgpt.com/docs/developer-commands#configure-footer-items-with-statusline)
@@ -135,7 +134,7 @@ The happy path needs no flags and never touches your repo on `npm install`:
 | Flag | Effect |
 |------|--------|
 | `--agent <name>` | Install only for one surface. Names: `claude-code`, `cursor`, `cline`, `continue`, `pi`, `agents-md`. |
-| `--preset <name>` | Wire the MCP server to a tool preset: `substrate` (the default — the navigation core, governance reads `recall` + `verify_claim` + `blast_radius`, and `prepare_spec_generation` + `prepare_spec_repair`; the write face `remember`/`record_decision` stays opt-in), `navigation` (the lean navigate-only escape), `minimal`, `memory`, `verify`, `federation`, `coordination`, `plugin` (the Claude Code plugin's evidence set, with `verify_change`), or `full`. Every tool keeps its name and stays available through `--preset full` and Pi. Omit it for the `substrate` default; pass `--preset navigation` for the lean core, or `--preset full` to wire all 84 tools. |
+| `--preset <name>` | Wire the MCP server to a tool preset: `substrate` (the default — the navigation core, governance reads `recall` + `verify_claim` + `blast_radius`, and `prepare_spec_generation` + `prepare_spec_repair`; the write face `remember`/`record_decision` stays opt-in), `navigation` (the lean navigate-only escape), `minimal`, `memory`, `verify`, `federation`, `coordination`, `plugin` (evidence tools including `verify_change`), or `full`. Every tool keeps its name and stays available through `--preset full` and Pi. Omit it for the `substrate` default; pass `--preset navigation` for the lean core, or `--preset full` to wire all 84 tools. |
 | `--repo-only` | Wire this repository only — write no user-scope entries. |
 | `--dry-run` | Print the planned changes; write nothing. Previews show only the changed hunks, in a bounded context window, with secrets redacted — an untouched key in your private configuration is never printed. |
 | `--force` | Overwrite OpenLore-managed blocks even when hand-edited. |

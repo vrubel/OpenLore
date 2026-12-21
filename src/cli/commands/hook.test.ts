@@ -897,11 +897,7 @@ describe('time limits (change: hook-reliability, task 5.1)', () => {
       expect(TIMEOUT_MS[def.moment as keyof typeof TIMEOUT_MS], def.moment).toBeLessThan(def.timeout * 1000);
     }
     expect(TIMEOUT_MS).toMatchObject({ 'before-edit': 3_000, 'after-tools': 6_000, 'before-stop': 20_000 });
-    // The plugin's prompt hook sets the tightest harness timeout for the prompt moment.
-    const plugin = JSON.parse(readFileSync(join(__dirname, '../../../plugin/hooks/hooks.json'), 'utf8')) as { hooks: Record<string, Array<{ hooks: Array<{ timeout?: number }> }>> };
-    const promptTimeout = plugin.hooks.UserPromptSubmit[0].hooks[0].timeout!;
     expect(PROMPT_SUBMITTED_LIMIT_MS).toBe(3_000);
-    expect(PROMPT_SUBMITTED_LIMIT_MS).toBeLessThan(promptTimeout * 1000);
   });
 });
 
