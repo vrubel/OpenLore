@@ -248,7 +248,20 @@ jobs:
       # The Python oracle's version is pinned, so the runner image cannot move its answers. A bump
       # of it, of typescript, or of a tree-sitter grammar can move a pinned count: re-run with
       # --write-baseline and the owner's label.
+      # Gitea's x64 Linux workers run Debian 12. setup-python has no 3.12 build for it.
+      # Install a checksum-pinned standalone CPython for this job only.
+      - name: Install Python 3.12 for the Gitea Linux worker
+        if: github.server_url != 'https://github.com' && runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          set -eu
+          dest=$(mktemp -d "${RUNNER_TEMP:?}/accuracy-python.XXXXXX")
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 150 -o "$dest/python.tar.gz" 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz'
+          printf '%s  %s\n' 'bcf13b51a5db1de95ae4e72498c0d46f14dd79a7fee55b58cb7f4166687b9093' "$dest/python.tar.gz" | sha256sum -c -
+          tar -xzf "$dest/python.tar.gz" -C "$dest"
+          echo "$dest/python/bin" >> "$GITHUB_PATH"
+
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: github.server_url == 'https://github.com' || runner.os != 'Linux' || runner.arch != 'X64'
         with:
           python-version: '3.12'
 
@@ -275,6 +288,8 @@ jobs:
             set -- "$@" --base-ref "origin/$BASE_REF"
           fi
           unset TOKEN
+          # Verify the interpreter on PATH, exactly as the Python oracle invokes it.
+          python3 -I -c 'import ast, sys; assert sys.version_info[:2] == (3, 12), sys.version'
           # The accuracy oracle also checks a file with mode 000.
           if [ "$(id -u)" = 0 ]; then
             exec setpriv --bounding-set=-dac_override,-dac_read_search --no-new-privs npm run check:accuracy -- "$@"
@@ -523,7 +538,7 @@ jobs:
         run: |
           # The paths an agent takes to reach OpenLore on Windows: the stdio
           # JSON-RPC transport, and the daemon spawn branch in serve-client
-          # (log-redirected, non-detached). Nothing else in CI runs either on
+          # (log-redirected, detached). Nothing else in CI runs either on
           # Windows, so a "the agents cannot connect any more" regression lands
           # here or nowhere.
           $ErrorActionPreference = 'Stop'
@@ -585,22 +600,45 @@ jobs:
             throw "MCP initialize did not return the openlore serverInfo: $($r[1] | ConvertTo-Json -Depth 6)"
           }
           if ($r[2].result.tools.name -notcontains 'orient') { throw 'MCP tools/list did not advertise orient' }
-          if (-not $r[3].result) { throw "MCP tools/call orient returned no result: $($r[3] | ConvertTo-Json -Depth 6)" }
+          if (-not $r[3].result -or $r[3].result.isError) { throw "MCP tools/call orient failed: $($r[3] | ConvertTo-Json -Depth 6)" }
 
-          # 2. daemon spawn: --daemon starts a shared `openlore serve` and delegates.
+          # MCP always has a root allowlist. Only an independent client may launch or reuse serve.
           Remove-Item .openlore/serve.json,.openlore/serve.log -ErrorAction SilentlyContinue
-          $r = Invoke-McpSession -ExtraArgs @('mcp','--preset','full','--daemon') `
-                 -Requests @($init, $ready, $call) -ExpectIds @(1, 3)
-          if (-not $r[3].result) { throw "MCP --daemon tools/call returned no result: $($r[3] | ConvertTo-Json -Depth 6)" }
+          $daemonProbe = @'
+          import { spawnSync } from 'node:child_process';
+          import { existsSync } from 'node:fs';
+          import { pathToFileURL } from 'node:url';
+
+          // With node -e, argv[1] is the packaged CLI that serve-client uses to start its child.
+          const [entry, mode] = process.argv.slice(1);
+          const spawn = mode === 'first';
+          if (spawn) {
+            const denied = spawnSync(process.execPath, [entry, 'mcp', '--preset', 'full', '--daemon'],
+              { input: '', encoding: 'utf8', timeout: 30000, windowsHide: true });
+            if (denied.error) throw denied.error;
+            if (denied.status !== 1 || !denied.stderr.includes('openlore mcp --daemon:') ||
+                !denied.stderr.includes('allowlist') || existsSync('.openlore/serve.json')) {
+              throw new Error('Expected the MCP perimeter to refuse --daemon: ' + denied.stderr);
+            }
+          }
+          const { ensureServeDaemon, callServeTool } = await import(
+            new URL('../core/services/serve-client.js', pathToFileURL(entry)));
+          const root = process.cwd();
+          const ep = await ensureServeDaemon(root, { spawn });
+          if (!ep) throw new Error(mode + ' client could not reach serve');
+          const out = await callServeTool(ep, 'orient', { task: 'windows smoke' }, root, AbortSignal.timeout(120000));
+          if (!out || out.error) throw new Error(mode + ' client orient failed: ' + JSON.stringify(out));
+          '@
+          node --input-type=module -e $daemonProbe $entry first
+          if ($LASTEXITCODE -ne 0) { throw 'The first serve client failed' }
           if (-not (Test-Path .openlore/serve.json)) {
-            throw 'MCP --daemon never spawned a serve daemon on Windows (no .openlore/serve.json)'
+            throw 'serve-client never spawned a daemon on Windows (no .openlore/serve.json)'
           }
           if (-not (Test-Path .openlore/serve.log)) {
             throw 'Windows daemon spawn did not redirect the child output to .openlore/serve.log'
           }
 
-          # 3. the daemon must OUTLIVE the agent that spawned it — that is the whole
-          #    point of a shared warm process, and the Windows spawn is not detached.
+          # The detached daemon must outlive its first client.
           $desc = Get-Content .openlore/serve.json -Raw | ConvertFrom-Json
           $headers = @{}
           if ($desc.token) { $headers['x-openlore-token'] = $desc.token }
@@ -609,9 +647,9 @@ jobs:
             $health = Invoke-RestMethod -Uri "$base/health" -Headers $headers -TimeoutSec 30
           } catch {
             Get-Content .openlore/serve.log -ErrorAction SilentlyContinue
-            throw "Windows serve daemon did not survive the MCP session that spawned it ($base): $_"
+            throw "Windows serve daemon did not survive the first client ($base): $_"
           }
-          if (-not $health.ok) {
+          if (-not $health.ok -or $health.pid -ne $desc.pid) {
             Get-Content .openlore/serve.log -ErrorAction SilentlyContinue
             throw "Windows serve daemon /health was not ok: $($health | ConvertTo-Json -Depth 6)"
           }
@@ -625,14 +663,17 @@ jobs:
             Get-Content .openlore/serve.log -ErrorAction SilentlyContinue
             throw "Windows serve daemon rejected a tool dispatch: $_"
           }
-          if ($null -eq $tool) { throw 'Windows serve daemon returned no body for orient' }
+          if ($null -eq $tool -or $tool.error) { throw 'Windows serve daemon failed orient' }
 
-          # 3. a SECOND client kind reuses that daemon instead of starting its own.
-          #    Plain `mcp` (no --daemon) only ever discovers a running one.
-          $before = (Get-Content .openlore/serve.json -Raw | ConvertFrom-Json).pid
+          # A new process must find the first daemon with spawning disabled.
+          $before = $desc.pid
+          node --input-type=module -e $daemonProbe $entry second
+          if ($LASTEXITCODE -ne 0) { throw 'The second serve client failed' }
+
+          # A plain MCP client still works in-process with a daemon present.
           $r = Invoke-McpSession -ExtraArgs @('mcp','--preset','full') `
                  -Requests @($init, $ready, $call) -ExpectIds @(1, 3)
-          if (-not $r[3].result) { throw 'The reusing MCP client got no result from the shared daemon' }
+          if (-not $r[3].result -or $r[3].result.isError) { throw 'MCP orient failed with a daemon present' }
           $after = (Get-Content .openlore/serve.json -Raw | ConvertFrom-Json).pid
           if ($after -ne $before) {
             throw "A second client displaced the shared daemon (pid $before -> $after)"
