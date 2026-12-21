@@ -14,6 +14,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { EdgeStore } from '../services/edge-store.js';
+import { loadCallGraph } from '../services/call-graph-loader.js';
 import { computeExtractorStamp } from './pass1-fact-cache.js';
 import { measurePerfWorkForTests } from './perf-counters.js';
 import { __getAnalyzerWorkCountersForTests, __resetAnalyzerWorkCountersForTests } from './call-graph.js';
@@ -65,9 +66,17 @@ async function analyze(opts: { force?: boolean } = {}): Promise<void> {
   await runAnalysis(dir, out, { maxFiles: 200, include: [], exclude: [], reExtract: opts.force ?? false });
 }
 
+function requiredCallGraph() {
+  const graph = loadCallGraph(out);
+  if (!graph?.nodes.length) throw new Error('Expected a populated call graph in call-graph.db');
+  return graph;
+}
+
 /** The artifact bytes that must not depend on which lane produced them. */
 async function artifactBytes(): Promise<Record<string, string>> {
-  const snapshot: Record<string, string> = {};
+  // llm-context.json omits the graph. Compare its full serialized content independently
+  // of SQLite page layout and the memo rows stored in the same database.
+  const snapshot: Record<string, string> = { 'call-graph.db': JSON.stringify(requiredCallGraph()) };
   for (const name of ARTIFACTS) {
     snapshot[name] = await readFile(join(out, name), 'utf-8').catch(() => '<absent>');
   }
@@ -79,11 +88,8 @@ async function artifactBytes(): Promise<Record<string, string>> {
  * rather than by substring: a callee NAME appears in the graph whenever some other file calls
  * it, so `contains("scale")` would still pass with the defining file's facts wiped out.
  */
-async function definedIn(fileSuffix: string): Promise<string[]> {
-  const ctx = JSON.parse(await readFile(join(out, 'llm-context.json'), 'utf-8')) as {
-    callGraph?: { nodes: Array<{ name: string; filePath: string; isExternal?: boolean }> };
-  };
-  return (ctx.callGraph?.nodes ?? [])
+function definedIn(fileSuffix: string): string[] {
+  return requiredCallGraph().nodes
     .filter(n => !n.isExternal && n.filePath.replace(/\\/g, '/').endsWith(fileSuffix))
     .map(n => n.name)
     .sort();
@@ -124,7 +130,7 @@ describe('analyze cost scales with the diff', () => {
   it('keeps full analyze to one parse per graphed file and no full node-table load', async () => {
     __resetAnalyzerWorkCountersForTests(true);
     const { counters } = await measurePerfWorkForTests(() => analyze({ force: true }));
-    await expect(definedIn('src/core/math.ts')).resolves.toContain('add');
+    expect(definedIn('src/core/math.ts')).toContain('add');
     const graphedFiles = memoRows();
     expect(graphedFiles).toHaveLength(6);
     expect(__getAnalyzerWorkCountersForTests().parses).toBe(graphedFiles.length);
@@ -163,7 +169,7 @@ describe('analyze cost scales with the diff', () => {
     const forced = await artifactBytes();
     const forcedOverlay = cfgOverlay();
 
-    for (const name of ARTIFACTS) {
+    for (const name of Object.keys(reused)) {
       expect(reused[name], `${name} differs between the reused and forced lanes`).toBe(forced[name]);
     }
     // Non-vacuity: an artifact absent on BOTH lanes compares '<absent>' to '<absent>', which would
@@ -181,7 +187,7 @@ describe('analyze cost scales with the diff', () => {
     expect(reusedOverlay).toEqual(forcedOverlay);
     expect(reusedOverlay.length).toBeGreaterThan(0);
     // …and the edit really landed, so the equality above is not comparing two stale files.
-    expect(await definedIn('src/core/math.ts')).toEqual(['add', 'scale', 'shrink']);
+    expect(definedIn('src/core/math.ts')).toEqual(['add', 'scale', 'shrink']);
   });
 
   it('an added and a deleted file both land, and the deleted one leaves no memo row', async () => {
@@ -198,8 +204,8 @@ describe('analyze cost scales with the diff', () => {
     expect(paths.some(p => p.endsWith('report.ts'))).toBe(false);
 
     // No ghost: the deleted file contributes no symbols; the added one does.
-    expect(await definedIn('src/core/report.ts')).toEqual([]);
-    expect(await definedIn('src/extra.ts')).toEqual(['extra']);
+    expect(definedIn('src/core/report.ts')).toEqual([]);
+    expect(definedIn('src/extra.ts')).toEqual(['extra']);
 
     const reused = await artifactBytes();
     await analyze({ force: true });
@@ -224,7 +230,7 @@ describe('analyze cost scales with the diff', () => {
 
     await analyze();
     // Had the foreign rows been served, math.ts would have contributed no symbols at all.
-    expect(await definedIn('src/core/math.ts')).toEqual(['add', 'scale']);
+    expect(definedIn('src/core/math.ts')).toEqual(['add', 'scale']);
     expect(memoRows().every(r => r.stamp === computeExtractorStamp())).toBe(true);
   });
 
@@ -257,7 +263,7 @@ describe('analyze cost scales with the diff', () => {
     const reused = await artifactBytes();
     await analyze({ force: true });
     expect(reused).toEqual(await artifactBytes());
-    expect(await definedIn('src/core/math.ts')).toEqual(['add', 'patched', 'scale']);
+    expect(definedIn('src/core/math.ts')).toEqual(['add', 'patched', 'scale']);
   });
 
   /**
@@ -304,7 +310,7 @@ describe('analyze cost scales with the diff', () => {
     }
 
     await analyze();
-    expect(await definedIn('src/core/math.ts')).toEqual(['add', 'scale']);
+    expect(definedIn('src/core/math.ts')).toEqual(['add', 'scale']);
   });
 });
 

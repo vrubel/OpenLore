@@ -644,6 +644,7 @@ describe('the extractor stamp', () => {
     const require = createRequire(import.meta.url);
     const names = __grammarPackageNamesForTests(HERE);
     expect(names).toContain('web-tree-sitter');
+    expect(names).toContain('web-tree-sitter-kotlin');
     expect(names).toContain('@repomix/tree-sitter-wasms');
     expect(names).toContain('@tree-sitter-grammars/tree-sitter-lua');
 
@@ -653,6 +654,15 @@ describe('the extractor stamp', () => {
       expect(resolvePackageVersion(require, name), `${name} is installed but stamps as absent`)
         .toMatch(/^\d+\.\d+/);
     }
+  });
+
+  it('uses the installed version of the Kotlin npm alias even when its manifest is not exported', () => {
+    const require = createRequire(import.meta.url);
+    const alias = 'web-tree-sitter-kotlin';
+    const manifest = join(REPO_ROOT, 'node_modules', alias, 'package.json');
+    const installed = JSON.parse(readFileSync(manifest, 'utf-8')) as { version: string };
+    expect(resolvePackageVersion(require, alias)).toBe(installed.version);
+    expect(resolvePackageVersion(require, alias, 'unrelated-package')).toBeUndefined();
   });
 
   it('reports a genuinely missing package as absent rather than inventing a version', () => {

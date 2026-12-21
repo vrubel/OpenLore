@@ -104,7 +104,7 @@ jobs:
         run: npm run build
 
       - name: Certify derived-artifact answer equivalence
-        run: npm run test:equivalence
+        run: sh .github/scripts/with-file-permissions.sh npm run test:equivalence
         timeout-minutes: 3
 
       # The extractor budget tests assert WALL-CLOCK ceilings on hostile inputs, so they
@@ -120,7 +120,7 @@ jobs:
       # Equivalence files run in the bounded gate above; exclude them here so the
       # the same certification assertions are not paid for twice in this job.
       - name: Run remaining unit tests
-        run: npm run test:unit
+        run: sh .github/scripts/with-file-permissions.sh npm run test:unit
 
   build:
     name: Build
@@ -211,12 +211,7 @@ jobs:
         run: npm run build
 
       - name: Run deterministic integration tests
-        run: |
-          # The chmod(000) fixtures must also deny access inside root-run containers.
-          if [ "$(id -u)" = 0 ]; then
-            exec setpriv --bounding-set=-dac_override,-dac_read_search --no-new-privs npm run test:integration:ci
-          fi
-          exec npm run test:integration:ci
+        run: sh .github/scripts/with-file-permissions.sh npm run test:integration:ci
 
   # Answer accuracy against sources that do not use OpenLore's graph: the TypeScript compiler on a
   # pinned snapshot of OpenLore's source and on a fixture, Python's ast on a fixture, and the
@@ -290,11 +285,7 @@ jobs:
           unset TOKEN
           # Verify the interpreter on PATH, exactly as the Python oracle invokes it.
           python3 -I -c 'import ast, sys; assert sys.version_info[:2] == (3, 12), sys.version'
-          # The accuracy oracle also checks a file with mode 000.
-          if [ "$(id -u)" = 0 ]; then
-            exec setpriv --bounding-set=-dac_override,-dac_read_search --no-new-privs npm run check:accuracy -- "$@"
-          fi
-          exec npm run check:accuracy -- "$@"
+          exec sh .github/scripts/with-file-permissions.sh npm run check:accuracy -- "$@"
 
       - name: Upload the accuracy report
         if: always() && github.server_url == 'https://github.com'
@@ -339,12 +330,7 @@ jobs:
         run: npm run test:api-consumer
 
       - name: Run deterministic integration tests
-        run: |
-          # The chmod(000) fixtures must also deny access inside root-run containers.
-          if [ "$(id -u)" = 0 ]; then
-            exec setpriv --bounding-set=-dac_override,-dac_read_search --no-new-privs npm run test:integration:ci
-          fi
-          exec npm run test:integration:ci
+        run: sh .github/scripts/with-file-permissions.sh npm run test:integration:ci
 
   windows-unit:
     name: Windows Unit Tests

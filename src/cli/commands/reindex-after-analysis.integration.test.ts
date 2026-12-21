@@ -43,7 +43,7 @@ beforeEach(() => {
   edit('oldSymbol');
   cli('init', '--force');
   cli('analyze', '--force', '--no-embed');
-});
+}, 60_000); // Two CLI starts and a full analysis can exceed Vitest's default 10 s hook budget on CI.
 
 afterEach(() => {
   vi.restoreAllMocks();

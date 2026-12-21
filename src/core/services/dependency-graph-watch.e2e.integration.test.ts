@@ -9,15 +9,13 @@
  * closing the producer→watcher→consumer loop for both a code import and an HTML
  * asset reference.
  */
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { cp, mkdir, mkdtemp, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runAnalysis } from '../../cli/commands/analyze.js';
 import { McpWatcher } from './mcp-watcher.js';
 import { handleGetFileDependencies } from './mcp-handlers/graph.js';
-
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface DepResult { imports?: Array<{ filePath: string }>; error?: string }
 const importTargets = (r: unknown): string[] =>
@@ -26,6 +24,17 @@ const importTargets = (r: unknown): string[] =>
 describe('E2E: dependency graph stays live in watch mode', () => {
   const watchers: McpWatcher[] = [];
   const dirs: string[] = [];
+
+  async function watchEdit(root: string, outputPath: string, file: string, edit: (path: string) => Promise<void>) {
+    const path = join(root, file);
+    const flushed = vi.fn();
+    const watcher = new McpWatcher({ rootPath: root, outputPath, debounceMs: 100, onBatchFlushed: flushed });
+    watchers.push(watcher);
+    await watcher.start();
+    await edit(path);
+    // The debounce only schedules the batch. Query the consumer once this file's batch is on disk.
+    await vi.waitFor(() => expect(flushed).toHaveBeenCalledWith(expect.arrayContaining([path])), { timeout: 15_000 });
+  }
 
   afterEach(async () => {
     for (const w of watchers) await w.stop();
@@ -97,11 +106,7 @@ describe('E2E: dependency graph stays live in watch mode', () => {
     expect(importTargets(before).some((p) => p.endsWith('b.ts'))).toBe(true);
 
     // Real watcher: re-point the import to ./c.
-    const watcher = new McpWatcher({ rootPath: root, outputPath: out, debounceMs: 100 });
-    watchers.push(watcher);
-    await watcher.start();
-    await writeFile(join(root, 'a.ts'), "import { x } from './c';\nexport const y = x;\n", 'utf-8');
-    await wait(600);
+    await watchEdit(root, out, 'a.ts', path => writeFile(path, "import { x } from './c';\nexport const y = x;\n", 'utf-8'));
 
     // Consumer now reflects the edit — no re-analyze.
     const after = await handleGetFileDependencies(root, 'a.ts', 'imports');
@@ -122,11 +127,7 @@ describe('E2E: dependency graph stays live in watch mode', () => {
     const before = await handleGetFileDependencies(root, 'b.ts', 'importedBy') as { importedBy?: Array<{ filePath: string }> };
     expect((before.importedBy ?? []).some((i) => i.filePath.endsWith('a.ts'))).toBe(true);
 
-    const watcher = new McpWatcher({ rootPath: root, outputPath: out, debounceMs: 100 });
-    watchers.push(watcher);
-    await watcher.start();
-    await rm(join(root, 'a.ts')); // fires unlink
-    await wait(600);
+    await watchEdit(root, out, 'a.ts', path => rm(path)); // fires unlink
 
     // a.ts is gone everywhere: no longer an importer of b.ts, and its own node is gone.
     const after = await handleGetFileDependencies(root, 'b.ts', 'importedBy') as { importedBy?: Array<{ filePath: string }> };
@@ -142,12 +143,8 @@ describe('E2E: dependency graph stays live in watch mode', () => {
     await writeFile(join(root, 'b.ts'), 'export const x = 1;\n', 'utf-8');
     await runAnalysis(root, out, { maxFiles: 100, include: [], exclude: [] });
 
-    const watcher = new McpWatcher({ rootPath: root, outputPath: out, debounceMs: 100 });
-    watchers.push(watcher);
-    await watcher.start();
     // Create a brand-new file importing the existing one.
-    await writeFile(join(root, 'a.ts'), "import { x } from './b';\nexport const y = x;\n", 'utf-8');
-    await wait(600);
+    await watchEdit(root, out, 'a.ts', path => writeFile(path, "import { x } from './b';\nexport const y = x;\n", 'utf-8'));
 
     const r = await handleGetFileDependencies(root, 'a.ts', 'imports');
     expect(importTargets(r).some((p) => p.endsWith('b.ts')), 'new a.ts should import b.ts').toBe(true);
@@ -166,11 +163,7 @@ describe('E2E: dependency graph stays live in watch mode', () => {
     const before = await handleGetFileDependencies(root, 'index.html', 'imports');
     expect(importTargets(before).some((p) => p.endsWith('old.js'))).toBe(true);
 
-    const watcher = new McpWatcher({ rootPath: root, outputPath: out, debounceMs: 100 });
-    watchers.push(watcher);
-    await watcher.start();
-    await writeFile(join(root, 'index.html'), '<html><body><script src="app.js"></script></body></html>\n', 'utf-8');
-    await wait(600);
+    await watchEdit(root, out, 'index.html', path => writeFile(path, '<html><body><script src="app.js"></script></body></html>\n', 'utf-8'));
 
     const after = await handleGetFileDependencies(root, 'index.html', 'imports');
     const targets = importTargets(after);

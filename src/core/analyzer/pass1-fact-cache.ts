@@ -266,7 +266,8 @@ export function deserializeFacts(raw: string): { facts: FileExtractResult | unde
 // what the extractor computes, and a cached row written under the old rules must not be reused.
 // `../services/provenance-request` is reached through the confined write module that the CFG spill uses.
 const STAMP_ROOTS = ['.', '../scip', '../../utils', '../../types', '../../constants',
-  '../services/secret-redaction', '../services/provenance-request'];
+  '../services/secret-redaction', '../services/provenance-request',
+  '../services/graph-rankings', '../services/mcp-handlers/root-allowlist'];
 
 /** Files under a stamp root that cannot affect extraction output. */
 function isStampable(name: string): boolean {
@@ -301,19 +302,23 @@ function collectStampFiles(root: string, out: string[]): void {
  * from the manifest rather than hard-coded so a newly supported language is stamped the day
  * its grammar is declared, not the day someone remembers this list.
  */
-function grammarPackageNames(moduleDir: string): string[] {
+function grammarPackages(moduleDir: string): Map<string, string> {
   try {
     // `<root>/core/analyzer` → the package manifest, for both the `src/` and `dist/` layouts.
     const pkg = JSON.parse(readFileSync(join(moduleDir, '../../../package.json'), 'utf-8')) as {
       dependencies?: Record<string, string>;
       optionalDependencies?: Record<string, string>;
     };
-    return [
-      ...Object.keys(pkg.dependencies ?? {}),
-      ...Object.keys(pkg.optionalDependencies ?? {}),
-    ].filter((n) => n.includes('tree-sitter')).sort();
+    const deps = { ...pkg.dependencies, ...pkg.optionalDependencies };
+    const packages = new Map<string, string>();
+    for (const name of Object.keys(deps).sort()) {
+      // npm installs aliases under the declared key but preserves the original manifest name.
+      const target = /^npm:((?:@[^/]+\/)?[^@]+)/.exec(deps[name])?.[1] ?? name;
+      if (name.includes('tree-sitter') || target.includes('tree-sitter')) packages.set(name, target);
+    }
+    return packages;
   } catch {
-    return [];
+    return new Map();
   }
 }
 
@@ -326,10 +331,15 @@ function grammarPackageNames(moduleDir: string): string[] {
  * being perfectly well installed. Reading the manifest beside the resolved ENTRY point
  * recovers exactly those. A package that fails both is the one that is really absent.
  */
-export function resolvePackageVersion(require: NodeRequire, name: string): string | undefined {
+export function resolvePackageVersion(
+  require: NodeRequire,
+  name: string,
+  target = grammarPackages(dirname(fileURLToPath(import.meta.url))).get(name) ?? name,
+): string | undefined {
   const read = (file: string): string | undefined => {
     try {
-      return (JSON.parse(readFileSync(file, 'utf-8')) as { version?: string }).version;
+      const pkg = JSON.parse(readFileSync(file, 'utf-8')) as { name?: string; version?: string };
+      return pkg.name === target ? pkg.version : undefined;
     } catch {
       return undefined;
     }
@@ -346,13 +356,8 @@ export function resolvePackageVersion(require: NodeRequire, name: string): strin
     // a `name` check keeps a hoisted parent from answering for it).
     let dir = dirname(require.resolve(name));
     for (let up = 0; up < 6; up++) {
-      const manifest = join(dir, 'package.json');
-      try {
-        const pkg = JSON.parse(readFileSync(manifest, 'utf-8')) as { name?: string; version?: string };
-        if (pkg.name === name && pkg.version) return pkg.version;
-      } catch {
-        /* keep walking */
-      }
+      const version = read(join(dir, 'package.json'));
+      if (version) return version;
       const parent = dirname(dir);
       if (parent === dir) break;
       dir = parent;
@@ -369,9 +374,10 @@ export function resolvePackageVersion(require: NodeRequire, name: string): strin
  * installing the grammar later must not keep serving that nothing from cache.
  */
 function grammarVersions(require: NodeRequire, moduleDir: string): string[] {
-  return grammarPackageNames(moduleDir).map(
-    (name) => `${name}@${resolvePackageVersion(require, name) ?? 'absent'}`,
-  );
+  return Array.from(grammarPackages(moduleDir), ([name, target]) => {
+    const key = target === name ? name : `${name}=npm:${target}`;
+    return `${key}@${resolvePackageVersion(require, name, target) ?? 'absent'}`;
+  });
 }
 
 /**
@@ -456,7 +462,7 @@ export const __STAMP_ROOTS_FOR_TESTS = STAMP_ROOTS;
 
 /** The grammar packages folded into the stamp, for the coverage test. */
 export function __grammarPackageNamesForTests(moduleDir: string): string[] {
-  return grammarPackageNames(moduleDir);
+  return [...grammarPackages(moduleDir).keys()];
 }
 
 // ── EdgeStore-backed cache ───────────────────────────────────────────────────

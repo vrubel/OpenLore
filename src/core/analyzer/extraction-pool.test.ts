@@ -14,6 +14,7 @@
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
+import * as os from 'node:os';
 import { join } from 'node:path';
 import { withLoggerOptions } from '../../utils/logger.js';
 import {
@@ -41,6 +42,9 @@ import {
   EXTRACTION_POOL_FAILURE_RECHECK_CAP,
   SLOW_FILE_DISCLOSURE_MS,
 } from '../../constants.js';
+
+// Native ESM exports are read-only. Let individual tests spy on the CPU count.
+vi.mock('node:os', async (importOriginal) => ({ ...await importOriginal<typeof os>() }));
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -266,12 +270,16 @@ describe('extraction pool — lane selection', () => {
     expect(plannedPoolSize(files.length)).toBe(0);
   }, 30_000);
 
-  it('OPENLORE_NO_WORKERS forces the serial lane even for a large build', async () => {
-    // The suite already sets this flag; assert the contract rather than assuming it.
+  it.each([
+    [2, 'insufficient-cores'],
+    [3, 'disabled-by-env'],
+  ] as const)('with OPENLORE_NO_WORKERS and %i cores the serial reason is %s', async (cores, reason) => {
+    // Sizing takes precedence over the flag. Exercise both sides of the CPU threshold.
+    vi.spyOn(os, 'availableParallelism').mockReturnValue(cores);
     expect(process.env.OPENLORE_NO_WORKERS).toBe('1');
     const { disclosure } = await extractFilesForPass1(corpus(EXTRACTION_POOL_MIN_FILES + 8), dispatchFileExtract, isEmpty);
     expect(disclosure.lane).toBe('serial');
-    expect(disclosure.serialReason).toBe('disabled-by-env');
+    expect(disclosure.serialReason).toBe(reason);
   }, 30_000);
 
   it('a normal serial choice is not reported as a degradation', () => {
