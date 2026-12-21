@@ -8,6 +8,7 @@
  */
 
 import type { DependencyGraphResult } from '../analyzer/dependency-graph.js';
+import { dependencyFilePath } from '../analyzer/dependency-graph-io.js';
 import type { GeneratedSpec } from './openspec-format-generator.js';
 
 // ============================================================================
@@ -46,6 +47,15 @@ export class RagManifestGenerator {
    */
   generate(specs: GeneratedSpec[], depGraph?: DependencyGraphResult): RagManifest {
     const domainSpecs = specs.filter(s => s.type === 'domain');
+
+    // Keep native graph IDs for edge lookups. Only filenames and the serialized
+    // manifest use repository-relative paths from the nodes.
+    const pathById = new Map<string, string>();
+    for (const node of depGraph?.nodes ?? []) {
+      const path = dependencyFilePath(node);
+      if (path) pathById.set(node.id, path);
+    }
+    const sourcePath = (id: string) => pathById.get(id) ?? id;
 
     // Build domain → cluster mapping from depGraph
     const clusterByDomain = new Map<
@@ -97,7 +107,7 @@ export class RagManifestGenerator {
       } else if (depGraph) {
         sourceFiles = allClusterFiles
           .filter(({ file }) => {
-            const basename = file.split('/').pop() ?? '';
+            const basename = sourcePath(file).split('/').pop() ?? '';
             return basename.toLowerCase().includes(domainKey);
           })
           .map(({ file }) => file);
@@ -147,7 +157,7 @@ export class RagManifestGenerator {
       return {
         domain: spec.domain,
         specPath: spec.path,
-        sourceFiles,
+        sourceFiles: sourceFiles.map(sourcePath),
         requirementCount: countRequirements(spec.content),
         dependsOn: [...dependsOnDomains].sort(),
         calledBy: [...calledByDomains].sort(),

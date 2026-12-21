@@ -30,6 +30,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { loadCallGraph } from '../services/call-graph-loader.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../');
 const CLI = join(REPO_ROOT, 'dist/cli/index.js');
@@ -59,7 +60,7 @@ function runCli(
 }
 
 function cfgOverlayRowCount(repo: string): number {
-  const db = new DatabaseSync(join(repo, '.openlore', 'analysis', 'call-graph.db'));
+  const db = new DatabaseSync(join(repo, '.openlore', 'analysis', 'call-graph.db'), { readOnly: true });
   try {
     return (db.prepare('SELECT COUNT(*) AS c FROM cfg_overlay').get() as { c: number }).c;
   } finally {
@@ -67,11 +68,17 @@ function cfgOverlayRowCount(repo: string): number {
   }
 }
 
-function callGraphNodeCount(repo: string): number {
-  const ctx = JSON.parse(
-    readFileSync(join(repo, '.openlore', 'analysis', 'llm-context.json'), 'utf-8'),
-  ) as { callGraph?: { nodes?: unknown[] } };
-  return ctx.callGraph?.nodes?.length ?? 0;
+function expectFixtureGraph(repo: string, fileCount: number): void {
+  // The fork stores the graph separately from llm-context.json. Check every
+  // fixture function through the same store reader that serves CLI queries.
+  const graph = loadCallGraph(join(repo, '.openlore', 'analysis'));
+  expect(graph).not.toBeNull();
+  const functions = graph!.nodes.filter(node => !node.isExternal);
+  for (let i = 0; i < fileCount; i++) {
+    expect(functions).toContainEqual(expect.objectContaining({
+      filePath: `src/mod${i}.ts`, name: `f${i}`,
+    }));
+  }
 }
 
 function readParseHealth(repo: string): Record<string, unknown> {
@@ -205,7 +212,7 @@ describe.skipIf(!haveCli)('over-capacity repo degrades gracefully via the worker
 
     // Usable, not a crash.
     expect(r.status, r.stderr).toBe(0);
-    expect(callGraphNodeCount(repo)).toBeGreaterThan(0);
+    expectFixtureGraph(repo, FILE_COUNT);
 
     // Reduced: the shed overlay produces zero cfg_overlay rows (the table exists, but is empty).
     expect(cfgOverlayRowCount(repo)).toBe(0);
@@ -231,6 +238,7 @@ describe.skipIf(!haveCli)('over-capacity repo degrades gracefully via the worker
       repo,
     );
     expect(r.status, r.stderr).toBe(0);
+    expectFixtureGraph(repo, FILE_COUNT);
     expect(cfgOverlayRowCount(repo)).toBeGreaterThan(0);
 
     // A full-fidelity run sheds nothing, so it carries no memoryDegradation disclosure.

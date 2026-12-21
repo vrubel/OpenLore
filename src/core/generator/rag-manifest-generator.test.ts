@@ -103,6 +103,31 @@ describe('RagManifestGenerator', () => {
     expect(manifest.domains[0].sourceFiles).toContain('src/core/analyzer/call-graph.ts');
   });
 
+  it('uses portable paths for direct and filename matches without changing native graph IDs', () => {
+    const id = 'C:\\checkout\\src\\openspec-reader.ts';
+    const depGraph = makeDepGraph({
+      nodes: [{ id, file: { path: 'src\\openspec-reader.ts' } }] as DependencyGraphResult['nodes'],
+      clusters: [
+        {
+          id: 'c1', name: 'generator', files: [id],
+          internalEdges: 0, cohesion: 1, isStructural: true,
+          suggestedDomain: 'generator', color: '#000',
+          externalEdges: 0, coupling: 0,
+        },
+      ],
+    });
+    const manifest = new RagManifestGenerator().generate(
+      [makeSpec('generator'), makeSpec('openspec'), makeSpec('checkout')], depGraph,
+    );
+    expect(manifest.domains.map(d => [d.domain, d.sourceFiles])).toEqual([
+      ['checkout', []],
+      ['generator', ['src/openspec-reader.ts']],
+      ['openspec', ['src/openspec-reader.ts']],
+    ]);
+    expect(depGraph.clusters[0].files).toEqual([id]);
+    expect(depGraph.nodes[0].id).toBe(id);
+  });
+
   it('dependsOn and calledBy are populated from cross-cluster edges', () => {
     const gen = new RagManifestGenerator();
     const depGraph = makeDepGraph({
