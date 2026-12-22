@@ -467,14 +467,30 @@ describe('call-site profile: a file written to make the walk slow', () => {
 
   it('reads a value field once for each parent', async () => {
     const fx = await fixture({ 'src/api.ts': API_TS, 'src/use.ts': many(25_000) });
-    const t = performance.now();
-    const { result: r, counters } = await measurePerfWorkForTests(() =>
-      session(fx).profile({ id: fx.id('src/api.ts', 'fetchUser'), name: 'fetchUser' }, { readBelowFloor: true }));
-    expect(performance.now() - t).toBeLessThan(8_000);
-    expect(r.shapes).toHaveLength(12);
-    // Materialize the calls and their arguments, without wrapping all 25,000 comment leaves.
-    expect(counters.astChildNodesMaterialized).toBeGreaterThanOrEqual(12);
-    expect(counters.astChildNodesMaterialized).toBeLessThan(256);
+    // Opening this file alone can take 16 s on Windows. Time the first real parse and
+    // the entire walk, keeping the file read inside the overall test timeout.
+    const parser = (await getExceptionParser('TypeScript', 'src/use.ts'))!;
+    const parse = parser.parse.bind(parser);
+    let startedAt: number | undefined;
+    const spy = vi.spyOn(parser, 'parse').mockImplementation((...args) => {
+      startedAt ??= performance.now();
+      return parse(...args);
+    });
+    try {
+      const { result: r, counters } = await measurePerfWorkForTests(() =>
+        session(fx).profile({ id: fx.id('src/api.ts', 'fetchUser'), name: 'fetchUser' }, { readBelowFloor: true }));
+      const finishedAt = performance.now();
+      expect(startedAt).toBeDefined();
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(counters.sourceParses).toBe(1);
+      expect(finishedAt - startedAt!).toBeLessThan(8_000);
+      expect(r.shapes).toHaveLength(12);
+      // Materialize the calls and their arguments, without wrapping all 25,000 comment leaves.
+      expect(counters.astChildNodesMaterialized).toBeGreaterThanOrEqual(12);
+      expect(counters.astChildNodesMaterialized).toBeLessThan(256);
+    } finally {
+      spy.mockRestore();
+    }
   }, 120_000);
 
   it.each([
