@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PARSED_CACHE_LIMITS, ReadBudget, ReadRefusal, boundNotRead, clearParsedCache, folderKind, isPlainRelativePath, listFolder, openFolder, readParsed } from './bounded-reader.js';
@@ -44,7 +44,11 @@ describe('the shared bounded reader', () => {
     expect(await reads(2)).toEqual({ parsed: 0, values: ['ONE', 'ONE'] });
     // Same size, new content: the times changed, so the kept result is not used.
     writeFileSync(join(root, 'a.md'), 'two');
-    expect((await reads(1)).values).toEqual(['TWO']);
+    // settle() only advances Date. Give the second write a distinct filesystem
+    // timestamp even if both real writes fall in the same clock tick.
+    const edited = new Date(Date.now());
+    utimesSync(join(root, 'a.md'), edited, edited);
+    expect(await reads(1)).toEqual({ parsed: 1, values: ['TWO'] });
     // Another parser, or the same folder under another repository path, has its own result.
     settle();
     await reads(1);
