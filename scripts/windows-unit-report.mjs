@@ -38,9 +38,29 @@
  */
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import process from 'node:process';
+import { stripVTControlCharacters } from 'node:util';
+import { redactLocalPaths, redactSecretString } from '../src/core/services/secret-redaction.ts';
 
 const LIST_PATH = join(process.cwd(), '.github', 'windows-unit-exclusions.json');
 const reportPath = process.argv[2];
+
+// Gitea does not upload the JSON artifact. Keep the first diagnostic line useful
+// after cleanup, without emitting a stack, terminal controls or workflow commands.
+const MAX_FILES = 40;
+const MAX_CASES = 4;
+function logText(value) {
+  if (typeof value !== 'string') return '';
+  const first = value.split(/[\r\n\u2028\u2029]/u, 1)[0];
+  if (first.length > 4096) return '<long line omitted>';
+  const line = stripVTControlCharacters(first).replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+  // Hide short or custom credentials too, before cutting through a token.
+  const safe = redactLocalPaths(redactSecretString(line))
+    .replace(/(?:authorization|cookie|password|passwd|secret|token|api[_.-]?key)["']?\s*[:=].*|\b(?:bearer|basic)\s+\S+/gi, '[REDACTED]')
+    .replace(/\b[a-z]:[\\/][^\s:]+/gi, '[path]')
+    .replace(/:{2,}/g, ':').replace(/#{2,}/g, '#');
+  return safe.length > 160 ? safe.slice(0, 159) + '…' : safe;
+}
 
 function die(message) {
   process.stderr.write(`\nwindows-unit-report: ${message}\n`);
@@ -50,7 +70,7 @@ function die(message) {
 if (!reportPath) die('usage: windows-unit-report.mjs <vitest-json-report>');
 if (!existsSync(reportPath)) {
   // A missing report means the run died before writing one — never read that as "nothing failed".
-  die(`no JSON report at ${reportPath}; the suite did not run to completion.`);
+  die(`no JSON report at ${logText(reportPath)}; the suite did not run to completion.`);
 }
 
 const { exclusions } = JSON.parse(readFileSync(LIST_PATH, 'utf-8'));
@@ -60,7 +80,7 @@ const missing = exclusions.filter((entry) => !existsSync(join(process.cwd(), ent
 if (missing.length > 0) {
   die(
     'these entries name files that no longer exist — remove or rename them:\n' +
-      missing.map((entry) => `  ${entry.file}`).join('\n'),
+      missing.map((entry) => `  ${logText(entry.file)}`).join('\n'),
   );
 }
 
@@ -80,7 +100,7 @@ if (unscopedFlaky.length > 0) {
     `${unscopedFlaky.length} entr(y/ies) marked \`flaky\` do not name the failing cases. Add a ` +
       '`tests` array of exact vitest `fullName` strings, so only those cases are tolerated and the ' +
       'rest of the file stays gated:\n' +
-      unscopedFlaky.map((entry) => `  ${entry.file}`).join('\n'),
+      unscopedFlaky.map((entry) => `  ${logText(entry.file)}`).join('\n'),
   );
 }
 
@@ -95,23 +115,25 @@ function repoRelative(name) {
 
 const failuresByFile = new Map();
 /** Which cases failed, per file, so a `flaky` entry can be judged case by case. */
-const failedNamesByFile = new Map();
+const failedCasesByFile = new Map();
 /** Files whose failure cannot be attributed to a named case — see `uncollectable` below. */
-const uncollectable = new Set();
+const uncollectable = new Map();
 for (const suite of report.testResults ?? []) {
   const file = repoRelative(suite.name);
   const failed = (suite.assertionResults ?? []).filter((a) => a.status === 'failed');
   failuresByFile.set(file, (failuresByFile.get(file) ?? 0) + failed.length);
-  const names = failedNamesByFile.get(file) ?? [];
-  for (const assertion of failed) names.push(assertion.fullName ?? '');
-  failedNamesByFile.set(file, names);
+  const cases = failedCasesByFile.get(file) ?? [];
+  for (const assertion of failed) {
+    cases.push({ name: assertion.fullName ?? '', message: assertion.failureMessages?.[0] });
+  }
+  failedCasesByFile.set(file, cases);
   // A suite that could not even be collected reports no assertions; treat that as a failure rather
   // than as a clean file. It is also unattributable: there is no `fullName` to match against a
   // `flaky` entry's `tests`, so it must never be silently tolerated just because the file is
   // listed. An import error or a syntax error lands here.
   if (suite.status === 'failed' && failed.length === 0) {
     failuresByFile.set(file, (failuresByFile.get(file) ?? 0) + 1);
-    uncollectable.add(file);
+    uncollectable.set(file, suite.message);
   }
 }
 
@@ -119,20 +141,13 @@ const regressions = [];
 for (const [file, count] of failuresByFile) {
   if (count === 0) continue;
   const entry = excluded.get(file);
-  if (!entry) {
-    regressions.push({ file, count });
-    continue;
+  // Plain entries tolerate the entire file. A flaky entry covers named cases only.
+  if (entry && !entry.flaky) continue;
+  const cases = failedCasesByFile.get(file).filter(({ name }) => !entry || !entry.tests.includes(name));
+  if (uncollectable.has(file)) {
+    cases.unshift({ name: '<suite could not be collected>', message: uncollectable.get(file) });
   }
-  // A plain deny-listed file is tolerated wholesale: it is recorded as not yet passing at all.
-  if (!entry.flaky) continue;
-  // A `flaky` entry tolerates ONLY the cases it names. Anything else failing in that file is a new
-  // regression, reported with the case names so it is actionable rather than hidden behind the
-  // file's entry.
-  const untolerated = (failedNamesByFile.get(file) ?? []).filter(
-    (name) => !entry.tests.includes(name),
-  );
-  if (uncollectable.has(file)) untolerated.push('<suite could not be collected>');
-  if (untolerated.length > 0) regressions.push({ file, count: untolerated.length, untolerated });
+  if (cases.length) regressions.push({ file, count: entry ? cases.length : count, flaky: !!entry, cases });
 }
 
 const flaky = exclusions.filter((entry) => entry.flaky);
@@ -142,12 +157,14 @@ const fixed = exclusions.filter(
 
 const total = report.numTotalTests ?? 0;
 const failed = report.numFailedTests ?? 0;
+const pending = report.numPendingTests ?? 0;
+const passed = report.numPassedTests ?? total - failed - pending - (report.numTodoTests ?? 0);
 const stillFailing = exclusions.filter(
   (entry) => !entry.flaky && (failuresByFile.get(entry.file) ?? 0) > 0,
 ).length;
 const filesRun = failuresByFile.size;
 process.stdout.write(
-  `windows-unit-report: ${total - failed}/${total} tests passed across ${filesRun} files; ` +
+  `windows-unit-report: ${passed}/${total} tests passed across ${filesRun} file${filesRun === 1 ? '' : 's'}; ${failed} failed, ${pending} pending; ` +
     `${stillFailing} of ${exclusions.length - flaky.length} deny-listed files still failing, ` +
     `${flaky.length} tolerated flaky, ${regressions.length} new.\n`,
 );
@@ -155,40 +172,43 @@ process.stdout.write(
 // Reported every run, passing or failing, so a tolerated flake stays visible rather than becoming
 // invisible permanent debt.
 for (const entry of flaky) {
-  const failedNames = failedNamesByFile.get(entry.file) ?? [];
+  const failedNames = (failedCasesByFile.get(entry.file) ?? []).map(({ name }) => name);
   const hit = entry.tests.filter((name) => failedNames.includes(name));
   process.stdout.write(
-    `windows-unit-report: flaky (tolerated, tracked): ${entry.file} — ` +
+    `windows-unit-report: flaky (tolerated, tracked): ${logText(entry.file)} — ` +
       `${hit.length} of ${entry.tests.length} tolerated case(s) failing this run` +
-      `${hit.length === 0 ? ' (all passed)' : `: ${hit.join('; ')}`}.\n`,
+      `${hit.length === 0 ? ' (all passed)' : `: ${hit.slice(0, MAX_CASES).map(logText).join('; ')}`}.\n`,
   );
 }
 
 if (regressions.length > 0) {
-  die(
+  const lines = [
     `NEW Windows failure(s) in ${regressions.length} file(s) that are not on the deny-list. ` +
-      'Fix them, or add them to .github/windows-unit-exclusions.json with a reason:\n' +
-      regressions
-        .sort((a, b) => b.count - a.count)
-        .map((r) =>
-          // An entry with `untolerated` is a `flaky` file failing a case its entry does NOT name,
-          // so say which — otherwise it reads as "already listed, why is this failing?".
-          r.untolerated
-            ? `  ${r.file}  (${r.count} test${r.count === 1 ? '' : 's'} not covered by its ` +
-              `flaky entry)\n` +
-              r.untolerated.map((name) => `      ${name}`).join('\n')
-            : `  ${r.file}  (${r.count} test${r.count === 1 ? '' : 's'})`,
-        )
-        .join('\n'),
-  );
-}
-
-if (fixed.length > 0) {
+      'Fix them, or add them to .github/windows-unit-exclusions.json with a reason:',
+  ];
+  for (const { file, count, flaky, cases } of regressions.sort((a, b) => b.count - a.count).slice(0, MAX_FILES)) {
+    // Keep absolute runner paths out of the log without changing the key used by the gate.
+    const label = /^(?:[a-z]:)?\//i.test(file)
+      ? file.match(/\/(examples\/.*)$/)?.[1] ?? file.split('/').pop()
+      : file;
+    lines.push(`  ${logText(label)}  (${count} test${count === 1 ? '' : 's'}${flaky ? ' not covered by its flaky entry' : ''})`);
+    for (const diagnostic of cases.slice(0, MAX_CASES)) {
+      const name = logText(diagnostic.name) || '<unnamed test>';
+      const message = logText(diagnostic.message);
+      lines.push(`      ${name}${message ? ' — ' + message : ''}`);
+    }
+    if (cases.length > MAX_CASES) lines.push(`      … ${cases.length - MAX_CASES} more`);
+  }
+  if (regressions.length > MAX_FILES) lines.push(`  … ${regressions.length - MAX_FILES} more files`);
+  // Let the pipe finish writing the diagnostics before Node exits.
+  process.exitCode = 1;
+  process.stderr.write(`\nwindows-unit-report: ${lines.join('\n')}\n`);
+} else if (fixed.length > 0) {
   die(
     `${fixed.length} deny-listed file(s) now pass on Windows. Delete them from ` +
       '.github/windows-unit-exclusions.json so the list stays a shrinking backlog:\n' +
-      fixed.map((entry) => `  ${entry.file}`).join('\n'),
+      fixed.map((entry) => `  ${logText(entry.file)}`).join('\n'),
   );
+} else {
+  process.stdout.write('windows-unit-report: OK — no new failures, and nothing stale on the list.\n');
 }
-
-process.stdout.write('windows-unit-report: OK — no new failures, and nothing stale on the list.\n');

@@ -11,7 +11,8 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/doc-context-directive, 'collector/**', 'codex/**']
+    # PR 25 already checks this branch on pull_request. Do not queue two identical matrices.
+    branches: [main, feat/doc-context-directive, 'collector/**', 'codex/**', '!codex/openlore-upstream-5b17077']
   pull_request:
     branches: [main, feat/doc-context-directive, 'collector/**', 'codex/**']
 
@@ -25,6 +26,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Serialize the Linux jobs on our shared pool. A failed predecessor must
+  # not hide independent results. CI Success checks all eight outcomes.
   lint:
     name: Lint & Type Check
     runs-on: ubuntu-latest
@@ -79,9 +82,11 @@ jobs:
         run: npm run typecheck
 
   test:
+    needs: [lint]
+    if: always()
     name: Unit Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -103,6 +108,9 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=6144
         run: npm run build
 
+      - name: Prepare Git for Linux unit tests
+        run: sh .github/scripts/unit-git.sh
+
       - name: Certify derived-artifact answer equivalence
         run: sh .github/scripts/with-file-permissions.sh npm run test:equivalence
         timeout-minutes: 3
@@ -120,9 +128,11 @@ jobs:
       # Equivalence files run in the bounded gate above; exclude them here so the
       # the same certification assertions are not paid for twice in this job.
       - name: Run remaining unit tests
-        run: sh .github/scripts/with-file-permissions.sh npm run test:unit
+        run: sh .github/scripts/with-file-permissions.sh npm run test:unit -- --maxWorkers=4
 
   build:
+    needs: [test]
+    if: always()
     name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -180,6 +190,8 @@ jobs:
           retention-days: 7
 
   integration:
+    needs: [build]
+    if: always()
     name: Integration Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -203,7 +215,7 @@ jobs:
         run: npm run build
 
       - name: Run deterministic integration tests
-        run: sh .github/scripts/with-file-permissions.sh npm run test:integration:ci
+        run: sh .github/scripts/with-file-permissions.sh sh .github/scripts/ci-integration.sh
 
   # Answer accuracy against sources that do not use OpenLore's graph: the TypeScript compiler on a
   # pinned snapshot of OpenLore's source and on a fixture, Python's ast on a fixture, and the
@@ -214,6 +226,8 @@ jobs:
   # baseline fails unless the owner adds the `accuracy-baseline-lowered` label and re-runs this job
   # (change: gate-releases-on-agent-outcomes, group 1; ADR-0043).
   accuracy:
+    needs: [integration]
+    if: always()
     name: Accuracy (independent sources)
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -289,6 +303,8 @@ jobs:
           retention-days: 14
 
   node-floor:
+    needs: [accuracy]
+    if: always()
     name: Node 22.22 Compatibility
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -322,9 +338,11 @@ jobs:
         run: npm run test:api-consumer
 
       - name: Run deterministic integration tests
-        run: sh .github/scripts/with-file-permissions.sh npm run test:integration:ci
+        run: sh .github/scripts/with-file-permissions.sh sh .github/scripts/ci-integration.sh
 
   windows-unit:
+    needs: [windows-smoke]
+    if: always()
     name: Windows Unit Tests
     runs-on: windows-latest
     timeout-minutes: 120

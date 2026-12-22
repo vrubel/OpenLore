@@ -91,6 +91,15 @@ afterEach(async () => {
 });
 
 describe('windows-unit-report deny-list gate', () => {
+  it('does not count skipped tests as passes', async () => {
+    const result = await runGate([], {
+      numTotalTests: 3, numFailedTests: 0, numPassedTests: 2, numPendingTests: 1,
+      testResults: [suite(FLAKE, [{ name: SIBLING, failed: false }])],
+    });
+    expect(result.code).toBe(0);
+    expect(result.output).toContain('2/3 tests passed across 1 file; 0 failed, 1 pending');
+  });
+
   it('tolerates a flaky case the entry names', async () => {
     const result = await runGate(
       [scopedEntry],
@@ -161,6 +170,52 @@ describe('windows-unit-report deny-list gate', () => {
     const result = await runGate([], report([suite(FLAKE, [{ name: TOLERATED, failed: true }])]));
     expect(result.code).toBe(1);
     expect(result.output).toContain('NEW Windows failure(s) in 1 file(s)');
+  });
+
+  it('prints only the first error line of each new case and a separate collection failure', async () => {
+    const cases = suite(FLAKE, [{ name: TOLERATED, failed: true }, { name: SIBLING, failed: true }]);
+    cases.assertionResults[0].failureMessages = ['tolerated detail'];
+    cases.assertionResults[1].failureMessages = ['AssertionError: expected 1 to be 2\nstack detail', 'second error'];
+    const broken = { ...suite('examples/demo.test.ts', [], 'failed'), message: 'Cannot import module\r\nstack detail' };
+    const result = await runGate([scopedEntry], report([cases, broken]));
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('0/2 tests passed across 2 files');
+    expect(result.output).toContain(`${SIBLING} — AssertionError: expected 1 to be 2`);
+    expect(result.output).toContain('examples/demo.test.ts  (1 test)');
+    expect(result.output).toContain('<suite could not be collected> — Cannot import module');
+    expect(result.output).not.toMatch(/tolerated detail|stack detail|second error|D:\/a\//);
+  });
+
+  it('scrubs credentials, local paths, terminal escapes and CI commands before logging', async () => {
+    const cases = suite('src/::error::file.test.ts', [
+      { name: '\u001b[31mred\u001b[0m\u202e::warning::test\rhidden', failed: true },
+      { name: 'case with token=tiny', failed: true },
+      { name: 'echo', failed: true },
+    ]);
+    cases.assertionResults[0].failureMessages = ['Error: ##[error] C:\\Users\\example\\profile Authorization: Bearer MyCredentialValue'];
+    cases.assertionResults[1].failureMessages = ['password=abc\u2028hidden'];
+    cases.assertionResults[2].failureMessages = ['failed to read https://user:private@host/path at c:/users/example/path'];
+    const result = await runGate([], report([cases]));
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('red');
+    expect(result.output).toContain('[REDACTED]');
+    expect(result.output).not.toMatch(/::|##\[|hidden|MyCredentialValue|example|tiny|abc|private|\u202e/u);
+    expect(result.output).not.toContain('\u001b');
+  });
+
+  it('bounds the detail without changing the verdict or totals', async () => {
+    const cases = Array.from({ length: 45 }, (_, n) => suite(`src/file-${n}.test.ts`,
+      Array.from({ length: 6 }, (_, i) => ({ name: `case-${i}`, failed: true }))));
+    cases[0].assertionResults[0].failureMessages = ['a'.repeat(500) + 'must be truncated'];
+    const result = await runGate([], report(cases));
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('0/270 tests passed across 45 files');
+    expect(result.output).toContain('45 new');
+    expect(result.output).toContain('src/file-0.test.ts  (6 tests)');
+    expect(result.output).toContain('case-3 — boom');
+    expect(result.output).toContain('… 2 more');
+    expect(result.output).toContain('… 5 more files');
+    expect(result.output).not.toMatch(/case-4|file-40\.test\.ts|must be truncated/);
   });
 
   it('fails when a plain deny-listed file has started passing', async () => {
