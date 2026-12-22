@@ -1,7 +1,7 @@
 {
   "name": "openlore",
   "version": "3.11.0",
-  "forkTag": "v3.11.0-ru-dev",
+  "forkTag": "v3.11.0-ru1",
   "description": "Persistent architectural memory and structural cognition for AI coding agents.",
   "type": "module",
   "main": "dist/api/index.js",
