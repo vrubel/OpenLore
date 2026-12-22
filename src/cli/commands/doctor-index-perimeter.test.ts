@@ -15,7 +15,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -23,10 +23,8 @@ import { VectorIndex, _resetVectorIndexCachesForTesting } from '../../core/analy
 import type { FunctionNode } from '../../core/analyzer/call-graph.js';
 import type { FileSignatureMap } from '../../core/analyzer/signature-extractor.js';
 
-const HERE = fileURLToPath(new URL('.', import.meta.url));
-const REPO = resolve(HERE, '..', '..', '..');
-const TSX = join(REPO, 'node_modules', '.bin', 'tsx');
-const CLI = join(REPO, 'src', 'cli', 'index.ts');
+// Node can launch the CLI directly even when .bin/tsx is a Windows shell shim.
+const NODE_CLI = ['--import', import.meta.resolve('tsx'), fileURLToPath(new URL('../index.ts', import.meta.url))];
 
 let scratch: string | undefined;
 let client: Client | undefined;
@@ -69,7 +67,7 @@ async function layout(): Promise<{ ws: string; draft: string; agentScratch: stri
 
 /** `doctor --index-only --json` exactly as PDLC's probe runs it: served cwd, no roots. */
 function doctor(cwd: string): { indexes: Record<string, { mode: string; reason: { code: string } | null }> } {
-  const run = spawnSync(TSX, [CLI, 'doctor', '--index-only', '--json'], { cwd, env: env(), encoding: 'utf8', timeout: 60_000 });
+  const run = spawnSync(process.execPath, [...NODE_CLI, 'doctor', '--index-only', '--json'], { cwd, env: env(), encoding: 'utf8', timeout: 60_000 });
   expect(run.status, `doctor завершился с кодом ${run.status}: ${run.stderr}`).toBe(0);
   return JSON.parse(run.stdout);
 }
@@ -78,8 +76,8 @@ function doctor(cwd: string): { indexes: Record<string, { mode: string; reason: 
 async function mcp(cwd: string, roots: string[]): Promise<Client> {
   const c = new Client({ name: 'openlore-doctor-perimeter-test', version: '1.0.0' });
   await c.connect(new StdioClientTransport({
-    command: TSX,
-    args: [CLI, 'mcp', '--no-watch-auto', ...roots.flatMap(r => ['--root', r]), ...roots.flatMap(r => ['--write-root', r])],
+    command: process.execPath,
+    args: [...NODE_CLI, 'mcp', '--no-watch-auto', ...roots.flatMap(r => ['--root', r]), ...roots.flatMap(r => ['--write-root', r])],
     cwd, env: env(), stderr: 'ignore',
   }));
   return c;
@@ -96,7 +94,7 @@ describe('doctor --index-only и MCP: один периметр для одно�
     const { ws, draft, agentScratch } = await layout();
     const wt = join(scratch!, 'wt');
     mkdirSync(wt);
-    symlinkSync(join(ws, '.openlore'), join(wt, '.openlore'), 'dir');
+    symlinkSync(join(ws, '.openlore'), join(wt, '.openlore'), process.platform === 'win32' ? 'junction' : 'dir');
 
     client = await mcp(wt, [wt, draft, agentScratch]);
     const served = await searchCode(client, wt);

@@ -127,12 +127,7 @@ describe('the flushed facts are actually served, and the receipt rides the resul
     expect(result.partialIndex?.detail).toContain('first analysis is still running');
   });
 
-  it('orient — which refuses before ever reading the context — still carries the receipt', async () => {
-    // The headline path, and the one the ALS receipt CANNOT cover: `orient` returns not-ready
-    // on a missing search index before it calls `readCachedContext`, so nothing marks the
-    // request. It is the cold-path disk check in `dispatchTool` that must answer here — without
-    // it, the first tool a new user reaches for during their first build still says
-    // "run openlore analyze".
+  it('orient discloses an ongoing first build when only a partial context is available', async () => {
     const { _resetContextCacheForTesting } = await import('./utils.js');
     const { dispatchTool } = await import('../tool-dispatch.js');
     _resetContextCacheForTesting();
@@ -140,10 +135,12 @@ describe('the flushed facts are actually served, and the receipt rides the resul
 
     const result = await dispatchTool('orient', { directory: root, task: 'anything' }, root) as {
       notReady?: boolean;
+      remedy?: string;
       partialIndex?: { detail: string };
     };
 
     expect(result.notReady).toBe(true);
+    expect(result.remedy).toBe('retry shortly');
     expect(result.partialIndex?.detail).toContain('first analysis is still running');
   });
 

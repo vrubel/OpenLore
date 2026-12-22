@@ -66,10 +66,10 @@ export function writeStdout(text: string): Promise<void> {
  *
  * This returns the text rather than writing it, so a command keeps its own sink (several write
  * the JSON through `console.log` precisely so `--json` mode's stdout discipline can capture it).
- * Two-space indentation, no trailing newline — the shape every `--json` mode already emitted.
+ * Two spaces by default. Single-line consumers use zero. The caller writes the final newline.
  */
-export function jsonOutput(value: unknown): string {
-  return sanitizeForTerminal(stringifyScreened(value, 2), { keepNewlines: true });
+export function jsonOutput(value: unknown, indent = 2): string {
+  return sanitizeForTerminal(stringifyScreened(value, indent), { keepNewlines: true });
 }
 
 /**

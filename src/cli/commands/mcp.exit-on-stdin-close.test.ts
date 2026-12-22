@@ -35,11 +35,13 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
 const pids = new Set<number>();
-afterEach(() => {
+afterEach(async () => {
   for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
   for (const p of pids) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } }
+  // On Windows the server can still hold its cwd after kill() returns.
+  await Promise.all(children.map(child => exited(child, EXIT_WITHIN_MS)));
   children.length = 0; pids.clear();
-  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true, maxRetries: 3 });
 });
 
 const project = (): string => {
@@ -178,6 +180,7 @@ describe('openlore mcp --exit-on-stdin-close', () => {
     expect(await initialize(port, token)).toBe(200);
     parent.kill('SIGKILL');
     expect(await waitFor(() => !isAlive(serverPid), EXIT_WITHIN_MS), 'server outlived its parent').toBe(true);
+    pids.delete(serverPid);
     expect(await portRefuses(port), 'port still taken').toBe(true);
     expect(isAlive(witness), 'witness outside the tree was hit').toBe(true);
   }, 60_000);

@@ -7,6 +7,7 @@
  * (binaries/locks) are dropped, paths are made absolute, duplicates collapse.
  */
 import { describe, it, expect } from 'vitest';
+import { resolve } from 'node:path';
 import { splitDelta } from './reindex.js';
 import type { ChangedFile } from '../../types/index.js';
 
@@ -22,7 +23,8 @@ const cf = (path: string, status: ChangedFile['status'], oldPath?: string): Chan
   extension: path.slice(path.lastIndexOf('.')),
 });
 
-const ROOT = '/repo';
+const ROOT = resolve('repo');
+const absolute = (path: string): string => resolve(ROOT, path);
 
 describe('splitDelta — git diff → {changed, deleted} absolute source paths', () => {
   it('added and modified files go to changed (absolute)', () => {
@@ -30,14 +32,14 @@ describe('splitDelta — git diff → {changed, deleted} absolute source paths',
       [cf('src/a.ts', 'added'), cf('src/b.ts', 'modified')],
       ROOT,
     );
-    expect(changed.sort()).toEqual(['/repo/src/a.ts', '/repo/src/b.ts']);
+    expect(changed.sort()).toEqual([absolute('src/a.ts'), absolute('src/b.ts')]);
     expect(deleted).toEqual([]);
   });
 
   it('deleted files go to deleted (absolute)', () => {
     const { changed, deleted } = splitDelta([cf('src/gone.ts', 'deleted')], ROOT);
     expect(changed).toEqual([]);
-    expect(deleted).toEqual(['/repo/src/gone.ts']);
+    expect(deleted).toEqual([absolute('src/gone.ts')]);
   });
 
   it('a rename splits into oldPath-deleted + newPath-changed', () => {
@@ -45,8 +47,8 @@ describe('splitDelta — git diff → {changed, deleted} absolute source paths',
       [cf('src/new.ts', 'renamed', 'src/old.ts')],
       ROOT,
     );
-    expect(changed).toEqual(['/repo/src/new.ts']);
-    expect(deleted).toEqual(['/repo/src/old.ts']);
+    expect(changed).toEqual([absolute('src/new.ts')]);
+    expect(deleted).toEqual([absolute('src/old.ts')]);
   });
 
   it('test files are dropped from both sets (by path, not the diff flag)', () => {
@@ -54,7 +56,7 @@ describe('splitDelta — git diff → {changed, deleted} absolute source paths',
       [cf('src/foo.test.ts', 'modified'), cf('tests/bar_spec.py', 'added'), cf('src/real.ts', 'modified')],
       ROOT,
     );
-    expect(changed).toEqual(['/repo/src/real.ts']);
+    expect(changed).toEqual([absolute('src/real.ts')]);
     expect(deleted).toEqual([]);
   });
 
@@ -63,7 +65,7 @@ describe('splitDelta — git diff → {changed, deleted} absolute source paths',
       [cf('package-lock.json', 'modified'), cf('assets/logo.png', 'added'), cf('src/keep.ts', 'modified'), cf('yarn.lock', 'deleted')],
       ROOT,
     );
-    expect(changed).toEqual(['/repo/src/keep.ts']);
+    expect(changed).toEqual([absolute('src/keep.ts')]);
     expect(deleted).toEqual([]); // yarn.lock is skippable → not queued for deletion either
   });
 
@@ -72,7 +74,7 @@ describe('splitDelta — git diff → {changed, deleted} absolute source paths',
       [cf('README.md', 'modified'), cf('data.json', 'added'), cf('ci.yaml', 'modified'), cf('src/real.ts', 'modified'), cf('notes.txt', 'deleted')],
       ROOT,
     );
-    expect(changed).toEqual(['/repo/src/real.ts']); // only the graphable source
+    expect(changed).toEqual([absolute('src/real.ts')]); // only the graphable source
     expect(deleted).toEqual([]);                     // notes.txt is not source → not counted as a deletion
   });
 
@@ -81,7 +83,7 @@ describe('splitDelta — git diff → {changed, deleted} absolute source paths',
       [cf('app/main.py', 'modified'), cf('svc/handler.go', 'added'), cf('lib/core.rs', 'modified')],
       ROOT,
     );
-    expect(changed.sort()).toEqual(['/repo/app/main.py', '/repo/lib/core.rs', '/repo/svc/handler.go']);
+    expect(changed.sort()).toEqual([absolute('app/main.py'), absolute('lib/core.rs'), absolute('svc/handler.go')]);
   });
 
   it('duplicate paths collapse (a path listed twice stays once)', () => {
@@ -89,7 +91,7 @@ describe('splitDelta — git diff → {changed, deleted} absolute source paths',
       [cf('src/a.ts', 'added'), cf('src/a.ts', 'modified')],
       ROOT,
     );
-    expect(changed).toEqual(['/repo/src/a.ts']);
+    expect(changed).toEqual([absolute('src/a.ts')]);
   });
 
   it("openlore's own analysis output (.openlore/) is never re-indexed", () => {
@@ -102,7 +104,7 @@ describe('splitDelta — git diff → {changed, deleted} absolute source paths',
       ],
       ROOT,
     );
-    expect(changed).toEqual(['/repo/src/keep.ts']);
+    expect(changed).toEqual([absolute('src/keep.ts')]);
     expect(deleted).toEqual([]);
   });
 

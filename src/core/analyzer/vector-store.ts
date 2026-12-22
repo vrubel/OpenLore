@@ -9,6 +9,7 @@ import {
   assertDatabaseConfined, confinedMkdirSync, confinedOpen, confinedRenameSync, confinedRmSync,
   confinedWriteFileSync, outputWriteRoot,
 } from '../../utils/path-confinement.js';
+import { withRelaxedTls } from '../services/tls-scope.js';
 import { assertPathAllowed } from '../services/mcp-handlers/root-allowlist.js';
 
 export interface VectorRecord extends Record<string, unknown> {
@@ -728,10 +729,10 @@ class QdrantBackend implements VectorBackend {
     if (process.env.QDRANT_API_KEY) headers['api-key'] = process.env.QDRANT_API_KEY;
     let response: Response;
     try {
-      response = await fetch(this.url + this.base + suffix, {
+      response = await withRelaxedTls(() => fetch(this.url + this.base + suffix, {
         method, headers, body: body === undefined ? undefined : JSON.stringify(body),
         redirect: 'error', signal: signal ?? AbortSignal.timeout(10_000),
-      });
+      }));
     } catch {
       throw new IndexUnavailable('backend-unreachable', 'The Qdrant search backend did not answer the request.', 'qdrant');
     }

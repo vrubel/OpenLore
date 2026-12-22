@@ -254,6 +254,7 @@ export class EmbeddingService implements Embedder {
     const response = await withRelaxedTls(() => fetch(url, {
       method: 'POST',
       headers,
+      redirect: 'error',
       // model optional — the embedder carries its own EMBED_MODEL; pass through only if configured.
       body: JSON.stringify(this.model ? { chunks: texts, model: this.model } : { chunks: texts }),
     }), this.relaxTls || isInsecureTlsAllowed());

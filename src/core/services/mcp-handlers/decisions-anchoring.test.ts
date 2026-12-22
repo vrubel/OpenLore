@@ -7,7 +7,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // Background consolidation spawns a detached process — stub it out in tests.
-vi.mock('node:child_process', () => ({ spawn: vi.fn(() => ({ unref: vi.fn() })) }));
+vi.mock('node:child_process', async importOriginal => ({
+  ...await importOriginal<typeof import('node:child_process')>(),
+  spawn: vi.fn(() => ({ unref: vi.fn() })),
+}));
 
 import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

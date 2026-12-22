@@ -5,7 +5,7 @@ import { isModuleCaller, MODULE_CALLER_NAME } from '../analyzer/call-graph-types
 import { isProjectedLanguage, isDeclarationEdgeKind } from '../analyzer/projected-language.js';
 import { combineStaleFileCompositions, type StaleFileComposition } from '../analyzer/incremental-closure.js';
 import { FACT_DIGEST_VERSION } from '../analyzer/fact-digest.js';
-import { type EdgeStore, SCHEMA_VERSION } from './edge-store.js';
+import { type EdgeStore, recordedEmptyGraph, SCHEMA_VERSION } from './edge-store.js';
 import type { FunctionNode, CallEdge, ClassNode, InheritanceEdge, SerializedCallGraph } from '../analyzer/call-graph.js';
 import type { FunctionCfg } from '../analyzer/cfg.js';
 import type { DecisionNode, DecisionAffectsEdge } from '../decisions/project.js';
@@ -476,16 +476,17 @@ export class GraphSnapshot implements EdgeStore {
   }
   materializeCallGraph(): SerializedCallGraph | null {
     const t = this.data;
-    if (!t.nodes.length) return null;
+    const meta = new Map(t.meta);
+    const stats = meta.get('stats') as SerializedCallGraph['stats'] | undefined;
+    if (!t.nodes.length && !recordedEmptyGraph(stats)) return null;
     const ranked = (key: 'hubOrd' | 'entryOrd') =>
       t.nodes.filter(r => r[key] !== null).sort((a,b) => a[key]! - b[key]!).map(r => r.node);
-    const meta = new Map(t.meta);
     return {
       nodes: t.nodes.map(r => r.node), edges: t.edges.map(r => r.edge),
       classes: t.classes.slice(), inheritanceEdges: t.inheritance.slice(),
       hubFunctions: ranked('hubOrd'), entryPoints: ranked('entryOrd'),
       layerViolations: (meta.get('layerViolations') as SerializedCallGraph['layerViolations']) ?? [],
-      stats: (meta.get('stats') as SerializedCallGraph['stats']) ?? { totalNodes: 0, totalEdges: 0, avgFanIn: 0, avgFanOut: 0 },
+      stats: stats ?? { totalNodes: 0, totalEdges: 0, avgFanIn: 0, avgFanOut: 0 },
     };
   }
 }

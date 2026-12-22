@@ -436,10 +436,11 @@ function inlineCallGraph(context: CachedContext): CachedContext['callGraph'] | u
  * whether the file was skipped, so the caller can read it again next time.
  */
 export function skipUnreadableText(rel: string, err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException).code;
+  const code = (err as NodeJS.ErrnoException | null)?.code;
   if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+  const reason = code ?? (err instanceof Error ? err.message : String(err));
   process.stderr.write(
-    `[warn] The text index skips ${rel}, which cannot be read (${code ?? (err as Error).message}), as a full analysis does. ` +
+    `[warn] The text index skips ${sanitizeForTerminal(rel)}, which cannot be read (${sanitizeForTerminal(reason)}), as a full analysis does. ` +
     'Make it readable; the next reindex reads it again, or run "openlore analyze --force".\n',
   );
   return true;
@@ -1485,7 +1486,7 @@ export class McpWatcher {
     if ((err as Error | undefined)?.name !== 'VectorIndexRebuildRequired') return false;
     const detail = (err as { detail?: unknown }).detail;
     this.vectorRebuild = typeof detail === 'string' ? detail : (err as Error).message;
-    process.stderr.write(`[mcp-watcher] vector update refused: ${(err as Error).message}\n`);
+    process.stderr.write(`[mcp-watcher] vector update refused: ${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}\n`);
     return true;
   }
 
@@ -1766,9 +1767,8 @@ export class McpWatcher {
     } catch (err) {
       if (opts.strict) throw err;
       process.stderr.write(
-        `Watcher: re-indexing of ${this.rootPath} stopped — its analysis directory is no longer inside ` +
-        `this server's write perimeter (${err instanceof Error ? err.message : String(err)}).
-`,
+        `Watcher: re-indexing of ${sanitizeForTerminal(this.rootPath)} stopped — its analysis directory is no longer inside ` +
+        `this server's write perimeter (${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}).\n`,
       );
       return;
     }
@@ -2925,7 +2925,7 @@ export class McpWatcher {
       }
     } catch (err) {
       if (opts.strict) throw err;
-      process.stderr.write(`[mcp-watcher] text-line error: ${(err as Error).message}\n`);
+      process.stderr.write(`[mcp-watcher] text-line error: ${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}\n`);
     }
   }
 
@@ -3275,7 +3275,7 @@ export class McpWatcher {
       }));
     } catch (err) {
       if (strict) throw err;
-      process.stderr.write(`[mcp-watcher] dependency-graph error: ${(err as Error).message}\n`);
+      process.stderr.write(`[mcp-watcher] dependency-graph error: ${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}\n`);
     }
   }
 
@@ -3756,7 +3756,7 @@ export class McpWatcher {
       } catch (err) {
         if (!this.refusedVectorUpdate(err)) {
           if (opts.strict) throw err;
-          process.stderr.write(`[mcp-watcher] delete (vector) error: ${(err as Error).message}\n`);
+          process.stderr.write(`[mcp-watcher] delete (vector) error: ${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}\n`);
         }
       }
 

@@ -1,11 +1,10 @@
-import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join, sep } from 'node:path';
-import { promisify } from 'node:util';
+import { gitPathArgs } from '../../utils/git-args.js';
+import { execFileGit, execFileGitSync } from '../../utils/git-exec.js';
 import { regularFile } from './index-worktree.js';
 
-const git = promisify(execFile);
 const flags = ['--no-optional-locks', '--no-replace-objects'];
 const maxBuffer = 64 * 1024 * 1024;
 interface TreeFile { root: string; path: string; oid: string }
@@ -17,7 +16,7 @@ export class ProofWithheld extends Error {}
 // recorded by its parent and must use its own attributes and filter drivers.
 async function collectTree(root: string, commit: string, prefix: string, blobs: Map<string, TreeFile>) {
   const opts = { cwd: root, maxBuffer };
-  const { stdout } = await git('git', [...flags, 'ls-tree', '-rz', '--full-tree', commit], opts);
+  const { stdout } = await execFileGit('git', gitPathArgs(...flags, 'ls-tree', '-rz', '--full-tree', commit), opts);
   for (const row of stdout.split('\0')) {
     const match = /^(100644|100755|160000) (?:blob|commit) ([0-9a-f]+)\t/.exec(row);
     if (!match) continue;
@@ -25,7 +24,7 @@ async function collectTree(root: string, commit: string, prefix: string, blobs: 
     if (match[1] === '160000') {
       const child = join(root, path);
       if (!existsSync(join(child, '.git'))) continue;
-      const info = await git('git', [...flags, 'rev-parse', '--verify', 'HEAD'], { cwd: child });
+      const info = await execFileGit('git', [...flags, 'rev-parse', '--verify', 'HEAD'], { cwd: child });
       if (info.stdout.trim() !== oid) {
         throw new ProofWithheld(`submodule ${prefix + path} is not at the commit recorded by its parent (run "git submodule update")`);
       }
@@ -36,7 +35,7 @@ async function collectTree(root: string, commit: string, prefix: string, blobs: 
   }
   // Assume-unchanged and skip-worktree can hide a deleted file or a changed
   // ignore rule before it even reaches the walker. Include oversized paths.
-  const { stdout: entries } = await git('git', [...flags, 'ls-files', '-v', '-z'], opts);
+  const { stdout: entries } = await execFileGit('git', gitPathArgs(...flags, 'ls-files', '-v', '-z'), opts);
   for (const row of entries.split('\0')) {
     if (!/^[a-zS] /.test(row)) continue;
     const path = row.slice(2);
@@ -44,7 +43,7 @@ async function collectTree(root: string, commit: string, prefix: string, blobs: 
     if (!file) continue;
     const hidden = `${prefix + path} is marked assume-unchanged or skip-worktree and`;
     if (!await regularFile(root, path)) throw new ProofWithheld(`${hidden} is missing from the working tree`);
-    const result = await git('git', [...flags, 'hash-object', '--path=' + path, '--', path], opts);
+    const result = await execFileGit('git', [...flags, 'hash-object', '--path=' + path, '--', path], opts);
     if (result.stdout.trim() !== file.oid) throw new ProofWithheld(`${hidden} differs from the commit`);
   }
 }
@@ -66,11 +65,11 @@ function blobMismatch(file: TreeFile, bytes: Buffer): 'content' | 'filter' | und
   if (bytes.includes(13) && blobId(file, Buffer.from(bytes.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')) === file.oid) {
     return;
   }
-  const opts = { cwd: file.root, maxBuffer, stdio: 'pipe' as const };
+  const opts = { cwd: file.root, maxBuffer, stdio: 'pipe', encoding: 'buffer' } as const;
   try {
-    const clean = execFileSync('git', [...flags, 'hash-object', '--path=' + file.path, '--stdin'], { ...opts, input: bytes });
+    const clean = execFileGitSync('git', [...flags, 'hash-object', '--path=' + file.path, '--stdin'], { ...opts, input: bytes });
     if (clean.toString().trim() !== file.oid) return 'content';
-    return execFileSync('git', [...flags, 'cat-file', '--filters', '--path=' + file.path, file.oid], opts).equals(bytes) ? undefined : 'filter';
+    return execFileGitSync('git', [...flags, 'cat-file', '--filters', '--path=' + file.path, file.oid], opts).equals(bytes) ? undefined : 'filter';
   } catch { return 'content'; }
 }
 

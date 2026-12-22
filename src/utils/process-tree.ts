@@ -40,7 +40,7 @@ function readChildren(): Map<number, number[]> {
     }
     return children;
   }
-  const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' });
+  const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', windowsHide: true });
   for (const line of (r.stdout ?? '').split('\n')) {
     const [pid, ppid] = line.trim().split(/\s+/).map(Number);
     if (Number.isInteger(pid) && Number.isInteger(ppid)) add(pid, ppid);

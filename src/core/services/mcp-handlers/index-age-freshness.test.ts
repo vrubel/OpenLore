@@ -12,12 +12,15 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   readCachedContext,
+  captureAnalysisFingerprint,
   computeProjectFingerprint,
+  writeAnalysisFingerprint,
   fingerprintHashOfConfiguration,
   _resetContextCacheForTesting,
 } from './utils.js';
 import { registerRepairBuilder, repairStatusFor, _resetRepairServiceForTesting } from '../cold-start-bootstrap.js';
-import { ARTIFACT_FINGERPRINT, ARTIFACT_LLM_CONTEXT, DEFAULT_MAX_FILES, OPENLORE_ANALYSIS_SUBDIR, OPENLORE_DIR } from '../../../constants.js';
+import { analysisConfigFingerprintInput, analysisGeneratedExcludes } from '../../analyzer/analysis-core.js';
+import { ARTIFACT_LLM_CONTEXT, DEFAULT_MAX_FILES, OPENLORE_ANALYSIS_SUBDIR, OPENLORE_DIR } from '../../../constants.js';
 
 const AGED = new Date(Date.now() - 48 * 60 * 60 * 1000);
 
@@ -29,11 +32,13 @@ async function layAgedIndex(): Promise<string> {
   const analysisDir = join(dir, OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR);
   await mkdir(analysisDir, { recursive: true });
   // The configuration a repository without .openlore/config.json is fingerprinted with.
-  const configuration = { includePatterns: [], excludePatterns: [], maxFiles: DEFAULT_MAX_FILES };
-  await writeFile(join(analysisDir, ARTIFACT_FINGERPRINT), JSON.stringify({
-    hash: await computeProjectFingerprint(dir, { configuration }),
+  const configuration = analysisConfigFingerprintInput(
+    undefined, [], [], DEFAULT_MAX_FILES, analysisGeneratedExcludes(dir, analysisDir),
+  );
+  await writeAnalysisFingerprint(dir, analysisDir, 1, await captureAnalysisFingerprint(dir), {
+    upstreamHash: await computeProjectFingerprint(dir, { configuration }),
     analysisConfigHash: fingerprintHashOfConfiguration(configuration),
-  }));
+  });
   const context = join(analysisDir, ARTIFACT_LLM_CONTEXT);
   await writeFile(context, JSON.stringify({ callGraph: { nodes: [], edges: [] } }));
   await utimes(context, AGED, AGED);

@@ -139,6 +139,11 @@ describe('jsonOutput — the machine-readable face', () => {
     expect((JSON.parse(jsonOutput({ file })) as { file: string }).file).toBe(file);
   });
 
+  it('keeps compact CLI output on one line and screens its values and keys', () => {
+    const report = jsonOutput({ 'pa\u202eth': 'src/файл\u200b.ts', detail: 'a\nb' }, 0);
+    expect(report).toBe(JSON.stringify({ path: 'src/файл.ts', detail: 'a\nb' }));
+  });
+
   it('emits two-space-indented JSON and no trailing newline', () => {
     expect(jsonOutput({ a: 1 })).toBe('{\n  "a": 1\n}');
   });

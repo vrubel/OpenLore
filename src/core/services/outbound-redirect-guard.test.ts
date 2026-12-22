@@ -25,6 +25,8 @@ const GUARDED_FILES = [
   'src/core/services/chat-agent.ts',
   'src/core/services/serve-client.ts',
   'src/core/analyzer/embedding-service.ts',
+  'src/core/analyzer/vector-store.ts',
+  'src/core/services/graph-worker.ts',
   'src/cli/commands/view.ts',
   'src/cli/commands/doctor.ts',
   'src/pi/extension.ts',

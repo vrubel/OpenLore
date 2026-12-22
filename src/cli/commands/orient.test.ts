@@ -322,23 +322,25 @@ describe('orient command', () => {
       expect(mockStartBuild).not.toHaveBeenCalled();
     });
 
-    it('starts a stale-region rebuild when analysis exists but the call graph is empty (schema reset)', async () => {
-      // Regression (change: self-heal-empty-graph-index): a version-upgrade schema reset
-      // empties the edge store. Before the fix, orient saw hasAnalysis=true and started NO
-      // build, so the one-shot install hooks degraded to search every turn and never
-      // self-healed — the async read-path repair dies on the CLI's process.exit(0). The
-      // empty graph must now kick a SYNCHRONOUS rebuild, exactly as an absent index does.
+    it.each([
+      { state: 'schema reset', stats: null, rebuild: true },
+      { state: 'lost rows', stats: { totalNodes: 2, totalEdges: 1 }, rebuild: true },
+      { state: 'completed zero-function analysis', stats: { totalNodes: 0, totalEdges: 0 }, rebuild: false },
+    ])('decides whether to rebuild a zero-node graph after $state', async ({ stats, rebuild }) => {
+      // A one-shot orient must start a necessary repair before it exits, but
+      // rebuilding a repository of constants would produce the same graph.
       mockExistsSync.mockReturnValue(true); // llm-context.json present → hasAnalysis(root)
       const existsSpy = vi.spyOn(EdgeStore, 'exists').mockReturnValue(true);
       const dbPathSpy = vi.spyOn(EdgeStore, 'dbPath').mockReturnValue('/fake/proj/.openlore/analysis/call-graph.db');
       const openSpy = vi.spyOn(EdgeStore, 'open').mockReturnValue(
-        { notReady: null, countNodes: () => 0, close: () => {} } as unknown as ReturnType<typeof EdgeStore.open>,
+        { notReady: null, countNodes: () => 0, getGraphMeta: (key: string) => key === 'stats' ? stats : null, close: () => {} } as unknown as ReturnType<typeof EdgeStore.open>,
       );
       mockStartBuild.mockReturnValue({ state: 'started' });
       mockHandleOrient.mockResolvedValue({ task: 'x', searchMode: 'bm25_fallback', relevantFunctions: [] });
       try {
         await orientCommand.parseAsync(['--json', '--task', 'x'], { from: 'user' });
-        expect(mockStartBuild).toHaveBeenCalledWith(resolve('/fake/proj'), 'stale-region');
+        if (rebuild) expect(mockStartBuild).toHaveBeenCalledWith(resolve('/fake/proj'), 'stale-region');
+        else expect(mockStartBuild).not.toHaveBeenCalled();
       } finally {
         existsSpy.mockRestore();
         dbPathSpy.mockRestore();

@@ -18,7 +18,7 @@ import { SNAPSHOT_GRAPH } from '../../constants.js';
 import { loadCallGraph, attachCallGraphFromStore } from './call-graph-loader.js';
 import { serializeCallGraph, CallGraphBuilder } from '../analyzer/call-graph.js';
 import { writeEdgesToSQLite } from '../analyzer/artifact-generator.js';
-import { readCachedContext, _resetContextCacheForTesting } from './mcp-handlers/utils.js';
+import { readCachedContext, waitForGraphRebuild, _resetContextCacheForTesting } from './mcp-handlers/utils.js';
 import { OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_LLM_CONTEXT } from '../../constants.js';
 import { logger } from '../../utils/logger.js';
 
@@ -343,6 +343,46 @@ describe('readCachedContext', () => {
     expect(onDisk.callGraph, 'the artifact must not carry the graph').toBeUndefined();
     expect(ctx!.callGraph, 'but the reader must still see it').toBeDefined();
     expect(ctx!.callGraph!.nodes.length).toBeGreaterThan(0);
+  });
+
+  it('serves a completed analysis of constants with zero functions without asking for a rebuild', async () => {
+    const dir = await analysisDirWith(false);
+    const graph = serializeCallGraph(await new CallGraphBuilder().build([
+      { path: 'src/calc.ts', content: 'export const version = 1;\n', language: 'TypeScript' },
+    ]));
+    expect(graph.nodes).toEqual([]);
+    await writeEdgesToSQLite(graph, EdgeStore.dbPath(dir), tmp);
+    const warn = vi.spyOn(logger, 'warning').mockImplementation(() => {});
+    expect(loadCallGraph(dir)?.nodes).toEqual([]);
+    expect((await readCachedContext(tmp))?.callGraph?.nodes).toEqual([]);
+    expect(await waitForGraphRebuild(tmp, 100)).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('does not treat an attached store after a reset as a completed rebuild', async () => {
+    const dir = await analysisDirWith(true);
+    const store = EdgeStore.openForAnalyze(EdgeStore.dbPath(dir));
+    try {
+      store.clearAll();
+    } finally {
+      store.close();
+    }
+    vi.spyOn(logger, 'warning').mockImplementation(() => {});
+    expect((await readCachedContext(tmp))?.edgeStore).toBeDefined();
+    expect(await waitForGraphRebuild(tmp, 50)).toBe(false);
+  });
+
+  it('withholds a store with no rows and no evidence that the graph was built empty', async () => {
+    const dir = await analysisDirWith(false);
+    const store = EdgeStore.openForAnalyze(EdgeStore.dbPath(dir));
+    try {
+      store.clearAll();
+      expect(store.materializeCallGraph()).toBeNull();
+      store.setGraphMeta('stats', { totalNodes: 2, totalEdges: 0, avgFanIn: 0, avgFanOut: 0 });
+      expect(store.materializeCallGraph()).toBeNull();
+    } finally {
+      store.close();
+    }
   });
 
   it('materializes the graph LAZILY — a tool that never reads it pays nothing', async () => {

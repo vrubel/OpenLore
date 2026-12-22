@@ -82,7 +82,8 @@ describe('analyze --ai-configs and the full-digest import', () => {
   it('prints one agent-setup line and no tool table (full run)', async () => {
     await analyzeAiConfigs(['--force']);
     const tips = printed.split('\n').filter(line => line.includes('Agent setup'));
-    expect(tips).toEqual(['  Agent setup: run `openlore install`. A task that needs the full repository digest can read .openlore/analysis/CODEBASE.md.']);
+    const digest = join('.openlore', 'analysis', 'CODEBASE.md');
+    expect(tips).toEqual(['  Agent setup: run `openlore install`. A task that needs the full repository digest can read ' + digest + '.']);
     expect(printed).not.toContain('| Situation');
     for (const tool of ['search_code', 'get_subgraph', 'suggest_insertion_points', 'check_spec_drift', 'search_specs']) {
       expect(printed).not.toContain(tool);

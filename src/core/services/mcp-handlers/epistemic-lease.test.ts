@@ -1512,14 +1512,18 @@ describe('updateTracker — HEAD moved with extracted structure unchanged', () =
       inner('init', '-q'); inner('add', '-A'); inner('commit', '-q', '-m', 'one');
       git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', innerRepo, 'inner');
       commit('add submodule');
-      git('config', 'diff.ignoreSubmodules', 'all');
       const { runAnalysis } = await import('../../../cli/commands/analyze.js');
       await runAnalysis(repo, join(repo, '.openlore', 'analysis'), { maxFiles: 50, include: [], exclude: [], reExtract: true });
       const t = createTracker(repo);
       await writeFile(join(innerRepo, 'lib.ts'), 'export function lib(n: number): number { return n; }\n');
       inner('commit', '-q', '-am', 'two');
-      realSpawnSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'update', '-q', '--remote', 'inner'], { cwd: repo });
+      git('-c', 'protocol.file.allow=always', 'submodule', 'update', '-q', '--remote', 'inner');
       commit('bump');
+      expect(git('rev-parse', 'HEAD:inner')).toBe(inner('rev-parse', 'HEAD'));
+      // Apply the user's diff setting to the tracker read. Older Git versions
+      // also honor it while staging, which can prevent the fixture bump itself.
+      git('config', 'diff.ignoreSubmodules', 'all');
+      expect(git('diff', '--name-only', 'HEAD^', 'HEAD')).toBe('');
       tick(t);
       expect(t.repoMovedSinceOrient).toBe(true);
       expect(t.repoMovedStructureUnchanged).toBe(false);

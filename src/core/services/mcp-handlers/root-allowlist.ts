@@ -46,6 +46,7 @@
  *     the allowlist, so it is never confined by it. Only `openlore mcp` configures.
  */
 
+import { sanitizeForTerminal } from '../../../utils/misc.js';
 import { readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
@@ -391,8 +392,8 @@ export function assertPathAllowed(fsPath: string, mode: RootAccessMode = 'read')
     // enumerable. The errno is an OPERATOR fact: it goes to stderr, and the agent
     // gets the same sentence it would get for any other path outside the roots.
     process.stderr.write(
-      `openlore MCP: не удалось канонизировать "${resolve(fsPath)}" ` +
-      `(${err instanceof Error ? err.message : String(err)}) — отказ по периметру (fail closed)\n`
+      `openlore MCP: не удалось канонизировать "${sanitizeForTerminal(resolve(fsPath))}" ` +
+      `(${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}) — отказ по периметру (fail closed)\n`
     );
     throw new Error(denialMessage(resolve(fsPath), 'read', state, false), { cause: err });
   }

@@ -1380,7 +1380,7 @@ Checks performed:
       const { configureRootAllowlist, serverRoots } = await import('../../core/services/mcp-handlers/root-allowlist.js');
       configureRootAllowlist(serverRoots(rootPath));
       const { inspectSearchIndexes } = await import('../../core/analyzer/index-capabilities.js');
-      console.log(JSON.stringify(await inspectSearchIndexes(rootPath, options.pinnedIndex)));
+      console.log(jsonOutput(await inspectSearchIndexes(rootPath, options.pinnedIndex), 0));
       return;
     }
     if (options.pinnedIndex) throw new Error('--pinned-index requires --index-only');

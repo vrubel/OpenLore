@@ -453,8 +453,21 @@ posix('spawnAgent, on a script that stands in for the client', () => {
     expect(out.stdout).toContain('"subtype":"init"');
     expect(Date.now() - started).toBeLessThan(15_000);
     const pid = Number(readFileSync(pidFile, 'utf8'));
-    await new Promise(resolve => setTimeout(resolve, 300));
-    expect(() => process.kill(pid, 0), 'the process the session started must be gone').toThrow();
+    // In a container, PID 1 may leave a killed grandchild waiting to be reaped.
+    // kill(pid, 0) still succeeds for a zombie even though it cannot execute.
+    await expect.poll(() => {
+      try {
+        process.kill(pid, 0);
+        if (process.platform !== 'linux') return false;
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        return stat[stat.lastIndexOf(')') + 2] === 'Z';
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ESRCH') return true;
+        if (code === 'ENOENT') return false; // Recheck the PID on the next poll.
+        throw error;
+      }
+    }, { timeout: 3000, message: 'the process the session started must have exited' }).toBe(true);
   });
 
   // The stand-in writes until it is killed, and waits for `drain` when the pipe is full. A loop that

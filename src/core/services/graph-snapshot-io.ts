@@ -5,12 +5,14 @@ import { bindGraphKey, legacyGraphKey, savedGraphKey } from './graph-identity.js
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
+import { childEnvWithoutScopedTlsRelaxation, isInsecureTlsAllowed } from './tls-scope.js';
 import type { Query } from './graph-postgres.js';
 
 function connect(url: string, token?: string) {
   const { port1, port2 } = new MessageChannel();
   const entry = import.meta.url.endsWith('.ts') ? '../../../dist/core/services/graph-worker.js' : './graph-worker.js';
   const worker = new Worker(fileURLToPath(new URL(entry, import.meta.url)), {
+    env: childEnvWithoutScopedTlsRelaxation(),
     workerData: { port: port2, url, token }, transferList: [port2], execArgv: [],
   });
   worker.on('error', () => { if (connection?.worker === worker) connection = undefined; });
@@ -39,7 +41,7 @@ function request<T>(query: Query): T {
   }
   const ready = new Int32Array(new SharedArrayBuffer(4));
   const { port, worker } = connection;
-  port.postMessage({ request: query, ready });
+  port.postMessage({ request: query, ready, relaxTls: isInsecureTlsAllowed() });
   if (Atomics.wait(ready, 0, 0, 60000) === 'timed-out') {
     connection = undefined;
     port.close();

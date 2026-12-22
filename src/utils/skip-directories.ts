@@ -302,6 +302,15 @@ export const TEST_SCAN_SKIP_DIRECTORIES: ReadonlySet<string> = composeSkipDirect
   ['dist', 'build'],
 );
 
+// Keep the fallback fingerprint stable across platforms, including Dart caches.
+export const FINGERPRINT_SKIP_DIRECTORIES: ReadonlySet<string> = composeSkipDirectories(
+  ['.git', 'node_modules'],
+  TOOL_DIRECTORIES,
+  CACHE_DIRECTORIES,
+  VIRTUALENV_DIRECTORIES,
+  ['dist', 'build', 'target', '.next', '.cache', '.dart_tool', '.pub-cache'],
+);
+
 /** Directory names the mtime staleness fallback does not walk (`cli/preflight/diff.ts`). */
 export const PREFLIGHT_SKIP_DIRECTORIES: ReadonlySet<string> = composeSkipDirectories(
   ['node_modules'],

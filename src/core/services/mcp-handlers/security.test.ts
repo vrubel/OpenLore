@@ -126,7 +126,7 @@ describe('Subprocess Argument Safety (mcp-security)', () => {
   it('no unregistered source in the server surface hands a spawn a shell', () => {
     const offenders: string[] = [];
     for (const file of ALL_SOURCES) {
-      const rel = file.replace(SRC, 'src');
+      const rel = file.replace(SRC, 'src').split(sep).join('/');
       if (SHELL_EXCEPTIONS.has(rel)) continue;
       if (SHELL_OPTION.test(codeOnly(readFileSync(file, 'utf-8')))) offenders.push(rel);
     }

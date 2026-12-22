@@ -28,6 +28,16 @@ import {
   type StaleRegionSymbol,
 } from '../analyzer/incremental-closure.js';
 
+/** A completed analysis can contain no functions. A fresh or reset store has no build stats. */
+export function recordedEmptyGraph(stats: SerializedCallGraph['stats'] | null | undefined): boolean {
+  return stats?.totalNodes === 0 && stats.totalEdges === 0;
+}
+
+/** Probe readiness without loading all the nodes of a populated graph. */
+export function hasBuiltCallGraph(store: EdgeStore): boolean {
+  return !store.notReady && (store.countNodes() > 0 || recordedEmptyGraph(store.getGraphMeta('stats')));
+}
+
 /**
  * Why a just-opened graph store cannot be trusted to answer a read (change:
  * harden-index-store-lifecycle):
@@ -2073,13 +2083,13 @@ class SqliteEdgeStore {
    * Rebuild the whole `SerializedCallGraph` from the store — the object that used
    * to be persisted inside llm-context.json (86–91% of that artifact).
    *
-   * Returns null for an EMPTY store, so callers can tell "no graph built yet"
-   * from "graph present" and say so out loud instead of serving an empty graph
-   * that reads identically to "no analysis".
+   * Zero rows are a valid result only when the persisted statistics agree.
+   * A fresh, reset or truncated store still returns null.
    */
   materializeCallGraph(): SerializedCallGraph | null {
     const nodes = this.getAllNodes();
-    if (nodes.length === 0) return null;
+    const stats = this.getGraphMeta<SerializedCallGraph['stats']>('stats');
+    if (nodes.length === 0 && !recordedEmptyGraph(stats)) return null;
     const hubRows = this.db.prepare('SELECT id FROM nodes WHERE hub_ord IS NOT NULL ORDER BY hub_ord').all() as unknown as Array<{ id: string }>;
     const entryRows = this.db.prepare('SELECT id FROM nodes WHERE entry_ord IS NOT NULL ORDER BY entry_ord').all() as unknown as Array<{ id: string }>;
     const byId = new Map(nodes.map(n => [n.id, n]));
@@ -2093,8 +2103,7 @@ class SqliteEdgeStore {
       hubFunctions: pick(hubRows),
       entryPoints: pick(entryRows),
       layerViolations: this.getGraphMeta<SerializedCallGraph['layerViolations']>('layerViolations') ?? [],
-      stats: this.getGraphMeta<SerializedCallGraph['stats']>('stats')
-        ?? { totalNodes: 0, totalEdges: 0, avgFanIn: 0, avgFanOut: 0 },
+      stats: stats ?? { totalNodes: 0, totalEdges: 0, avgFanIn: 0, avgFanOut: 0 },
     };
   }
 

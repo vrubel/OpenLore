@@ -34,6 +34,7 @@
  * new one cannot be added quietly.
  */
 
+import { sanitizeForTerminal as safe } from '../../utils/misc.js';
 import { lstatSync } from 'node:fs';
 import { confinedMkdirSync } from '../../utils/path-confinement.js';
 import { dirname, join } from 'node:path';
@@ -219,7 +220,7 @@ export function writeTarget(absDir: string, ...segments: string[]): string {
     let resolved = target;
     try { resolved = canonicalPath(target); } catch { /* unresolvable — show the lexical form */ }
     process.stderr.write(
-      `openlore MCP: отказ периметра на записи — "${target}" → "${resolved}" (каталог "${absDir}")\n`
+      `openlore MCP: отказ периметра на записи — "${safe(target)}" → "${safe(resolved)}" (каталог "${safe(absDir)}")\n`
     );
     throw err;
   }
@@ -241,7 +242,7 @@ export function tryWriteTarget(absDir: string, ...segments: string[]): string | 
   // in silence. Once per target, so a hot loop cannot turn the log into noise.
   if (!_degradedOnce.has(p)) {
     _degradedOnce.add(p);
-    process.stderr.write(`openlore MCP: запись пропущена (вне корней записи) — "${p}"\n`);
+    process.stderr.write(`openlore MCP: запись пропущена (вне корней записи) — "${safe(p)}"\n`);
   }
   return null;
 }

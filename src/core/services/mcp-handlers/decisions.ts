@@ -9,6 +9,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { sanitizeForTerminal } from '../../../utils/misc.js';
 import { killProcessTreeSync } from '../../../utils/process-tree.js';
 import { OWNED_CONSOLIDATION_ENV } from '../../../constants.js';
 import { childEnvWithoutScopedTlsRelaxation } from '../tls-scope.js';
@@ -85,8 +86,8 @@ export function stopBackgroundConsolidations(): void {
       // The consolidation itself got SIGKILL all the same; descendants the walk had not
       // reached yet may be left.
       process.stderr.write(
-        `[openlore] background decision consolidation ${child.pid}: reading its process tree failed ` +
-        `(${err instanceof Error ? err.message : String(err)}); its descendants may be left running\n`,
+        `[openlore] background decision consolidation ${sanitizeForTerminal(String(child.pid))}: reading its process tree failed ` +
+        `(${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}); its descendants may be left running\n`,
       );
     }
   }

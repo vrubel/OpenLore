@@ -259,6 +259,7 @@ describe('EmbeddingService', () => {
       await svc.embed(['a']);
       const init = (fetch as ReturnType<typeof vi.fn>).mock.calls[0][1] as RequestInit;
       expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer tok-x');
+      expect(init.redirect).toBe('error');
     });
 
     it('strips trailing slash from embedderUrl', async () => {

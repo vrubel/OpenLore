@@ -27,9 +27,10 @@
  */
 
 import { Command } from 'commander';
-import { execFile } from 'node:child_process';
+import { execFileGit } from '../../utils/git-exec.js';
 import { join, relative, sep } from 'node:path';
-import { promisify } from 'node:util';
+import { sanitizeForTerminal } from '../../utils/misc.js';
+import { jsonOutput } from '../output.js';
 import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration } from '../../utils/command-helpers.js';
 import {
@@ -57,8 +58,6 @@ import {
   analysisBase, PENDING_FILE, readState, rememberTextSkips, REINDEX_STATE_FILE, writeState,
 } from '../../core/drift/reindex-state.js';
 import type { ChangedFile } from '../../types/index.js';
-
-const execFileAsync = promisify(execFile);
 
 function isIndexable(p: string): boolean {
   return !isIgnoredRelPath(p) && !isSkippableFile(p) && !classifyFile(p).isTest &&
@@ -95,7 +94,7 @@ export function splitDelta(files: ChangedFile[], rootPath: string): { changed: s
 /** Resolve the current HEAD commit SHA (marker for the NEXT reindex). */
 async function currentHead(rootPath: string): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: rootPath });
+    const { stdout } = await execFileGit('git', ['rev-parse', 'HEAD'], { cwd: rootPath });
     return stdout.trim() || null;
   } catch {
     return null; // e.g. a repo with no commits yet — marker stays unset, next run re-diffs
@@ -107,7 +106,7 @@ async function resolveCommit(rootPath: string, ref: string): Promise<string | nu
   // --end-of-options, which Git learned only in 2.30.
   if (!ref || ref.startsWith('-')) return null;
   try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', ref + '^{commit}'], { cwd: rootPath });
+    const { stdout } = await execFileGit('git', ['rev-parse', '--verify', '--quiet', ref + '^{commit}'], { cwd: rootPath });
     return stdout.trim() || null;
   } catch {
     return null;
@@ -174,7 +173,7 @@ export const reindexCommand = new Command('reindex')
       // The text says what this run did to the vector index: deletions may have been
       // published before a change was refused.
       const failVectorIndex = (cause: string, published: boolean, report: Record<string, unknown>): void => {
-        if (jsonOnly) process.stdout.write(JSON.stringify({ ...report, vectorIndex: 'rebuild-required', vectorIndexPublished: published }) + '\n');
+        if (jsonOnly) process.stdout.write(jsonOutput({ ...report, vectorIndex: 'rebuild-required', vectorIndexPublished: published }, 0) + '\n');
         const outcome = published
           ? 'This run published an update of it, but cannot keep it current.'
           : 'This run did not change it.';
@@ -296,7 +295,7 @@ export const reindexCommand = new Command('reindex')
           return;
         }
         if (jsonOnly) {
-          process.stdout.write(JSON.stringify({ base, changed: 0, deleted: 0, upToDate: unreachable.length === 0, ...unread }) + '\n');
+          process.stdout.write(jsonOutput({ base, changed: 0, deleted: 0, upToDate: unreachable.length === 0, ...unread }, 0) + '\n');
         } else if (!unreachable.length) {
           logger.success(`Index is up to date — no indexed files changed since ${base.slice(0, 12)}.`);
         }
@@ -330,7 +329,7 @@ export const reindexCommand = new Command('reindex')
       // Files left without text lines because they could not be read. The next
       // reindex reads them again; a full analysis also clears the list.
       const skipped = [...new Set([...watcher.skippedTextPaths, ...unreachable])].sort();
-      if (notice && jsonOnly) process.stderr.write(`[warn] ${notice}\n`);
+      if (notice && jsonOnly) process.stderr.write(`[warn] ${sanitizeForTerminal(notice)}\n`);
       else if (notice) logger.warning(notice);
 
       // The semantic index refused part of the delta (or was blocked up front):
@@ -353,7 +352,7 @@ export const reindexCommand = new Command('reindex')
       await rememberTextSkips(outputPath, skipped);
 
       if (jsonOnly) {
-        process.stdout.write(JSON.stringify({
+        process.stdout.write(jsonOutput({
           base,
           changed: applied.changed,
           deleted: applied.deleted,
@@ -361,7 +360,7 @@ export const reindexCommand = new Command('reindex')
           durationMs,
           ...(rebuilt.length ? { rebuilt, warning: notice } : {}),
           ...(skipped.length ? { skipped } : {}),
-        }) + '\n');
+        }, 0) + '\n');
       } else {
         logger.success(`Re-indexed ${applied.changed} changed + ${applied.deleted} deleted file(s) in ${formatDuration(durationMs)}.`);
         logger.info('Note', 'Graph/signatures/vector are fresh. Repo-level summaries (architecture, domains) refresh on the next full "openlore analyze --force".');

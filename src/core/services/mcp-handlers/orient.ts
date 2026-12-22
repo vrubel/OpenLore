@@ -396,12 +396,23 @@ export async function handleOrient(
   const hasCodeIndex = VectorIndex.exists(outputDir);
   const hasSpecIndex = SpecVectorIndex.exists(outputDir);
 
-  if (!hasCodeIndex && !hasSpecIndex && !(await readCachedContext(absDir))) {
-    return {
-      indexes: { functions: missingSearchIndex() },
-      ...notReadyResult('No analysis found. Run "openlore analyze" first.', 'index-absent'),
-      hint: 'Plain "openlore analyze" builds a keyword (BM25) index that orient can use.',
-    };
+  if (!hasCodeIndex && !hasSpecIndex) {
+    const context = await readCachedContext(absDir);
+    // A completed structural index can still answer. A first-run survey cannot
+    // orient a task yet, and the dispatcher needs to attach its progress receipt.
+    if (context?.partial) {
+      return {
+        indexes: { functions: missingSearchIndex() },
+        ...notReadyResult('The first analysis is still running.', 'index-publish-in-progress', 'retry shortly'),
+      };
+    }
+    if (!context) {
+      return {
+        indexes: { functions: missingSearchIndex() },
+        ...notReadyResult('No analysis found. Run "openlore analyze" first.', 'index-absent'),
+        hint: 'Plain "openlore analyze" builds a keyword (BM25) index that orient can use.',
+      };
+    }
   }
 
   const [analysisProvenance, specProvenance] = await Promise.all([

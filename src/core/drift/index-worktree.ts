@@ -1,3 +1,4 @@
+import { gitPathArgs } from '../../utils/git-args.js';
 import { execFileGit } from '../../utils/git-exec.js';
 import { lstat } from 'node:fs/promises';
 import { join, parse, sep } from 'node:path';
@@ -17,7 +18,7 @@ export async function gitIgnoredDirectory(root: string, dir: string): Promise<bo
 }
 
 export async function trackedPaths(root: string): Promise<Set<string>> {
-  return new Set(await names(root, ['ls-files', '--cached', '-z']));
+  return new Set(await names(root, gitPathArgs('ls-files', '--cached', '-z')));
 }
 
 export async function dirtyPaths(root: string): Promise<string[]> {
@@ -87,7 +88,7 @@ const REVISION = /^(?:[0-9a-f]{40}|[0-9a-f]{64}|HEAD)$/;
 export async function committedPaths(root: string, base: string, head: string | null): Promise<string[]> {
   if (!head || base === head) return [];
   if (!REVISION.test(base) || !REVISION.test(head)) throw new Error(`Unexpected revision for the index delta: ${base}..${head}`);
-  return names(root, ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, head, '--']);
+  return names(root, gitPathArgs('diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, head, '--'));
 }
 
 export async function indexWorktreeDelta(
@@ -101,7 +102,7 @@ export async function indexWorktreeDelta(
   // A marker can also mention a now-ignored file. Only allow current Git entries
   // and explicitly visible local files to supply content.
   const visible = previous.length
-    ? new Set([...(await names(root, ['ls-files', '--cached', '-z'])), ...dirty])
+    ? new Set([...(await trackedPaths(root)), ...dirty])
     : undefined;
   // A formerly dirty file may have been restored or an untracked file removed.
   // Such paths disappear from git status but are still present in the index.

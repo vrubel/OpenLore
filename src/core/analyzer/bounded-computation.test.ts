@@ -355,7 +355,7 @@ describe('Bounded Computation — repository-wide scans stay bounded (issue #302
     expect(analyze, 'text-line indexing must STREAM files, not collect them all first')
       .toMatch(/async function\* streamFiles\(\)/);
     expect(analyze, 'text-line indexing must hand the index a stream, not an array')
-      .toMatch(/TextLineIndex\.build\(outputPath, streamFiles\(\)\)/);
+      .toMatch(/TextLineIndex\.build\(\s*outputPath,\s*streamFiles\(\)\s*[,)]/);
   });
 
   it('the text-line index writes in batches instead of materializing every line first', () => {

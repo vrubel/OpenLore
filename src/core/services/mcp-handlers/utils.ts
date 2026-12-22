@@ -9,7 +9,7 @@ import { readFile, readdir, lstat, open, realpath, stat, type FileHandle } from 
 import { extname, join } from 'node:path';
 import type { LLMContext } from '../../analyzer/artifact-generator.js';
 import { MAX_STRING_LENGTH } from '../../analyzer/artifact-json.js';
-import { EdgeStore } from '../edge-store.js';
+import { EdgeStore, hasBuiltCallGraph } from '../edge-store.js';
 import { carrySearchDelta, writeAtomically } from '../../drift/reindex-state.js';
 import { dirtyPaths, gitIgnoredDirectory } from '../../drift/index-worktree.js';
 import { analysisInputs } from '../../drift/analysis-inputs.js';
@@ -28,6 +28,7 @@ import type { SerializedCallGraph } from '../../analyzer/call-graph.js';
 import { OPENSPEC_DIR, ARTIFACT_SOURCE_STAMPS, ARTIFACT_MAPPING, ANALYSIS_AGE_WARNING_HOURS, ANALYSIS_STALE_THRESHOLD_MS, ARTIFACT_CALL_GRAPH_DB, ARTIFACT_FINGERPRINT, ARTIFACT_INDEX_ATTESTATION, ARTIFACT_LLM_CONTEXT, ARTIFACT_SKIPPED_SOURCE, FINGERPRINT_BUDGET_OFFENDER_MIN_SHARE, FINGERPRINT_BUDGET_TOP_OFFENDERS, MAX_QUERY_LENGTH, OPENLORE_ANALYSIS_SUBDIR, STALE_REGION_REPAIR_THRESHOLD } from '../../../constants.js';
 import { canRepairInBackground, repairInBackground, type RepairReason } from '../cold-start-bootstrap.js';
 import { assertRepoStateDirsConfined, isConfinedPath } from '../../../utils/path-confinement.js';
+import { FINGERPRINT_SKIP_DIRECTORIES } from '../../../utils/skip-directories.js';
 import { sanitizeForTerminal } from '../../../utils/misc.js';
 import { readPartialArtifact, readPartialIndexStamp } from '../../runtime/partial-index.js';
 import { notePartialIndexServed } from './partial-request.js';
@@ -143,7 +144,7 @@ async function computeIndexIntegrity(es: EdgeStore, analysisDir: string): Promis
  * to hold (same arrays, same order — the store keeps the serialized positions).
  *
  * Two things this deliberately does NOT do:
- *   • it does not fabricate an empty graph. An empty/absent store yields
+ *   • it does not fabricate an empty graph. An unbuilt or absent store yields
  *     `undefined`, which every graph tool already reports as "re-run analyze";
  *   • it does not override a graph that IS present in the JSON. An analysis taken
  *     by an older version still carries one inline, and keeps working unchanged.
@@ -1057,7 +1058,7 @@ export async function readCachedContext(directory: string, timeout?: number): Pr
           } else {
             ctx.edgeStore = es;
             attachCallGraph(ctx, es);
-            if (hasAnalysis && jsonProdNodes === 0 && es.countNodes() === 0) {
+            if (hasAnalysis && jsonProdNodes === 0 && !hasBuiltCallGraph(es)) {
               schemaFault = true;
               logger.warning(
                 `The analysis in ${analysisDir} has no call graph: ${EdgeStore.dbPath(analysisDir)} is empty, ` +
@@ -1136,7 +1137,7 @@ export async function readCachedContext(directory: string, timeout?: number): Pr
  *
  * When a schema version change is detected, EdgeStore resets itself and
  * McpWatcher spawns a background `openlore analyze --reanalyze`. This helper
- * polls until the rebuild completes (edgeStore is populated) or timeout.
+ * polls until the store records a completed graph or the timeout expires.
  *
  * Used by graph tools (analyze_impact, trace_execution_path) to auto-heal
  * after version upgrades instead of failing immediately.
@@ -1152,13 +1153,9 @@ export async function waitForGraphRebuild(
 
   while (Date.now() < deadline) {
     const ctx = await readCachedContext(directory);
-    // POPULATED, not merely attached. The old test — "is there an edgeStore?" —
-    // relied on readCachedContext withholding an empty store, which it could only
-    // decide by comparing against the graph inside llm-context.json. That copy is
-    // gone (PDLC-156), so an empty post-reset store now attaches like any other
-    // and a bare presence check would report "rebuild finished" the instant the
-    // reset wiped it — exactly the silent empty graph this helper exists to avoid.
-    if (ctx?.edgeStore && ctx.edgeStore.countNodes() > 0) {
+    // A schema reset leaves the handle attached. An actual zero-function
+    // analysis also records its completed graph statistics.
+    if (ctx?.edgeStore && hasBuiltCallGraph(ctx.edgeStore)) {
       logger.debug(`[waitForGraphRebuild] Graph rebuild completed after ${Date.now() - (deadline - timeoutMs)}ms`);
       return true;
     }
@@ -1182,12 +1179,6 @@ export async function waitForGraphRebuild(
 
 const DEFAULT_FINGERPRINT_MAX_FILES = 100_000;
 export const DEFAULT_FINGERPRINT_MAX_BYTES = 1024 * 1024 * 1024;
-
-const FINGERPRINT_SKIP_DIRS = new Set([
-  '.git', 'node_modules', 'dist', 'build', '.next', '.openlore',
-  'coverage', '.cache', '__pycache__', '.venv', 'venv', 'target',
-  '.dart_tool', '.pub-cache',
-]);
 
 const FINGERPRINT_SOURCE_EXTS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
@@ -1218,7 +1209,7 @@ async function walkForFingerprint(root: string, dir: string, out: string[]): Pro
       // fixtures, …). These churn independently of the user's source — including
       // them makes the content-hash flap, so isCacheFresh would force needless
       // re-analysis whenever the live-data fixture cache is refreshed.
-      if (!FINGERPRINT_SKIP_DIRS.has(entry.name) && !entry.name.startsWith('.openlore')) {
+      if (!FINGERPRINT_SKIP_DIRECTORIES.has(entry.name) && !entry.name.startsWith('.openlore')) {
         await walkForFingerprint(root, path, out);
       }
     } else if (entry.isFile() && fingerprintSource(entry.name)) {

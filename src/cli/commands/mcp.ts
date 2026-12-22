@@ -2875,7 +2875,7 @@ function applyRootAllowlist(options: McpServerOptions): void {
     const w = st.writeRoots.length > 0
       ? `запись [${st.writeRoots.join(', ')}]`
       : 'запись НИКУДА (сервер только на чтение)';
-    process.stderr.write(`openlore MCP: периметр — чтение [${st.readRoots.join(', ')}], ${w}\n`);
+    process.stderr.write(`openlore MCP: периметр — чтение [${sanitizeForTerminal(st.readRoots.join(', '))}], ${sanitizeForTerminal(w)}\n`);
   }
 }
 
@@ -3301,8 +3301,8 @@ function buildOpenloreServer(options: McpServerOptions, sdk: McpSdk, transport: 
         // (read-only сервер), а самый частый — обычный `openlore mcp` без телеметрии —
         // оставался немым. Побеги должны быть видны в конфигурации по умолчанию.
         process.stderr.write(
-          `openlore MCP: отказ периметра — инструмент "${name}" (${toolAccessMode(name)}) ` +
-          `на "${directory}", агент "${agentName}"\n`
+          `openlore MCP: отказ периметра — инструмент "${sanitizeForTerminal(name)}" (${sanitizeForTerminal(toolAccessMode(name))}) ` +
+          `на "${sanitizeForTerminal(directory)}", агент "${sanitizeForTerminal(agentName)}"\n`
         );
         // Плюс машинный след в телеметрию СВОЕГО периметра (не по запрошенному пути),
         // когда она включена и есть куда писать.
@@ -3461,7 +3461,7 @@ function buildOpenloreServer(options: McpServerOptions, sdk: McpSdk, transport: 
         if (panicPolicy !== 'off' && !panicWritable && !_panicSkipNoted.has(trackerDir)) {
           _panicSkipNoted.add(trackerDir);
           process.stderr.write(
-            `openlore MCP: panic-response is enabled by the config in ${directory}, but that repository is ` +
+            `openlore MCP: panic-response is enabled by the config in ${sanitizeForTerminal(directory)}, but that repository is ` +
             `outside this server's write perimeter — panic state is NOT tracked there.\n`
           );
         }
@@ -3581,7 +3581,7 @@ function buildOpenloreServer(options: McpServerOptions, sdk: McpSdk, transport: 
       if (isPerimeterRefusal(result)) {
         const msg = (result as { error?: string }).error ?? String(result);
         process.stderr.write(
-          `openlore MCP: отказ периметра (глубокий) — инструмент "${name}" на "${directory}", агент "${agentName}"\n`
+          `openlore MCP: отказ периметра (глубокий) — инструмент "${sanitizeForTerminal(name)}" на "${sanitizeForTerminal(directory)}", агент "${sanitizeForTerminal(agentName)}"\n`
         );
         return { content: [{ type: 'text', text: msg }], isError: true };
       }
@@ -3950,7 +3950,7 @@ export async function startHttpMcpServer(options: McpServerOptions = {}): Promis
       }
     } catch (err) {
       if (!res.headersSent) sendJson(res, 500, null, -32603, 'internal error');
-      process.stderr.write(`[openlore mcp http] request error: ${String((err as Error)?.message ?? err)}\n`);
+      process.stderr.write(`[openlore mcp http] request error: ${sanitizeForTerminal(String((err as Error)?.message ?? err))}\n`);
     }
   });
 
@@ -3961,7 +3961,8 @@ export async function startHttpMcpServer(options: McpServerOptions = {}): Promis
   });
   const addr = httpServer.address();
   const boundPort = typeof addr === 'object' && addr ? addr.port : port;
-  process.stderr.write(`openlore MCP (Streamable HTTP) слушает http://${host}:${boundPort}${mcpPath}${token ? ' (Bearer-auth)' : ''}\n`);
+  const endpoint = `http://${host}:${boundPort}${mcpPath}${token ? ' (Bearer-auth)' : ''}`;
+  process.stderr.write(`openlore MCP (Streamable HTTP) слушает ${sanitizeForTerminal(endpoint)}\n`);
   const lifecycle = createShutdownCoordinator({ exit: () => {} });
   lifecycle.register(stopChildProcessBuilds);
   try {

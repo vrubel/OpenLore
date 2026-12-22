@@ -219,7 +219,8 @@ describe('openlore mcp: состояние поискового индекса �
 
     expect(responses.generate_change_proposal).toEqual({
       slug: 'add-payment-retry',
-      proposalPath: join('openspec', 'changes', 'add-payment-retry', 'proposal.md'),
+      // MCP repository-relative paths use forward slashes on every host.
+      proposalPath: 'openspec/changes/add-payment-retry/proposal.md',
       domainsAffected: [], functionsFound: 0, requirementsTouched: 0, maxRiskScore: null, riskLevel: 'unknown',
       nextStep: 'Review and complete openspec/changes/add-payment-retry/proposal.md, then run: openspec specs add-payment-retry',
       orientErrors: [MISSING], specSearchErrors: [MISSING],

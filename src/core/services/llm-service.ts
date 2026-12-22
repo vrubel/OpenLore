@@ -332,6 +332,7 @@ export class GigaCodeProvider implements LLMProvider {
     try {
       raw = withIsolatedCliCwd((cwd) => execFileSync(gigacodeBin, [], {
         cwd,
+        windowsHide: true,
         input: fullPrompt,
         stdio: 'pipe',
         encoding: 'utf8',
@@ -411,6 +412,7 @@ export class QwenProvider implements LLMProvider {
     try {
       raw = withIsolatedCliCwd((cwd) => execFileSync(qwenBin, ['--output-format', 'text'], {
         cwd,
+        windowsHide: true,
         input: fullPrompt,
         stdio: 'pipe',
         encoding: 'utf8',

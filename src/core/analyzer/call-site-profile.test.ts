@@ -6,7 +6,7 @@
  * written by hand beside each fixture.
  */
 
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { API_TS, callProfileFixture, removeCallProfileFixtures, tsCaller, type CallProfileFixture as Fixture } from './fixtures/call-profile-fixture.js';
@@ -473,8 +473,17 @@ describe('call-site profile: a file written to make the walk slow', () => {
 
   it('the time limit stops the walk of a file, and its sites are counted as not read', async () => {
     const fx = await fixture({ 'src/api.ts': API_TS, 'src/use.ts': many(2_000) });
-    const r = await session(fx, { limits: { maxMs: 0.001 } }).profile({ id: fx.id('src/api.ts', 'fetchUser'), name: 'fetchUser' }, { readBelowFloor: true });
-    expect(r.shapes).toEqual([]);
-    expect(r.excluded['file-unread']).toBe(12);
+    // Let the read start, then expire the budget during the walk. A real
+    // sub-millisecond deadline can fit inside one tick of the Windows clock.
+    const target = { id: fx.id('src/api.ts', 'fetchUser'), name: 'fetchUser' };
+    const request = session(fx, { limits: { maxMs: 5 } });
+    const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(10);
+    try {
+      const r = await request.profile(target, { readBelowFloor: true });
+      expect(r.shapes).toEqual([]);
+      expect(r.excluded['file-unread']).toBe(12);
+    } finally {
+      clock.mockRestore();
+    }
   }, 120_000);
 });

@@ -9,13 +9,13 @@
  */
 
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
-import { confinedAtomicWriteFileSync } from '../../utils/path-confinement.js';
+import { confinedAtomicWriteFileSync, safeJoin } from '../../utils/path-confinement.js';
 import { isAbsolute, resolve, basename } from 'node:path';
 import {
   ARTIFACT_FINGERPRINT,
   OPENLORE_ANALYSIS_SUBDIR,
 } from '../../constants.js';
-import { isRootAllowed } from '../services/mcp-handlers/root-allowlist.js';
+import { isRootAllowlistConfigured, isRootAllowed } from '../services/mcp-handlers/root-allowlist.js';
 import { openloreReadTarget, openloreWriteTarget } from '../services/write-target.js';
 import {
   FEDERATION_MANIFEST_FILENAME,
@@ -89,6 +89,9 @@ export function loadRegistry(homeDir: string): FederationRegistry {
   // Confined: a committed symlink at the manifest or at `.openlore` must not make the registry
   // read a file outside the repository (throws `Path escape blocked`, reported as unreadable).
   const manifest = federationManifestPath(homeDir);
+  // A configured MCP server has already checked its explicit roots, which can
+  // include shared state. Without that perimeter the repository is the boundary.
+  if (!isRootAllowlistConfigured()) safeJoin(resolve(homeDir), manifest);
   if (!existsSync(manifest)) {
     return { schemaVersion: FEDERATION_SCHEMA_VERSION, repos: [] };
   }

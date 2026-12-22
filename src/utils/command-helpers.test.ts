@@ -10,7 +10,7 @@
 
 import { describe, it, expect, beforeEach } from 'vitest';
 import { mkdtemp, writeFile } from 'node:fs/promises';
-import { join, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { resolveLLMProvider, formatDuration, formatAge, parseList, resolvePathArg, displayPathArg } from './command-helpers.js';
 
@@ -19,7 +19,7 @@ import { resolveLLMProvider, formatDuration, formatAge, parseList, resolvePathAr
 // ============================================================================
 
 describe('resolvePathArg', () => {
-  const root = join(sep, 'repo');
+  const root = resolve(sep, 'repo');
 
   it('counts a relative path from the repository root', () => {
     expect(resolvePathArg(root, '.openlore/analysis/')).toBe(join(root, '.openlore', 'analysis'));
@@ -30,18 +30,18 @@ describe('resolvePathArg', () => {
     // join() would have produced /repo/tmp/out here: artifacts landing in a stray
     // directory INSIDE the analyzed tree while the CLI reported success over the
     // empty /tmp/out the operator was watching.
-    const abs = join(sep, 'tmp', 'out');
+    const abs = resolve(sep, 'tmp', 'out');
     expect(resolvePathArg(root, abs)).toBe(abs);
     expect(resolvePathArg(root, abs).startsWith(root)).toBe(false);
   });
 
   it('resolves .. relative to the root rather than gluing it on', () => {
-    expect(resolvePathArg(join(sep, 'repo', 'sub'), '../out')).toBe(join(sep, 'repo', 'out'));
+    expect(resolvePathArg(join(root, 'sub'), '../out')).toBe(join(root, 'out'));
   });
 });
 
 describe('displayPathArg', () => {
-  const root = join(sep, 'repo');
+  const root = resolve(sep, 'repo');
 
   it('stays relative while the target is inside the repository', () => {
     const inside = join(root, '.openlore', 'analysis');
@@ -49,13 +49,13 @@ describe('displayPathArg', () => {
   });
 
   it('shows the absolute path once the target leaves the repository', () => {
-    const outside = join(sep, 'tmp', 'out');
+    const outside = resolve(sep, 'tmp', 'out');
     expect(displayPathArg(root, outside)).toBe(`${outside}${sep}`);
   });
 
   it('always ends with a separator so `${display}file.json` is a path', () => {
     // Without this, `--output /tmp/out` printed /tmp/outllm-context.json.
-    expect(displayPathArg(root, join(sep, 'tmp', 'out'))).toMatch(/[\\/]$/);
+    expect(displayPathArg(root, resolve(sep, 'tmp', 'out'))).toMatch(/[\\/]$/);
     expect(displayPathArg(root, join(root, 'x') + sep)).toBe(`x${sep}`);
   });
 });

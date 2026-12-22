@@ -91,7 +91,8 @@ describe('orient / search_code — coverage over unread content', () => {
   });
 
   const mockSearch = (results: unknown[]): void => {
-    vi.doMock('../../analyzer/vector-index.js', () => ({
+    vi.doMock('../../analyzer/vector-index.js', async importOriginal => ({
+      ...await importOriginal<typeof import('../../analyzer/vector-index.js')>(),
       VectorIndex: {
         exists: vi.fn().mockReturnValue(true),
         search: vi.fn().mockResolvedValue(results),

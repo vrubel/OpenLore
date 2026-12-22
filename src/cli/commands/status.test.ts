@@ -38,7 +38,7 @@ describe('openlore status — what the index is', () => {
 
   async function withIndex(hasEmbeddings: boolean, builtAt = new Date().toISOString()): Promise<string> {
     const analysisDir = join(root, ANALYSIS);
-    await mkdir(join(analysisDir, 'vector-index'), { recursive: true });
+    await mkdir(join(analysisDir, 'vector-index', 'functions.lance'), { recursive: true });
     await writeFile(join(analysisDir, 'vector-index-meta.json'), JSON.stringify({
       hasEmbeddings,
       dim: hasEmbeddings ? 384 : 0,

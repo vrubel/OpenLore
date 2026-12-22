@@ -45,7 +45,7 @@ import { findingIdentity, markFixed, markPushed, markShown, readSession, wasShow
 import { errorReason, hookHarness, recordHookRun, type HookOutcome } from '../../core/services/hook-health.js';
 import { autoInitSuppression, isInsideGitWorkTree, recordDetachedRepair } from '../../core/services/cold-start-bootstrap.js';
 import { seedFromSiblingCheckout, servingSeededIndex } from '../../core/runtime/seed-from-sibling.js';
-import { EdgeStore } from '../../core/services/edge-store.js';
+import { EdgeStore, hasBuiltCallGraph } from '../../core/services/edge-store.js';
 
 interface OrientCliOptions {
   task?: string;
@@ -337,7 +337,7 @@ function graphIndexUnusable(root: string): boolean {
     const { store: es, withheld } = openEdgeStoreForPerimeter(analysisDir);
     if (!es) return withheld === 'schema-needs-rebuild';
     try {
-      return es.notReady != null || es.countNodes() === 0;
+      return !hasBuiltCallGraph(es);
     } finally {
       es.close();
     }
