@@ -9,7 +9,9 @@
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { getExceptionParser } from './exception-flow.js';
 import { API_TS, callProfileFixture, removeCallProfileFixtures, tsCaller, type CallProfileFixture as Fixture } from './fixtures/call-profile-fixture.js';
+import { measurePerfWorkForTests } from './perf-counters.js';
 import { STYLE_EVIDENCE_FLOOR } from './style-fingerprint.js';
 import {
   CALL_PROFILE_LANGUAGES,
@@ -466,10 +468,34 @@ describe('call-site profile: a file written to make the walk slow', () => {
   it('reads a value field once for each parent', async () => {
     const fx = await fixture({ 'src/api.ts': API_TS, 'src/use.ts': many(25_000) });
     const t = performance.now();
-    const r = await session(fx).profile({ id: fx.id('src/api.ts', 'fetchUser'), name: 'fetchUser' }, { readBelowFloor: true });
+    const { result: r, counters } = await measurePerfWorkForTests(() =>
+      session(fx).profile({ id: fx.id('src/api.ts', 'fetchUser'), name: 'fetchUser' }, { readBelowFloor: true }));
     expect(performance.now() - t).toBeLessThan(8_000);
     expect(r.shapes).toHaveLength(12);
+    // Materialize the calls and their arguments, without wrapping all 25,000 comment leaves.
+    expect(counters.astChildNodesMaterialized).toBeGreaterThanOrEqual(12);
+    expect(counters.astChildNodesMaterialized).toBeLessThan(256);
   }, 120_000);
+
+  it.each([
+    ['/**/ /**/ ', 3],
+    ['\n  // The right side starts on the next line.\n  ', 5],
+  ] as const)('looks up the right side just once and keeps the assignment across %j', async (comments, line) => {
+    const fx = await fixture({
+      'src/api.ts': API_TS,
+      'src/use.ts': `import { fetchUser } from './api.js';\nlet a: unknown;\na = ${comments}fetchUser('x');\n`,
+    });
+    const parser = await getExceptionParser('TypeScript');
+    const assignment = parser!.parse('a = b;').rootNode.descendantsOfType('assignment_expression')[0];
+    const field = vi.spyOn(Object.getPrototypeOf(assignment) as typeof assignment, 'childForFieldName');
+    try {
+      const r = await session(fx).profile({ id: fx.id('src/api.ts', 'fetchUser'), name: 'fetchUser' }, { readBelowFloor: true });
+      expect(r.shapes).toMatchObject([{ line, resultUse: 'assigned', argCount: 1 }]);
+      expect(field.mock.calls.filter(([name]) => name === 'right')).toHaveLength(1);
+    } finally {
+      field.mockRestore();
+    }
+  });
 
   it('the time limit stops the walk of a file, and its sites are counted as not read', async () => {
     const fx = await fixture({ 'src/api.ts': API_TS, 'src/use.ts': many(2_000) });

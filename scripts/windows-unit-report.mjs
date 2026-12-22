@@ -116,8 +116,8 @@ function repoRelative(name) {
 const failuresByFile = new Map();
 /** Which cases failed, per file, so a `flaky` entry can be judged case by case. */
 const failedCasesByFile = new Map();
-/** Files whose failure cannot be attributed to a named case — see `uncollectable` below. */
-const uncollectable = new Map();
+/** Files whose failure cannot be attributed to a named case — see `suiteFailures` below. */
+const suiteFailures = new Map();
 for (const suite of report.testResults ?? []) {
   const file = repoRelative(suite.name);
   const failed = (suite.assertionResults ?? []).filter((a) => a.status === 'failed');
@@ -127,13 +127,15 @@ for (const suite of report.testResults ?? []) {
     cases.push({ name: assertion.fullName ?? '', message: assertion.failureMessages?.[0] });
   }
   failedCasesByFile.set(file, cases);
-  // A suite that could not even be collected reports no assertions; treat that as a failure rather
-  // than as a clean file. It is also unattributable: there is no `fullName` to match against a
-  // `flaky` entry's `tests`, so it must never be silently tolerated just because the file is
-  // listed. An import error or a syntax error lands here.
+  // Vitest may have failed to collect the suite, or a worker may have stopped
+  // after collection. Neither case can be attributed to a named flaky test.
   if (suite.status === 'failed' && failed.length === 0) {
     failuresByFile.set(file, (failuresByFile.get(file) ?? 0) + 1);
-    uncollectable.set(file, suite.message);
+    const pending = suite.assertionResults?.find((a) => a.status === 'pending');
+    suiteFailures.set(file, {
+      name: suite.assertionResults?.length ? '<suite failed outside a named test>' : '<suite could not be collected>',
+      message: suite.message || (pending && `unfinished: ${pending.fullName}`),
+    });
   }
 }
 
@@ -144,8 +146,8 @@ for (const [file, count] of failuresByFile) {
   // Plain entries tolerate the entire file. A flaky entry covers named cases only.
   if (entry && !entry.flaky) continue;
   const cases = failedCasesByFile.get(file).filter(({ name }) => !entry || !entry.tests.includes(name));
-  if (uncollectable.has(file)) {
-    cases.unshift({ name: '<suite could not be collected>', message: uncollectable.get(file) });
+  if (suiteFailures.has(file)) {
+    cases.unshift(suiteFailures.get(file));
   }
   if (cases.length) regressions.push({ file, count: entry ? cases.length : count, flaky: !!entry, cases });
 }
@@ -203,6 +205,8 @@ if (regressions.length > 0) {
   // Let the pipe finish writing the diagnostics before Node exits.
   process.exitCode = 1;
   process.stderr.write(`\nwindows-unit-report: ${lines.join('\n')}\n`);
+} else if (!stillFailing && !failed && (report.success === false || Number(process.env.OPENLORE_VITEST_EXIT ?? 0) !== 0)) {
+  die('Vitest reported a failure outside the test results. Check the console log for worker errors.');
 } else if (fixed.length > 0) {
   die(
     `${fixed.length} deny-listed file(s) now pass on Windows. Delete them from ` +

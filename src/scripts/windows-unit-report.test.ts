@@ -26,6 +26,7 @@ interface Entry {
 async function runGate(
   exclusions: Entry[],
   report: unknown,
+  vitestExit = 0,
 ): Promise<{ code: number; output: string }> {
   const cwd = await mkdtemp(join(tmpdir(), 'openlore-windows-unit-report-'));
   created.push(cwd);
@@ -41,7 +42,10 @@ async function runGate(
   const reportPath = join(cwd, 'report.json');
   await writeFile(reportPath, JSON.stringify(report));
   try {
-    const result = await execFileAsync(process.execPath, [GATE, reportPath], { cwd });
+    const result = await execFileAsync(process.execPath, [GATE, reportPath], {
+      cwd,
+      env: { ...process.env, OPENLORE_VITEST_EXIT: String(vitestExit) },
+    });
     return { code: 0, output: result.stdout + result.stderr };
   } catch (error) {
     const failure = error as { code?: number; stdout?: string; stderr?: string };
@@ -133,6 +137,16 @@ describe('windows-unit-report deny-list gate', () => {
     expect(result.output).toContain(SIBLING);
     // The tolerated case must not be reported as the regression.
     expect(result.output).not.toContain(`      ${TOLERATED}`);
+  });
+
+  it('distinguishes a worker failure after collection from an import failure', async () => {
+    const broken = suite(FLAKE, [{ name: TOLERATED, failed: false }], 'failed');
+    broken.assertionResults[0].status = 'pending';
+    const result = await runGate([scopedEntry], report([broken]), 1);
+    expect(result.output).toContain(`unfinished: ${TOLERATED}`);
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('<suite failed outside a named test>');
+    expect(result.output).not.toContain('suite could not be collected');
   });
 
   it('never tolerates a suite that could not be collected', async () => {
@@ -231,6 +245,12 @@ describe('windows-unit-report deny-list gate', () => {
     const result = await runGate([], report([suite(FLAKE, [{ name: TOLERATED, failed: false }])]));
     expect(result.code).toBe(0);
     expect(result.output).toContain('windows-unit-report: OK');
+  });
+
+  it('rejects a failed process even if the JSON only reports passing tests', async () => {
+    const result = await runGate([], report([suite(FLAKE, [{ name: TOLERATED, failed: false }])]), 1);
+    expect(result.code).toBe(1);
+    expect(result.output).toContain('failure outside the test results');
   });
 
   it('refuses a report that was never written', async () => {

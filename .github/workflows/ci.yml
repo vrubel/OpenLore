@@ -388,9 +388,12 @@ jobs:
       - name: Unit suite
         shell: pwsh
         run: |
-          npx vitest run src examples --retry=2 --reporter=json --outputFile=windows-unit.json
-          # The suite is EXPECTED to exit non-zero while the deny-list is non-empty; the report,
-          # not the exit code, is the verdict.
+          # The timing and worker tests run first, one at a time. The console
+          # reporter retains worker errors that have no JSON assertion message.
+          npx vitest run src examples --config vitest.windows.config.ts --retry=2 --reporter=default --reporter=json --outputFile.json=windows-unit.json
+          # The JSON omits uncaught errors outside test cases. Pass the exit
+          # code to the next step so it can judge both sources together.
+          "OPENLORE_VITEST_EXIT=$LASTEXITCODE" >> $env:GITHUB_ENV
           exit 0
 
       - name: Judge the run against the tracked backlog

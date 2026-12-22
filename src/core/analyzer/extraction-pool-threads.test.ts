@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { once } from 'node:events';
 import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { Worker } from 'node:worker_threads';
@@ -24,6 +25,7 @@ import {
   isWorkerFaultMessage,
   WORKER_FAULT_MESSAGE_PREFIX,
   type ExtractionFile,
+  type ExtractionResponse,
 } from './extraction-pool.js';
 
 import { PROBES } from './extraction-worker.js';
@@ -369,23 +371,23 @@ describe('extraction pool — the worker fault boundary, on a real thread', () =
     worker.stdout.resume();
 
     try {
-      const messages: Array<{ type: string; id?: number; message?: string }> = [];
-      const settled = new Promise<void>((resolve) => {
-        worker.on('message', (m: { type: string; id?: number; message?: string }) => {
-          messages.push(m);
-          if (m.type === 'ready') {
-            worker.postMessage({
-              type: 'extract',
-              id: 7,
-              file: { path: 'src/in-flight.ts', content: 'export function a(): void { b(); }\nfunction b(): void {}\n', language: 'TypeScript' },
-            });
-          }
-          if (m.type === 'failed') resolve();
-        });
-        worker.on('exit', () => resolve());
+      const messages: ExtractionResponse[] = [];
+      worker.on('message', (m: ExtractionResponse) => {
+        messages.push(m);
+        if (m.type === 'ready') {
+          worker.postMessage({
+            type: 'extract',
+            id: 7,
+            file: { path: 'src/in-flight.ts', content: 'export function a(): void { b(); }\nfunction b(): void {}\n', language: 'TypeScript' },
+          });
+        }
       });
 
-      await settled;
+      // The fault handler posts 'failed' before closing its port. Terminating on that
+      // message races the handler and masks a worker that never retires. once() also
+      // rejects on a worker error, so startup failures reach this test.
+      const [code] = await once(worker, 'exit', { signal: AbortSignal.timeout(90_000) });
+      expect(code, 'the fault handler must let the worker retire cleanly').toBe(0);
 
       const failure = messages.find(m => m.type === 'failed');
       expect(failure, 'the worker answered for its in-flight file rather than vanishing').toBeDefined();
@@ -398,7 +400,7 @@ describe('extraction pool — the worker fault boundary, on a real thread', () =
       // structured-clone boundary, so this is the whole contract.
       expect(isWorkerFaultMessage(failure!.message)).toBe(true);
     } finally {
-      await worker.terminate();
+      if (worker.threadId !== -1) await worker.terminate();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 120_000);

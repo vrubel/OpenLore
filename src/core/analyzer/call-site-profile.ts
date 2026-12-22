@@ -29,7 +29,8 @@ import type Parser from 'tree-sitter';
 import type { AmbiguousCallSite, CallEdge, FunctionNode } from './call-graph-types.js';
 import { readNamedChildren } from './ast-children.js';
 import { getExceptionParser } from './exception-flow.js';
-import { parseWithBudget, type BudgetableParser } from './extraction-budget.js';
+import { checkExtractionBudget, parseWithBudget, type BudgetableParser } from './extraction-budget.js';
+import { recordPerfWork } from './perf-counters.js';
 import { sameNode } from './same-node.js';
 import { STYLE_EVIDENCE_FLOOR } from './style-fingerprint.js';
 import { isTestFile } from './test-file.js';
@@ -334,9 +335,15 @@ function callsOnRows(root: Node, rows: readonly number[], python: boolean, scree
     { node: root, use: 'other', inTry: false, broken: false },
   ];
   let visited = 0;
+  const overBudget = (): boolean => {
+    if (++visited > MAX_WALK_NODES) return true;
+    if (visited % 256 !== 0) return false;
+    checkExtractionBudget();
+    return expired();
+  };
   while (stack.length) {
     const { node, use, inTry, broken } = stack.pop()!;
-    if (++visited > MAX_WALK_NODES || (visited % 256 === 0 && expired())) return undefined;
+    if (overBudget()) return undefined;
     const type = node.type;
     const startRow = node.startPosition.row;
     const isCall = python ? type === 'call' : type === 'call_expression' || type === 'new_expression';
@@ -354,19 +361,32 @@ function callsOnRows(root: Node, rows: readonly number[], python: boolean, scree
         });
       }
     }
+    if (!node.namedChildCount) continue;
     const isBoundary = boundary.has(type);
     const tryBody = type === 'try_statement' ? node.childForFieldName('body') : null;
     const childBroken = broken || node.isError;
     const value = valueField(node);
-    for (const child of readNamedChildren(node)) {
-      if (!spansWanted(child.startPosition.row, child.endPosition.row)) continue;
+    // On a wide node even one namedChildren read wraps every child in a JS object. Filter
+    // on the native cursor first. Comment leaves still count against both walk limits.
+    const onWantedLine = wanted.has(startRow) && startRow === node.endPosition.row;
+    const cursor = node.walk();
+    if (!cursor.gotoFirstChild()) continue;
+    do {
+      if (!cursor.nodeIsNamed) continue;
+      if (!onWantedLine && !spansWanted(cursor.startPosition.row, cursor.endPosition.row)) continue;
+      if (cursor.nodeType === 'comment') {
+        if (overBudget()) return undefined;
+        continue;
+      }
+      const child = cursor.currentNode;
+      recordPerfWork('astChildNodesMaterialized');
       stack.push({
         node: child,
         use: isBoundary && type !== 'arrow_function' ? 'other' : useOfChild(node, value, use, child, python),
         inTry: tryBody && sameNode(tryBody, child) ? true : isBoundary ? false : inTry,
         broken: childBroken,
       });
-    }
+    } while (cursor.gotoNextSibling());
   }
   return found;
 }
