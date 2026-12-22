@@ -19,7 +19,7 @@
  * central module."
  */
 
-import { createRequire } from 'node:module';
+import { localSqlite } from '../../core/services/local-sqlite.js';
 import { GraphSnapshot } from '../../core/services/graph-snapshot.js';
 import { join } from 'node:path';
 import { OPENLORE_DIR, OPENLORE_ANALYSIS_SUBDIR, ARTIFACT_CALL_GRAPH_DB, SNAPSHOT_GRAPH } from '../../constants.js';
@@ -63,7 +63,7 @@ function graphRows(path: string, files: string[]): NodeRow[] {
     const graph = new GraphSnapshot(path, true);
     try { return graph.fileStats(files); } finally { graph.close(); }
   }
-  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  const { DatabaseSync } = localSqlite();
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     const placeholders = files.map(() => '?').join(',');

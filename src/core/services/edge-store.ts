@@ -5,7 +5,8 @@ import { generation } from './graph-snapshot-io.js';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { localSqlite } from './local-sqlite.js';
 import type { CallEdge, FunctionNode, ClassNode, InheritanceEdge, SerializedCallGraph } from '../analyzer/call-graph.js';
 import { EDGE_CONFIDENCE_VALUES, EDGE_KIND_VALUES, MODULE_CALLER_NAME, isModuleCaller } from '../analyzer/call-graph-types.js';
 import { CONTRACT_EDGE_KINDS } from '../analyzer/contract/project.js';
@@ -102,12 +103,16 @@ function schemaMismatchFault(onDiskVersion: number): StoreLifecycleFault {
 }
 
 /** Counts every prepared statement on an EdgeStore handle, including helper calls. */
-class EdgeStoreDatabase extends DatabaseSync {
-  override prepare(...args: Parameters<DatabaseSync['prepare']>): StatementSync {
-    const statement = super.prepare(...args);
-    recordPerfWork('edgeStoreStatementPrepares');
-    return statement;
+function openEdgeDatabase(dbPath: string, readOnly = false): DatabaseSync {
+  const { DatabaseSync: Database } = localSqlite();
+  class EdgeStoreDatabase extends Database {
+    override prepare(...args: Parameters<DatabaseSync['prepare']>): StatementSync {
+      const statement = super.prepare(...args);
+      recordPerfWork('edgeStoreStatementPrepares');
+      return statement;
+    }
   }
+  return new EdgeStoreDatabase(dbPath, { readOnly });
 }
 
 function openDatabase(dbPath: string, readOnly = false): DatabaseSync {
@@ -119,7 +124,7 @@ function openDatabase(dbPath: string, readOnly = false): DatabaseSync {
   // "could not be moved aside (EBUSY)" and started from an empty store — the silent-empty
   // substitute the quarantine invariant exists to prevent. POSIX unlinks an open file
   // regardless, so the leak was real there too but never showed.
-  const db = new EdgeStoreDatabase(dbPath, { readOnly });
+  const db = openEdgeDatabase(dbPath, readOnly);
   try {
     // journal_mode and synchronous can rewrite a database header even when no
     // application rows change. A read handle must therefore set neither pragma.
@@ -1683,6 +1688,7 @@ class SqliteEdgeStore {
     if (!existsSync(dbPath)) return null;
     let db: DatabaseSync | undefined;
     try {
+      const { DatabaseSync } = localSqlite();
       db = new DatabaseSync(dbPath, { readOnly: true });
       const row = db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version: number } | undefined;
       if (row?.version !== SCHEMA_VERSION) return null;
@@ -1704,6 +1710,7 @@ class SqliteEdgeStore {
     if (!existsSync(dbPath)) return null;
     let db: DatabaseSync | undefined;
     try {
+      const { DatabaseSync } = localSqlite();
       db = new DatabaseSync(dbPath, { readOnly: true });
       const row = db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version: number } | undefined;
       if (row?.version !== SCHEMA_VERSION) return null;
@@ -2221,7 +2228,7 @@ class SqliteEdgeStore {
       // Read path: never recreate an empty on-disk store (that would be the silent
       // empty substitute the invariant forbids). Hand back a disclosed not-ready handle
       // over an ephemeral in-memory DB the caller will not query.
-      const es = new SqliteEdgeStore(new EdgeStoreDatabase(':memory:'), 'read');
+      const es = new SqliteEdgeStore(openEdgeDatabase(':memory:'), 'read');
       es._fault = {
         reason: 'quarantined',
         quarantinePath,

@@ -41,6 +41,7 @@ import { EdgeStore } from '../../core/services/edge-store.js';
 import { createLLMService, ProviderName } from '../../core/services/llm-service.js';
 import { isSqliteAvailable } from '../node-version-guard.js';
 import {
+  SNAPSHOT_GRAPH,
   MIN_NODE_MAJOR_VERSION,
   MIN_NODE_MINOR_VERSION,
   ANALYSIS_AGE_WARNING_HOURS,
@@ -166,7 +167,7 @@ async function checkNodeVersion(): Promise<CheckResult> {
   // Probe the capability itself, not just the version number: a Node whose version
   // satisfies the floor but on which `node:sqlite` is not loadable (e.g. 23.0–23.3,
   // or a stripped distro build) must not be blessed as `ok`.
-  const sqliteOk = isSqliteAvailable();
+  const sqliteOk = SNAPSHOT_GRAPH || isSqliteAvailable();
   if (versionOk && sqliteOk) {
     return { name: 'Node.js version', status: 'ok', detail: `v${process.versions.node}` };
   }
@@ -175,13 +176,13 @@ async function checkNodeVersion(): Promise<CheckResult> {
       name: 'Node.js version',
       status: 'fail',
       detail: `v${process.versions.node} — node:sqlite unavailable on this Node`,
-      fix: `Switch to Node ${min}+ (\`nvm use ${MIN_NODE_MAJOR_VERSION}\`) or install from https://nodejs.org/ — node:sqlite must be available without runtime flags or the MCP server will crash at first import`,
+      fix: `Switch to Node ${min}+ (\`nvm use ${MIN_NODE_MAJOR_VERSION}\`) or install from https://nodejs.org/ — node:sqlite must be available without runtime flags for the local graph`,
     };
   }
   return {
     name: 'Node.js version',
     status: 'fail',
-    detail: `v${process.versions.node} (requires >=${min} for node:sqlite)`,
+    detail: `v${process.versions.node} (requires >=${min})`,
     fix: `Switch to Node ${min}+ (\`nvm use ${MIN_NODE_MAJOR_VERSION}\`) or install from https://nodejs.org/ — a .nvmrc pinned to an older Node will crash the MCP server`,
   };
 }
@@ -1346,7 +1347,7 @@ Examples:
   $ openlore doctor --fix --yes  Apply every remediation non-interactively
 
 Checks performed:
-  • Node.js version (>=${MIN_NODE_MAJOR_VERSION}.${MIN_NODE_MINOR_VERSION} required for node:sqlite)
+  • Node.js version (>=${MIN_NODE_MAJOR_VERSION}.${MIN_NODE_MINOR_VERSION} required, node:sqlite for local graphs only)
   • Git repository detection
   • openlore configuration (${OPENLORE_CONFIG_REL_PATH})
   • Config schema (unknown keys, type mismatches, version skew)

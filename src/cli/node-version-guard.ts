@@ -10,12 +10,13 @@
  * legible failure through its exit-code plumbing.
  *
  * This module is imported FIRST in src/cli/index.ts so it evaluates before
- * commander and the heavy command modules. Keep it dependency-free.
+ * commander and the heavy command modules. Only the dependency-free constants module is needed.
  */
 
+import { SNAPSHOT_GRAPH } from '../constants.js';
+
 /** Minimum supported Node. Runtime dependencies require Node 22.22 or newer (chokidar 6);
- * `node:sqlite` — imported at module load by EdgeStore, the epistemic lease, and
- * preflight scoring — is also available without `--experimental-sqlite` at this
+ * the local graph needs `node:sqlite`, available without `--experimental-sqlite` at this
  * floor (unflagged in Node 22.13.0 / 23.4.0, nodejs/node#55854). MUST stay in sync
  * with the FLOOR in package.json `engines.node` (`^22.22.0 || >=23.5.0`) and
  * constants.ts's `MIN_NODE_*` (a test
@@ -78,7 +79,7 @@ export function checkNodeVersion(
         `See https://github.com/clay-good/openlore#requirements`,
     };
   }
-  if (!probe()) {
+  if (!SNAPSHOT_GRAPH && !probe()) {
     return {
       ok: false,
       message:

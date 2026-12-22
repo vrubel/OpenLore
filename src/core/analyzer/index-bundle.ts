@@ -37,7 +37,7 @@ import {
 } from 'node:crypto';
 import { CFG_SPILL_PREFIX } from './cfg-spill.js';
 import { existsSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import { localSqlite } from '../services/local-sqlite.js';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { open, readFile, readdir } from 'node:fs/promises';
 import {
@@ -500,6 +500,7 @@ async function readStoreWithoutLocalCaches(
         scratch = `${dbPath}.export-${process.pid}-${exportScratchSeq++}-${randomUUID()}`;
       }
       await confinedCopyFile(stage ?? outputWriteRoot(dirname(dbPath)), dbPath, scratch);
+      const { DatabaseSync } = localSqlite();
       const db = new DatabaseSync(scratch);
       try {
         for (const table of LOCAL_CACHE_TABLES) db.exec(`DROP TABLE IF EXISTS ${table}`);
@@ -877,6 +878,7 @@ export async function promoteStagedIndex(
       const liveDbPath = join(analysisDir, ARTIFACT_CALL_GRAPH_DB);
       if (existsSync(liveDbPath)) {
         assertDatabaseConfined(liveDbPath);
+        const { DatabaseSync } = localSqlite();
         const oldDb = new DatabaseSync(liveDbPath);
         try {
           const checkpoint = oldDb.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as
