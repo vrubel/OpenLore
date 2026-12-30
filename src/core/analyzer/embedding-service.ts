@@ -46,10 +46,24 @@ async function readEmbeddingResponse(response: Response): Promise<unknown> {
   try {
     return await response.json();
   } catch (error) {
-    // A dropped response body is a transport failure. Invalid JSON stays a format error.
-    if (error instanceof SyntaxError) throw error;
+    if (error instanceof SyntaxError) {
+      throw new EmbeddingResponseError(`Invalid JSON in HTTP ${response.status} embedding response`, { cause: error });
+    }
     throw embeddingTransportError(error);
   }
+}
+
+function checkedEmbeddingVectors(vectors: unknown[], expected: number): number[][] {
+  if (vectors.length !== expected) {
+    throw new EmbeddingResponseError(`Embedding count mismatch: received ${vectors.length} vectors for ${expected} inputs`);
+  }
+  const first = vectors[0];
+  const dimension = Array.isArray(first) ? first.length : 0;
+  if (vectors.some(vector => !Array.isArray(vector) || !dimension || vector.length !== dimension
+      || vector.some(value => typeof value !== 'number' || !Number.isFinite(value)))) {
+    throw new EmbeddingResponseError('Embedding response contains invalid vectors or inconsistent dimensions');
+  }
+  return vectors as number[][];
 }
 
 class EmbeddingInputTooLong extends Error {}
@@ -369,16 +383,16 @@ export class EmbeddingService implements Embedder {
     }
 
     const json = (await readEmbeddingResponse(response)) as {
-      data: Array<{ embedding: number[]; index: number }>;
-    };
+      data?: Array<{ embedding?: unknown; index: number } | null>;
+    } | null;
 
-    if (!Array.isArray(json.data)) {
-      throw new Error(`Unexpected embedding response format: missing "data" array`);
+    if (!Array.isArray(json?.data)) {
+      throw new EmbeddingResponseError('Unexpected embedding response format: missing "data" array');
     }
 
-    // Sort by index to guarantee order matches input
-    const sorted = [...json.data].sort((a, b) => a.index - b.index);
-    return sorted.map(d => d.embedding);
+    // Sort by index when present. Compatible providers may omit it and return input order.
+    const sorted = [...json.data].sort((a, b) => (a?.index ?? NaN) - (b?.index ?? NaN));
+    return checkedEmbeddingVectors(sorted.map(row => row?.embedding), texts.length);
   }
 
   /**
@@ -408,13 +422,10 @@ export class EmbeddingService implements Embedder {
       throw new EmbeddingResponseError(message);
     }
 
-    const json = (await readEmbeddingResponse(response)) as { vectors?: number[][] };
-    if (!Array.isArray(json.vectors)) {
-      throw new Error(`Unexpected embedder response: missing "vectors" array (from ${url})`);
+    const json = (await readEmbeddingResponse(response)) as { vectors?: unknown[] } | null;
+    if (!Array.isArray(json?.vectors)) {
+      throw new EmbeddingResponseError(`Unexpected embedder response: missing "vectors" array (from ${url})`);
     }
-    if (json.vectors.length !== texts.length) {
-      throw new Error(`Embedder returned ${json.vectors.length} vectors for ${texts.length} chunks (count mismatch)`);
-    }
-    return json.vectors;
+    return checkedEmbeddingVectors(json.vectors, texts.length);
   }
 }

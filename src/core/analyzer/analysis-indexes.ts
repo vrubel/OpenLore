@@ -201,6 +201,7 @@ async function buildSpecIndexWithEmbedder(
   const openspecRoot = resolveOpenspecDir(options.rootPath, options.config?.openspecPath ?? OPENSPEC_DIR);
   const specsDir = join(openspecRoot, OPENSPEC_SPECS_SUBDIR);
   if (!(await fileExists(specsDir))) {
+    await SpecVectorIndex.clearPendingEmbeddingsIfMissing(options.outputPath, specsDir);
     emit({ index: 'spec', status: 'skip', detail: 'No OpenSpec specs directory.' });
     return { status: 'skipped' };
   }

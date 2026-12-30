@@ -18,7 +18,7 @@
 
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { access, readdir, readFile } from 'node:fs/promises';
 import { join, basename, dirname, relative, isAbsolute } from 'node:path';
 import { fileExists } from '../../utils/command-helpers.js';
 import { isConfinedPath, outputWriteRoot, readFileConfined } from '../../utils/path-confinement.js';
@@ -302,6 +302,14 @@ async function writeSpecMeta(outputDir: string, meta: SpecIndexMeta): Promise<vo
   } satisfies SpecFreshnessReceipt, null, 2) + '\n');
 }
 
+async function clearPendingSpecEmbeddings(outputDir: string): Promise<void> {
+  const state = readSpecMeta(outputDir);
+  if (state.kind !== 'current' || !state.meta.embeddingsPending) return;
+  const { embeddingsPending: _pending, ...meta } = state.meta;
+  // The saved table and its freshness basis remain valid as previously published.
+  await atomicWriteFile(outputWriteRoot(outputDir), specMetaPath(outputDir), JSON.stringify(meta, null, 2) + '\n');
+}
+
 type AuthoritativeSpecRecord = Omit<SpecRecord, 'vector'>;
 
 /** Order-independent digest of exactly the fields from which the searchable table is derived. */
@@ -572,6 +580,19 @@ export class SpecVectorIndex {
     return state.kind === 'current' && state.meta.embeddingsPending === true;
   }
 
+  static async clearPendingEmbeddingsIfMissing(outputDir: string, specsDir: string): Promise<void> {
+    if (!SpecVectorIndex.embeddingsPending(outputDir)) return;
+    const release = await acquireSpecIndexLock(outputDir);
+    try {
+      await access(specsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      await clearPendingSpecEmbeddings(outputDir);
+    } finally {
+      await release();
+    }
+  }
+
   /**
    * Discover all spec.md files under specsDir, parse them, enrich with mapping,
    * embed, and write to LanceDB table "specs".
@@ -626,10 +647,10 @@ export class SpecVectorIndex {
     // Discover spec files — distinguish "directory missing" from "directory
     // present but empty" so callers can tell a misconfig from an unseeded repo.
     const specFiles = await findSpecFiles(specsDir);
-    if (specFiles.length === 0) {
-      const dirExists = await fileExists(specsDir);
+    if (!specFiles?.length) {
+      await clearPendingSpecEmbeddings(outputDir);
       throw new Error(
-        dirExists
+        specFiles
           ? `Spec directory ${specsDir} exists but contains no spec.md files — if your OpenSpec specs are elsewhere, point openspecPath at them`
           : `Spec directory ${specsDir} does not exist — run 'openlore init' (it now detects docs/specs/ and specs/)`
       );
@@ -687,6 +708,7 @@ export class SpecVectorIndex {
     }
 
     if (records.length === 0) {
+      await clearPendingSpecEmbeddings(outputDir);
       throw new Error('No spec sections could be parsed');
     }
 
@@ -1240,28 +1262,26 @@ export class SpecVectorIndex {
 // HELPERS
 // ============================================================================
 
-async function findSpecFiles(specsDir: string): Promise<string[]> {
-  if (!await fileExists(specsDir)) return [];
-  const results: string[] = [];
-
+async function findSpecFiles(specsDir: string): Promise<string[] | null> {
   let entries: string[];
   try {
     entries = await readSpecFolderNames(specsDir);
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
   }
 
+  const results: string[] = [];
   for (const entry of entries) {
-    const domainDir = join(specsDir, entry);
-    const specFile = join(domainDir, 'spec.md');
-    // `fileExists` stats THROUGH a symlink, so a committed
-    // `openspec/specs/notes/spec.md -> ~/private.md` would otherwise be read and
-    // chunked into the vector index — an artifact `openlore export` ships.
+    const specFile = join(specsDir, entry, 'spec.md');
+    // Never index a symlink to content outside the repository's spec directory.
     if (!isConfinedPath(specsDir, specFile)) continue;
-    if (await fileExists(specFile)) {
+    try {
+      await access(specFile);
       results.push(specFile);
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
     }
   }
-
   return results;
 }

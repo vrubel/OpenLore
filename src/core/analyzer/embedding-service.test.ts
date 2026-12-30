@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { EmbeddingService } from './embedding-service.js';
+import { EmbeddingResponseError, EmbeddingService } from './embedding-service.js';
 import type { OpenLoreConfig } from '../../types/index.js';
 
 // ============================================================================
@@ -93,6 +93,29 @@ describe('EmbeddingService', () => {
       expect(result[1].length).toBeGreaterThan(1);
       expect(result[2]).toHaveLength(1);
       expect(result[1].map(part => texts[1].slice(part.start, part.end)).join('')).toBe(texts[1]);
+    });
+
+    it.each([false, true])('classifies invalid HTTP 200 as a provider refusal (internal = %s)', async internal => {
+      const valid = internal ? { vectors: [[1, 1], [1, 2]] } : makeEmbedResponse(['left', 'right']);
+      const failures = [
+        new Response('model gateway returned invalid JSON'),
+        Response.json({ unexpected: [] }),
+        Response.json(internal ? { vectors: [] } : { data: [] }),
+        Response.json(internal ? { vectors: [[1, 1], []] } : { data: [{ index: 0, embedding: [1, 1] }, null] }),
+      ];
+      const svc = new EmbeddingService({
+        baseUrl: 'http://localhost/v1', model: 'test-model', ...(internal && { embedderUrl: 'http://brain' }),
+      });
+      for (const failure of failures) {
+        const send = vi.fn(async (url: string) => url.endsWith('/token-count')
+          ? new Response(null, { status: 404 }) : failure);
+        vi.stubGlobal('fetch', send);
+        await expect(svc.embedIndexTexts(['left', 'right'])).rejects.toBeInstanceOf(EmbeddingResponseError);
+        expect(send.mock.calls.filter(([url]) => !url.endsWith('/token-count'))).toHaveLength(1);
+      }
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/token-count')
+        ? new Response(null, { status: 404 }) : Response.json(valid)));
+      expect((await svc.embedIndexTexts(['left', 'right'])).map(parts => parts.length)).toEqual([1, 1]);
     });
 
     it.each([false, true])('recovers a rejected batch and preserves both neighbors (internal = %s)', async (internal) => {

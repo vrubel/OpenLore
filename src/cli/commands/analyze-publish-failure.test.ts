@@ -81,7 +81,7 @@ describe('analyze --embed: a failed index publication is reported as a publicati
     expect(printed).toMatch(/Built keyword \(BM25\) search index/);
   });
 
-  it.each([429, 500, 401, 'connection reset'])('continues analysis after embedding failure %s with a current searchable index', async (status) => {
+  it.each([429, 500, 401, 'connection reset', 'invalid JSON in HTTP 200'])('continues analysis after embedding failure %s with a current searchable index', async (status) => {
     qdrant.intercept = undefined;
     const specs = join(root, 'openspec', 'specs', 'ledger');
     await mkdir(specs, { recursive: true });
@@ -102,6 +102,7 @@ describe('analyze --embed: a failed index publication is reported as a publicati
     expect(previous.analysis_fingerprint).toBe(basis);
     const healthy = qdrant.fallback;
     const refuse = vi.fn(async () => {
+      if (status === 'invalid JSON in HTTP 200') return new Response('not JSON');
       if (typeof status === 'string') throw new TypeError(status);
       return Response.json({ error: 'Model server temporarily unavailable' }, { status });
     });

@@ -170,6 +170,49 @@ it.each(['functions', 'specs'] as const)('requests a full semantic refresh with 
   }
 });
 
+it.each(['missing directory', 'empty directory'])('clears document recovery when the spec corpus is gone (%s)', async (shape) => {
+  await seedAnalysis();
+  await writeFile(join(root, '.gitignore'), '.openlore/\n');
+  await writeFile(join(root, '.openlore', 'config.json'), JSON.stringify({
+    version: '1.0.0', projectType: 'nodejs', openspecPath: './openspec',
+    analysis: { maxFiles: 100000, includePatterns: [], excludePatterns: [] },
+    generation: { provider: 'openai', model: 'unused', domains: 'auto' },
+    createdAt: '2026-12-30T00:00:00Z', lastRun: null,
+  }));
+  const docs = join(root, 'openspec', 'specs');
+  const domain = join(docs, 'ledger');
+  const spec = join(domain, 'spec.md');
+  await mkdir(domain, { recursive: true });
+  await writeFile(spec, '## Requirements\n### Requirement: Ledger\nThe ledger SHALL support archival.\n');
+  git(['add', '-A']);
+  git(['commit', '-qm', 'index inputs']);
+  const originalFetch = fetch;
+  const request = vi.fn<typeof fetch>().mockImplementation(originalFetch)
+    .mockImplementationOnce(originalFetch)
+    .mockImplementationOnce(async () => Response.json({ error: 'Engine is warming up' }, { status: 500 }));
+  const previousCwd = process.cwd();
+  process.chdir(root);
+  const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    vi.stubGlobal('fetch', request);
+    await analyzeCommand.parseAsync(['--embed', '--force'], { from: 'user' });
+    expect(SpecVectorIndex.embeddingsPending(analysisDir)).toBe(true);
+    const descriptor = join(vectorDir(), 'specs.index.json');
+    const saved = await readFile(descriptor, 'utf8');
+    git(['rm', 'openspec/specs/ledger/spec.md']);
+    git(['commit', '-qm', 'remove specs']);
+    if (shape === 'empty directory') await mkdir(docs, { recursive: true });
+    const base = git(['rev-parse', 'HEAD']);
+    await analyzeCommand.parseAsync(['--embed', '--force'], { from: 'user' });
+    expect(SpecVectorIndex.embeddingsPending(analysisDir)).toBe(false);
+    expect(await readFile(descriptor, 'utf8')).toBe(saved);
+    expect((await runReindex(['--since', base])).exitCode).toBe(0);
+  } finally {
+    logs.mockRestore();
+    process.chdir(previousCwd);
+  }
+});
+
 it('records the provider error when the watcher rebuilds the full function table', async () => {
   await seedAnalysis();
   const base = git(['rev-parse', 'HEAD']);
