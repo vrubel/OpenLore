@@ -37,6 +37,21 @@ const INPUT_LENGTH_MESSAGES = [
 
 export class EmbeddingResponseError extends Error {}
 
+function embeddingTransportError(error: unknown): EmbeddingResponseError {
+  const message = error instanceof Error ? error.message : String(error);
+  return new EmbeddingResponseError(`Embedding connection failed: ${message}`, { cause: error });
+}
+
+async function readEmbeddingResponse(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    // A dropped response body is a transport failure. Invalid JSON stays a format error.
+    if (error instanceof SyntaxError) throw error;
+    throw embeddingTransportError(error);
+  }
+}
+
 class EmbeddingInputTooLong extends Error {}
 
 function lengthRefusal(status: number, body: string, viaEmbedder = false): boolean {
@@ -342,7 +357,9 @@ export class EmbeddingService implements Embedder {
       // both to a host the endpoint's own response chose, defeating the loopback-only rule
       // repo-config-trust applies to `embedding.baseUrl`.
       redirect: 'error',
-    }), this.relaxTls || isInsecureTlsAllowed());
+    }), this.relaxTls || isInsecureTlsAllowed()).catch(error => {
+      throw embeddingTransportError(error);
+    });
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
@@ -351,7 +368,7 @@ export class EmbeddingService implements Embedder {
       throw new EmbeddingResponseError(message);
     }
 
-    const json = (await response.json()) as {
+    const json = (await readEmbeddingResponse(response)) as {
       data: Array<{ embedding: number[]; index: number }>;
     };
 
@@ -380,7 +397,9 @@ export class EmbeddingService implements Embedder {
       redirect: 'error',
       // model optional — the embedder carries its own EMBED_MODEL; pass through only if configured.
       body: JSON.stringify(this.model ? { chunks: texts, model: this.model } : { chunks: texts }),
-    }), this.relaxTls || isInsecureTlsAllowed());
+    }), this.relaxTls || isInsecureTlsAllowed()).catch(error => {
+      throw embeddingTransportError(error);
+    });
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
@@ -389,7 +408,7 @@ export class EmbeddingService implements Embedder {
       throw new EmbeddingResponseError(message);
     }
 
-    const json = (await response.json()) as { vectors?: number[][] };
+    const json = (await readEmbeddingResponse(response)) as { vectors?: number[][] };
     if (!Array.isArray(json.vectors)) {
       throw new Error(`Unexpected embedder response: missing "vectors" array (from ${url})`);
     }

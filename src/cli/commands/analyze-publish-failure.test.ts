@@ -81,7 +81,7 @@ describe('analyze --embed: a failed index publication is reported as a publicati
     expect(printed).toMatch(/Built keyword \(BM25\) search index/);
   });
 
-  it.each([429, 500, 401])('continues analysis after embedding HTTP %i with a current searchable index', async (status) => {
+  it.each([429, 500, 401, 'connection reset'])('continues analysis after embedding failure %s with a current searchable index', async (status) => {
     qdrant.intercept = undefined;
     const specs = join(root, 'openspec', 'specs', 'ledger');
     await mkdir(specs, { recursive: true });
@@ -101,7 +101,10 @@ describe('analyze --embed: a failed index publication is reported as a publicati
     expect(previous.backend).toBe('qdrant');
     expect(previous.analysis_fingerprint).toBe(basis);
     const healthy = qdrant.fallback;
-    const refuse = vi.fn(async () => Response.json({ error: 'Model server temporarily unavailable' }, { status }));
+    const refuse = vi.fn(async () => {
+      if (typeof status === 'string') throw new TypeError(status);
+      return Response.json({ error: 'Model server temporarily unavailable' }, { status });
+    });
     qdrant.fallback = refuse;
     await writeFile(join(root, 'a.ts'), 'export function revisedLedger() { return "newledgerphrase"; }\n');
     await writeFile(join(specs, 'spec.md'), '## Requirements\n### Requirement: Revised ledger\nThe ledger SHALL support newguarantee.\n');
@@ -115,7 +118,7 @@ describe('analyze --embed: a failed index publication is reported as a publicati
     const currentBasis = publishedAnalysisFingerprint(output);
     expect(currentBasis).not.toBe(basis);
     expect(process.exitCode).toBeUndefined();
-    expect(refuse).toHaveBeenCalledTimes(1);
+    expect(refuse).toHaveBeenCalledTimes(2);
     vi.stubEnv('OPENLORE_PINNED_INDEX', '1');
 
     const changed = await VectorIndex.search(output, 'revisedLedger', null);

@@ -87,7 +87,7 @@ describe('shared analysis index builder', () => {
     expect(result.degraded[0].reason).toContain(failure);
     expect(vectorBuild).toHaveBeenCalledTimes(1);
     expect(specBuild).toHaveBeenCalledWith(OUTPUT, expect.any(String), embedder,
-      expect.any(String), expect.any(String), null, failure);
+      expect.any(String), expect.any(String), null);
   });
 
   it('falls back to keyword indexes and discloses resolver failure', async () => {
@@ -117,7 +117,7 @@ describe('shared analysis index builder', () => {
     });
     expect(specBuild).toHaveBeenCalledWith(
       OUTPUT, join(ROOT, 'docs', 'specs', 'specs'), null,
-      join(OUTPUT, 'mapping.json'), join(ROOT, 'docs', 'specs', 'decisions'), null, undefined,
+      join(OUTPUT, 'mapping.json'), join(ROOT, 'docs', 'specs', 'decisions'), null,
     );
   });
 

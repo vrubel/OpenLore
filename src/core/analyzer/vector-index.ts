@@ -1901,8 +1901,12 @@ export class VectorIndex {
       ...(vocabularyContentStamp ? { vocabularyContentStamp } : {}),
     });
 
-    // Invalidate search caches — index was just rebuilt
-    confinedRmSync(outputWriteRoot(outputDir), join(outputDir, BEHIND_FILE), { force: true });
+    // Keep a recoverable refusal visible even when the next reindex has an empty delta.
+    if (embeddingFailure) {
+      await VectorIndex.refused(outputDir, new VectorIndexRebuildRequired('vectors-behind', embeddingFailure));
+    } else {
+      confinedRmSync(outputWriteRoot(outputDir), join(outputDir, BEHIND_FILE), { force: true });
+    }
     _degradedFallback.delete(dbPath);
     invalidateDbPathCaches(dbPath);
 
@@ -2348,7 +2352,7 @@ export class VectorIndex {
     if (existsSync(behind)) {
       const earlier = await readFile(behind, 'utf-8').then(raw => String(JSON.parse(raw)?.detail ?? ''), () => '');
       return new VectorIndexRebuildRequired('vectors-behind',
-        'An earlier incremental update could not reach the saved semantic index' + (earlier ? ` (${earlier})` : '') + ', so it lacks those changes.');
+        'An earlier update left the semantic index incomplete' + (earlier ? ` (${earlier})` : '') + '.');
     }
     const { identity } = await openStoredVectorIndex(join(outputDir, DB_FOLDER), TABLE_NAME);
     // --no-embed still checks that the stored index is readable and in sync.

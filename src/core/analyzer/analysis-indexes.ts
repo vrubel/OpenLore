@@ -195,7 +195,6 @@ function embeddingRecoveryReason(reason: string): string {
 async function buildSpecIndexWithEmbedder(
   options: BuildSpecIndexOptions,
   embedder: Embedder | null,
-  priorEmbeddingFailure?: string,
 ): Promise<{ status: 'built' | 'skipped'; embeddingFailure?: string }> {
   const emit = (event: IndexReport): void => options.reporter?.report(event);
   emit({ index: 'spec', status: 'start' });
@@ -212,7 +211,6 @@ async function buildSpecIndexWithEmbedder(
     join(options.outputPath, 'mapping.json'),
     join(openspecRoot, OPENSPEC_DECISIONS_SUBDIR),
     publishedAnalysisFingerprint(options.outputPath),
-    priorEmbeddingFailure,
   );
   if (embeddingFailure) emit({ index: 'spec', status: 'degraded', detail: embeddingRecoveryReason(embeddingFailure) });
   emit({ index: 'spec', status: 'complete' });
@@ -488,7 +486,6 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
     degraded: [],
   };
   let specSkipDetail: string | undefined;
-  let priorEmbeddingFailure: string | undefined;
   let embedder: Embedder | null = null;
   if (!options.keywordOnly) {
     try {
@@ -537,10 +534,9 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
           options.config?.filePolicies ? new FilePolicyResolver(options.config.filePolicies) : undefined,
           basis,
         );
-        priorEmbeddingFailure = built.embeddingFailure;
-        result.functionIndex = priorEmbeddingFailure ? 'degraded' : 'built';
-        if (priorEmbeddingFailure) {
-          const reason = embeddingRecoveryReason(priorEmbeddingFailure);
+        result.functionIndex = built.embeddingFailure ? 'degraded' : 'built';
+        if (built.embeddingFailure) {
+          const reason = embeddingRecoveryReason(built.embeddingFailure);
           result.degraded.push({ index: 'function', reason });
           emit({ index: 'function', status: 'degraded', detail: reason });
         }
@@ -619,7 +615,7 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
   }
 
   try {
-    const specBuild = await buildSpecIndexWithEmbedder(options, embedder, priorEmbeddingFailure);
+    const specBuild = await buildSpecIndexWithEmbedder(options, embedder);
     result.specIndex = specBuild.status;
     if (specBuild.embeddingFailure) {
       result.degraded.push({ index: 'spec', reason: embeddingRecoveryReason(specBuild.embeddingFailure) });

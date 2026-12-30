@@ -40,6 +40,7 @@ import {
 } from '../../constants.js';
 import { EdgeStore } from '../../core/services/edge-store.js';
 import { FileWalker, ROOT_IGNORE_FILES } from '../../core/analyzer/file-walker.js';
+import { SpecVectorIndex } from '../../core/analyzer/spec-vector-index.js';
 import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
 import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vector-index.js';
 import { configuredEmbedder } from '../../core/analyzer/index-capabilities.js';
@@ -169,7 +170,9 @@ export const reindexCommand = new Command('reindex')
       const embed = options.embed ?? true;
       const blocker = await VectorIndex.incrementalUpdateBlocker(
         outputPath, embed ? await configuredEmbedder(rootPath).catch(() => null) : null, embed,
-      );
+      ) ?? (embed && SpecVectorIndex.embeddingsPending(outputPath)
+        ? new VectorIndexRebuildRequired('vectors-behind', 'An earlier update left the specification embeddings incomplete.')
+        : null);
       // The text says what this run did to the vector index: deletions may have been
       // published before a change was refused.
       const failVectorIndex = (cause: string, published: boolean, report: Record<string, unknown>): void => {

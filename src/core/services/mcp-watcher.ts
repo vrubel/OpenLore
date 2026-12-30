@@ -1580,7 +1580,7 @@ export class McpWatcher {
 
   /** Republish the function table from the whole current graph, reusing cached vectors. */
   private async rebuildFunctionIndex(opts: BatchOptions): Promise<void> {
-    const { VectorIndex } = await import('../analyzer/vector-index.js');
+    const { VectorIndex, VectorIndexRebuildRequired } = await import('../analyzer/vector-index.js');
     if (!VectorIndex.exists(this.outputPath)) return;
     const context = await this.loadContext();
     const graph = context?.callGraph;
@@ -1596,13 +1596,19 @@ export class McpWatcher {
     }
     const basis = opts.fingerprint ? await opts.fingerprint() : publishedAnalysisFingerprint(this.outputPath);
     try {
-      await VectorIndex.build(
+      const { embeddingFailure } = await VectorIndex.build(
         this.outputPath, graph.nodes, context.signatures ?? [],
         new Set(graph.hubFunctions.map(f => f.id)), new Set(graph.entryPoints.map(f => f.id)),
         embedSvc, fileContents, /* incremental */ true, basis, graph.edges, undefined,
         cfg?.filePolicies ? new FilePolicyResolver(cfg.filePolicies) : undefined,
       );
       this.vectorPublished = true;
+      if (embeddingFailure) {
+        await recordIndexEmbedFailure(this.outputPath, { reason: sanitizeForTerminal(embeddingFailure) });
+        this.refusedVectorUpdate(new VectorIndexRebuildRequired('vectors-behind', embeddingFailure));
+      } else {
+        await clearIndexEmbedFailure(this.outputPath);
+      }
     } catch (err) {
       if (!this.refusedVectorUpdate(err)) throw err;
     }

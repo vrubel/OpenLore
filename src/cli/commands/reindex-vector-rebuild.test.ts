@@ -19,12 +19,15 @@ import { EdgeStore } from '../../core/services/edge-store.js';
 import { computePortableFingerprint } from '../../core/services/mcp-handlers/utils.js';
 import { McpWatcher } from '../../core/services/mcp-watcher.js';
 import { VectorIndex, _resetVectorIndexCachesForTesting } from '../../core/analyzer/vector-index.js';
+import { readIndexReceipt } from '../../core/analyzer/analysis-indexes.js';
+import { SpecVectorIndex } from '../../core/analyzer/spec-vector-index.js';
 import { openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
 import { CallGraphBuilder, type FunctionNode } from '../../core/analyzer/call-graph.js';
 import { detectLanguage, extractSignatures } from '../../core/analyzer/signature-extractor.js';
 import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
-import type { EmbeddingService } from '../../core/analyzer/embedding-service.js';
+import { EmbeddingService } from '../../core/analyzer/embedding-service.js';
 import { reindexCommand } from './reindex.js';
+import { analyzeCommand, runAnalysis } from './analyze.js';
 
 const DIM = 4;
 const vector = (text: string) => [text.length % 5 + 1, 1, 2, 3];
@@ -110,6 +113,82 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   _resetVectorIndexCachesForTesting();
   await rm(root, { recursive: true, force: true });
+});
+
+it.each(['functions', 'specs'])('requests a full semantic refresh with no source changes after an embedding outage in %s', async (failedTable) => {
+  await seedAnalysis();
+  await writeFile(join(root, '.gitignore'), '.openlore/\n');
+  await writeFile(join(root, '.openlore', 'config.json'), JSON.stringify({
+    version: '1.0.0', projectType: 'nodejs', openspecPath: './openspec',
+    analysis: { maxFiles: 100000, includePatterns: [], excludePatterns: [] },
+    generation: { provider: 'openai', model: 'unused', domains: 'auto' },
+    createdAt: '2026-12-30T00:00:00Z', lastRun: null,
+  }));
+  const specs = join(root, 'openspec', 'specs', 'ledger');
+  await mkdir(specs, { recursive: true });
+  await writeFile(join(specs, 'spec.md'), '## Requirements\n### Requirement: Original ledger\nThe ledger SHALL support oldfield.\n');
+  git(['add', '-A']);
+  git(['commit', '-qm', 'index inputs']);
+  const originalFetch = fetch;
+  const previousCwd = process.cwd();
+  process.chdir(root);
+  const logs = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const previousExit = process.exitCode;
+  try {
+    process.exitCode = 0;
+    await analyzeCommand.parseAsync(['--embed', '--force'], { from: 'user' });
+    expect((await openStoredVectorIndex(vectorDir(), 'functions')).identity.dim).toBe(DIM);
+    await writeFile(join(root, 'a.ts'), 'export function revisedLedger() { return "freshline"; }\n');
+    await writeFile(join(specs, 'spec.md'), '## Requirements\n### Requirement: Revised ledger\nThe ledger SHALL support newfield.\n');
+    git(['add', 'a.ts', 'openspec']);
+    git(['commit', '-qm', 'revised inputs']);
+    const base = git(['rev-parse', 'HEAD']);
+    const request = vi.fn<typeof fetch>()
+      .mockImplementation(originalFetch)
+      .mockImplementationOnce(failedTable === 'functions'
+        ? async () => Response.json({ error: 'Engine is warming up' }, { status: 500 })
+        : originalFetch);
+    if (failedTable === 'specs') request.mockImplementationOnce(async () => Response.json({ error: 'Engine is warming up' }, { status: 500 }));
+    vi.stubGlobal('fetch', request);
+    await analyzeCommand.parseAsync(['--embed', '--force'], { from: 'user' });
+    expect(Number(process.exitCode)).toBe(0);
+    expect((await openStoredVectorIndex(vectorDir(), failedTable)).identity.dim).toBe(0);
+    vi.stubGlobal('fetch', originalFetch);
+    const retry = await runReindex(['--since', base]);
+    expect(retry.exitCode).toBe(1);
+    expect(retry.stderr).toMatch(/openlore analyze --embed --force/);
+    expect((await openStoredVectorIndex(vectorDir(), failedTable === 'functions' ? 'specs' : 'functions')).identity.dim).toBe(DIM);
+    expect((await TextLineIndex.searchText(analysisDir, 'freshline'))[0].filePath).toBe('a.ts');
+    expect((await SpecVectorIndex.search(analysisDir, 'newfield', null))[0].record.title).toContain('Revised ledger');
+    await analyzeCommand.parseAsync(['--embed', '--force'], { from: 'user' });
+    expect((await openStoredVectorIndex(vectorDir(), failedTable)).identity.dim).toBe(DIM);
+    expect((await runReindex(['--since', base])).exitCode).toBe(0);
+  } finally {
+    process.exitCode = previousExit;
+    logs.mockRestore();
+    process.chdir(previousCwd);
+  }
+});
+
+it('records the provider error when the watcher rebuilds the full function table', async () => {
+  await seedAnalysis();
+  const base = git(['rev-parse', 'HEAD']);
+  await runAnalysis(root, analysisDir, { maxFiles: 1_000, include: [], exclude: [] });
+  const embedder = new EmbeddingService({ baseUrl: 'http://embed.test/v1', model: 'embed-model' });
+  const previous = { id: 'a.ts::previous', name: 'previous', filePath: 'a.ts', language: 'TypeScript',
+    isAsync: false, signature: 'export function previous()', fanIn: 0, fanOut: 0 } as FunctionNode;
+  // The graph describes foo, but the older table has no reusable vector for it.
+  await VectorIndex.build(analysisDir, [previous], [], new Set(), new Set(), embedder);
+  await writeFile(join(analysisDir, 'reindex-pending.json'), JSON.stringify({
+    baseRef: base, dirty: [], searchRebuildRequired: true,
+  }));
+  const fail = vi.fn(async () => Response.json({ error: 'Engine is warming up' }, { status: 500 }));
+  vi.stubGlobal('fetch', fail);
+  const result = await runReindex(['--since', base]);
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toMatch(/500.*warming up/);
+  expect((await readIndexReceipt(analysisDir))?.embedFailure?.reason).toContain('500');
+  expect(fail).toHaveBeenCalledTimes(1);
 });
 
 describe('D2: reindex on an index it cannot update semantically', () => {

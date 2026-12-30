@@ -567,6 +567,11 @@ async function parseAdrFiles(decisionsDir: string): Promise<AdrRecord[]> {
 // ============================================================================
 
 export class SpecVectorIndex {
+  static embeddingsPending(outputDir: string): boolean {
+    const state = readSpecMeta(outputDir);
+    return state.kind === 'current' && state.meta.embeddingsPending === true;
+  }
+
   /**
    * Discover all spec.md files under specsDir, parse them, enrich with mapping,
    * embed, and write to LanceDB table "specs".
@@ -582,7 +587,6 @@ export class SpecVectorIndex {
     mappingJsonPath?: string,
     decisionsDir?: string,
     analysisFingerprint: string | null = publishedAnalysisFingerprint(outputDir),
-    priorEmbeddingFailure?: string,
   ): Promise<{ recordCount: number; hasEmbeddings: boolean; embeddingFailure?: string }> {
     const release = await acquireSpecIndexLock(outputDir);
     try {
@@ -593,7 +597,6 @@ export class SpecVectorIndex {
         mappingJsonPath,
         decisionsDir,
         analysisFingerprint,
-        priorEmbeddingFailure,
       );
     } finally {
       await release();
@@ -607,7 +610,6 @@ export class SpecVectorIndex {
     mappingJsonPath?: string,
     decisionsDir?: string,
     analysisFingerprint: string | null = null,
-    priorEmbeddingFailure?: string,
   ): Promise<{ recordCount: number; hasEmbeddings: boolean; embeddingFailure?: string }> {
 
     // Load mapping index (optional)
@@ -758,17 +760,13 @@ export class SpecVectorIndex {
     }
 
     // Every section or ADR keeps its primary text and stable logical id.
-    let embeddingFailure = priorEmbeddingFailure;
-    let vectors: EmbeddingPart[][] = [];
-    if (!embeddingFailure) {
-      try {
-        vectors = await embedIndexTexts(embedSvc, records.map(record => record.text));
-      } catch (error) {
-        if (!(error instanceof EmbeddingResponseError)) throw error;
-        embeddingFailure = error.message;
-      }
-    }
-    if (embeddingFailure) {
+    let embeddingFailure: string | undefined;
+    let vectors: EmbeddingPart[][];
+    try {
+      vectors = await embedIndexTexts(embedSvc, records.map(record => record.text));
+    } catch (error) {
+      if (!(error instanceof EmbeddingResponseError)) throw error;
+      embeddingFailure = error.message;
       const cached = await readReusableEmbeddingParts(dbPath, TABLE_NAME, embedSvc.modelName, indexKey);
       vectors = records.map(record => cached.get(embeddingInputKey(record.id, record.text)) ?? []);
     }
