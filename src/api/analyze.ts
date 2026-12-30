@@ -40,7 +40,8 @@ function analysisReporter(onProgress: ProgressCallback | undefined): { report(ev
 
 function indexReporter(onProgress: ProgressCallback | undefined): { report(event: IndexReport): void } {
   return { report(event): void {
-    progress(onProgress, `${event.index} index`, event.status === 'warning' ? 'progress' : event.status, event.detail);
+    const status = event.status === 'warning' || event.status === 'degraded' ? 'progress' : event.status;
+    progress(onProgress, `${event.index} index`, status, event.detail);
   } };
 }
 
