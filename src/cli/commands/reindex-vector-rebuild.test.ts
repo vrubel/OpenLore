@@ -115,7 +115,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-it.each(['functions', 'specs'])('requests a full semantic refresh with no source changes after an embedding outage in %s', async (failedTable) => {
+it.each(['functions', 'specs'] as const)('requests a full semantic refresh with no source changes after an embedding outage in %s', async (failedTable) => {
   await seedAnalysis();
   await writeFile(join(root, '.gitignore'), '.openlore/\n');
   await writeFile(join(root, '.openlore', 'config.json'), JSON.stringify({
