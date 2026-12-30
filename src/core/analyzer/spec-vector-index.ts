@@ -24,10 +24,11 @@ import { fileExists } from '../../utils/command-helpers.js';
 import { isConfinedPath, outputWriteRoot, readFileConfined } from '../../utils/path-confinement.js';
 import { readSpecFolderNames } from '../spec-sources/openspec.js';
 import { specRowProse } from './spec-row-text.js';
-import type { Embedder } from './embedding-service.js';
+import { embedIndexTexts, type Embedder } from './embedding-service.js';
 import {
   IndexUnavailable, hasStoredVectorIndex, needsGeneration, openStoredVectorIndex, publishVectorIndex,
   publishedAnalysisFingerprint, usesStoredBackend, type VectorRecord, type StoredIndex,
+  embeddingIndexKey, embeddingRows, isPrimaryEmbeddingRow,
 } from './vector-store.js';
 import { searchVector, type SearchStatus } from './index-capabilities.js';
 import { isPathAllowed } from '../services/mcp-handlers/root-allowlist.js';
@@ -119,6 +120,7 @@ interface SpecIndexMeta {
   /** SHA-256 of every persisted search-relevant field, including dense vectors. */
   tableDigest: string;
   analysisFingerprint?: string | null;
+  embeddingKey?: string;
 }
 
 export interface SpecIndexFreshness {
@@ -270,6 +272,7 @@ function isCurrentSpecMeta(value: unknown): value is SpecIndexMeta {
     && typeof meta.recordsDigest === 'string' && /^[a-f0-9]{64}$/.test(meta.recordsDigest)
     && typeof meta.recordCount === 'number' && Number.isInteger(meta.recordCount) && meta.recordCount > 0
     && typeof meta.tableDigest === 'string' && /^[a-f0-9]{64}$/.test(meta.tableDigest)
+    && (meta.embeddingKey === undefined || (typeof meta.embeddingKey === 'string' && /^[a-f0-9]{64}$/.test(meta.embeddingKey)))
     && (meta.hasEmbeddings ? meta.dim > 0 : meta.dim === 0 && meta.model === null);
 }
 
@@ -325,6 +328,7 @@ function digestPersistedSpecRows(rows: readonly Record<string, unknown>[]): stri
     text: String(row.text ?? ''),
     linkedFiles: String(row.linkedFiles ?? ''),
     vector: row.vector == null ? null : Array.from(row.vector as ArrayLike<number>),
+    ...(typeof row.partStart === 'number' ? { partStart: row.partStart, partEnd: row.partEnd } : {}),
   })).sort();
   const hash = createHash('sha256');
   hash.update(`persisted-spec-records-v1\n${canonical.length}\n`);
@@ -335,7 +339,7 @@ function digestPersistedSpecRows(rows: readonly Record<string, unknown>[]): stri
 function storedSpecTable(index: StoredIndex) {
   return {
     version: async () => index.cacheKey,
-    query: () => ({ toArray: () => index.backend.loadAll() }),
+    query: () => ({ toArray: () => index.backend.loadAll({ includeParts: true }) }),
     schema: async () => ({ fields: index.identity.dim ? [{ name: 'vector' }] : [] }),
   };
 }
@@ -693,7 +697,8 @@ export class SpecVectorIndex {
     }
 
     const dbPath = specDbPath(outputDir);
-    const portable = needsGeneration(dbPath, TABLE_NAME, analysisFingerprint);
+    const indexKey = embeddingIndexKey(embedSvc);
+    const portable = indexKey !== undefined || needsGeneration(dbPath, TABLE_NAME, analysisFingerprint);
     const recordsDigest = digestSpecRecords(records);
     const metaState = readSpecMeta(outputDir);
 
@@ -708,6 +713,7 @@ export class SpecVectorIndex {
       && metaState.meta.recordCount === records.length
       && metaState.meta.hasEmbeddings === Boolean(embedSvc)
       && metaState.meta.model === (embedSvc?.modelName ?? null)
+      && metaState.meta.embeddingKey === indexKey
       && SpecVectorIndex.exists(outputDir)
       && await SpecVectorIndex._tableMatchesDigest(outputDir, metaState.meta)) {
       // A verified no-op rebuild is still an authoritative freshness check.
@@ -718,7 +724,7 @@ export class SpecVectorIndex {
 
     const persist = async (rows: Record<string, unknown>[], model: string | null) => {
       if (portable) {
-        await publishVectorIndex(dbPath, TABLE_NAME, rows as VectorRecord[], model, analysisFingerprint);
+        await publishVectorIndex(dbPath, TABLE_NAME, rows as VectorRecord[], model, analysisFingerprint, 0, indexKey);
         return storedSpecTable(await openStoredVectorIndex(dbPath, TABLE_NAME));
       }
       const db = await connectIndexDb(dbPath);
@@ -746,37 +752,33 @@ export class SpecVectorIndex {
       return { recordCount: records.length, hasEmbeddings: false };
     }
 
-    // Batch-embed
-    const texts = records.map(r => r.text);
-    const vectors = await embedSvc.embed(texts);
-
+    // Every section or ADR keeps its primary text and stable logical id.
+    const vectors = await embedIndexTexts(embedSvc, records.map(record => record.text));
     if (vectors.length !== records.length) {
       throw new Error(`Embedding count mismatch: expected ${records.length}, got ${vectors.length}`);
     }
-
-    const fullRecords: SpecRecord[] = records.map((r, i) => ({
-      ...r,
-      vector: vectors[i],
-    }));
-
-    const table = await persist(fullRecords as unknown as VectorRecord[], embedSvc.modelName);
+    const fullRecords = records.flatMap((record, i) => embeddingRows(record, vectors[i], indexKey !== undefined)
+      .map(row => isPrimaryEmbeddingRow(row) ? row : { ...row, linkedFiles: '[]' }));
+    const dim = fullRecords.find(record => record.vector)?.vector?.length ?? 0;
+    const model = dim ? embedSvc.modelName ?? null : null;
+    const table = await persist(fullRecords, model);
     const persistedRows = await table.query().toArray() as Record<string, unknown>[];
-
     const meta: SpecIndexMeta = {
-      hasEmbeddings: true,
-      dim: fullRecords[0]?.vector.length ?? 0,
-      model: embedSvc.modelName ?? null,
+      hasEmbeddings: dim > 0,
+      dim,
+      model,
       builtAt: new Date().toISOString(),
       schemaVersion: META_SCHEMA_VERSION,
       recordsDigest,
       analysisFingerprint,
-      recordCount: fullRecords.length,
+      recordCount: records.length,
       tableDigest: digestPersistedSpecRows(persistedRows),
+      ...(dim && indexKey ? { embeddingKey: indexKey } : {}),
     };
     await writeSpecMeta(outputDir, meta);
     await SpecVectorIndex._rememberVerifiedTable(outputDir, table, meta);
 
-    return { recordCount: fullRecords.length, hasEmbeddings: true };
+    return { recordCount: records.length, hasEmbeddings: dim > 0 };
   }
 
   /**
@@ -969,6 +971,15 @@ export class SpecVectorIndex {
         matchEvidence: vectorMatchEvidence(3),
       };
     });
+    if (stored?.identity.hasKeywordOnlyRows) {
+      const lexical = await SpecVectorIndex._bm25Only(
+        outputDir, table, query, limit, domain, section, traceCandidates, vocabularyExpansion, true,
+      );
+      return {
+        results: [...lexical, ...results].slice(0, traceCandidates ? undefined : limit),
+        retrievalMode: 'semantic',
+      };
+    }
     return { results, retrievalMode: 'semantic' };
   }
 
@@ -986,8 +997,10 @@ export class SpecVectorIndex {
     section?: string,
     traceCandidates = false,
     vocabularyExpansion = true,
+    onlyWithoutVectors = false,
   ): Promise<SpecSearchResult[]> {
-    const allRows = await table.query().toArray() as Record<string, unknown>[];
+    const allRows = (await table.query().toArray()).filter(row =>
+      isPrimaryEmbeddingRow(row) && (!onlyWithoutVectors || row.vector == null));
     const corpus = buildBm25Corpus(
       allRows.map(r => ({ id: r.id as string, text: r.text as string }))
     );
@@ -1175,16 +1188,18 @@ export class SpecVectorIndex {
       if (cached?.metaDigest === metaDigest && cached.tableVersion === tableVersion) return true;
 
       const rows = await table.query().toArray() as Record<string, unknown>[];
-      if (rows.length !== meta.recordCount) return false;
+      const originals = rows.filter(isPrimaryEmbeddingRow);
+      if (originals.length !== meta.recordCount) return false;
       const vectorLengths = rows.map(row => row.vector == null
         ? null
         : Array.from(row.vector as ArrayLike<number>).length);
       if (meta.hasEmbeddings) {
-        if (meta.dim <= 0 || vectorLengths.some(length => length !== meta.dim)) return false;
+        if (meta.dim <= 0 || vectorLengths.every(length => length === null)
+          || vectorLengths.some(length => length !== meta.dim && !(meta.embeddingKey && length === null))) return false;
       } else if (meta.dim !== 0 || vectorLengths.some(length => length !== null)) {
         return false;
       }
-      const records = rows.map(row => ({
+      const records = originals.map(row => ({
         id: String(row.id ?? ''),
         domain: String(row.domain ?? ''),
         section: String(row.section ?? ''),

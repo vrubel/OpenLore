@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { connectIndexDb } from './lance-db.js';
+import type { Embedder, EmbeddingPart } from './embedding-service.js';
 import {
   assertDatabaseConfined, confinedMkdirSync, confinedOpen, confinedRenameSync, confinedRmSync,
   confinedWriteFileSync, outputWriteRoot,
@@ -16,6 +17,8 @@ export interface VectorRecord extends Record<string, unknown> {
   id: string;
   text: string;
   vector: number[];
+  partStart?: number;
+  partEnd?: number;
 }
 
 type DenseFilter = (row: Record<string, unknown>) => boolean;
@@ -23,8 +26,8 @@ type DenseFilter = (row: Record<string, unknown>) => boolean;
 export interface VectorBackend {
   /** Полная перезапись хранилища (overwrite). */
   build(records: VectorRecord[]): Promise<void>;
-  /** Все строки (id + поля payload + vector как number[]) — для BM25-корпуса и инкрементального кэша. */
-  loadAll(): Promise<Record<string, unknown>[]>;
+  /** One row per source for readers. Publication and cache reuse can request the raw embedding points. */
+  loadAll(options?: { includeParts?: boolean }): Promise<Record<string, unknown>[]>;
   /** Optional batch reader for large local text tables. */
   openReadTable?(): Promise<Pick<import('@lancedb/lancedb').Table, 'query' | 'countRows' | 'version'>>;
   /** Dense ANN: best-first, каждая строка несёт `_distance` (меньше = ближе). */
@@ -73,6 +76,8 @@ export interface IndexIdentity {
   source_sha256: string | null;
   model: string | null;
   dim: number;
+  embeddingKey?: string;
+  hasKeywordOnlyRows?: true;
 }
 
 interface Descriptor extends IndexIdentity {
@@ -84,7 +89,8 @@ interface Descriptor extends IndexIdentity {
   count: number;
   analysis_fingerprint: string | null;
   distance: 'Cosine' | null;
-  embedding_input: 'text-24000-v1' | null;
+  embedding_input: 'text-24000-v1' | 'text-parts-v2' | null;
+  embedding_key?: string;
 }
 
 export interface IndexIssue {
@@ -115,6 +121,66 @@ export function embeddingModelMatch(stored: string | null | undefined, configure
  */
 export function embeddingVectorsReusable(stored: string | null | undefined, configured: string | null | undefined): boolean {
   return embeddingModelMatch(stored, configured) === 'same' || (!stored && !configured);
+}
+
+/** A new algorithm or changed model budget must not reuse previously truncated vectors. */
+export function embeddingIndexKey(embedder: Embedder | null | undefined): string | undefined {
+  if (!embedder?.embedIndexTexts) return undefined;
+  return createHash('sha256').update(embedder.indexEmbeddingKey ?? 'text-parts-v2').digest('hex');
+}
+
+/** The first point is the sole copy of the logical text. Additional points keep offsets and vectors. */
+export function embeddingRows<T extends { id: string; text: string }>(
+  record: T, parts: readonly EmbeddingPart[] | null, adaptive: boolean,
+): Array<T & { vector: number[] | null; partStart?: number; partEnd?: number }> {
+  if (!parts?.length) {
+    return [{ ...record, vector: null, ...(adaptive ? { partStart: 0, partEnd: 0 } : {}) }];
+  }
+  if (adaptive) {
+    let end = 0;
+    for (const part of parts) {
+      if (!Number.isSafeInteger(part.end) || part.start !== end || part.end < part.start || part.end > record.text.length) {
+        throw new Error('Embedding intervals do not cover the input in order.');
+      }
+      end = part.end;
+    }
+    if (end !== record.text.length || (parts.length > 1 && parts.some(part => part.start === part.end))) {
+      throw new Error('Embedding intervals do not cover the entire input.');
+    }
+  }
+  return parts.map(part => ({
+    ...record,
+    text: part.start === 0 ? record.text : '',
+    vector: part.vector,
+    ...(adaptive ? { partStart: part.start, partEnd: part.end } : {}),
+  }));
+}
+
+export const isPrimaryEmbeddingRow = (row: Record<string, unknown>): boolean => !(Number(row.partStart) > 0);
+
+const pointKey = (row: Pick<VectorRecord, 'id' | 'partStart' | 'partEnd'>): string => isPrimaryEmbeddingRow(row)
+  ? row.id
+  : '\u0000' + JSON.stringify([row.id, row.partStart, row.partEnd]);
+
+/** Keep the best-ranked chunk for each logical object before applying the result limit. */
+export function distinctEmbeddingRows<T extends Record<string, unknown>>(rows: readonly T[]): T[] {
+  const seen = new Set<unknown>();
+  return rows.filter(row => {
+    if (seen.has(row.id)) return false;
+    seen.add(row.id);
+    return true;
+  });
+}
+
+function originalEmbeddingRows(
+  hits: readonly Record<string, unknown>[], primary: ReadonlyMap<unknown, Record<string, unknown>>,
+): Record<string, unknown>[] {
+  return hits.map(row => {
+    if (isPrimaryEmbeddingRow(row)) return row;
+    const source = primary.get(row.id);
+    if (!source) throw new IndexUnavailable('index-invalid', 'A matching embedding part has no source record.');
+    return { ...source, _distance: row._distance };
+  });
 }
 
 export class IndexUnavailable extends Error {
@@ -222,7 +288,10 @@ function readDescriptor(db: string, table: IndexTable): Descriptor | null {
       (d.model !== null && (typeof d.model !== 'string' || !d.model)) ||
       (d.dim === 0
         ? d.distance !== null || d.model !== null || d.embedding_input !== null
-        : d.distance !== 'Cosine' || d.embedding_input !== 'text-24000-v1') ||
+        : d.distance !== 'Cosine' || !['text-24000-v1', 'text-parts-v2'].includes(d.embedding_input ?? '')) ||
+      (d.embedding_input === 'text-parts-v2'
+        ? typeof d.embedding_key !== 'string' || !SHA256.test(d.embedding_key)
+        : d.embedding_key !== undefined) ||
       (d.backend === 'qdrant' && (d.dim === 0 || d.count === 0))) {
     throw new IndexUnavailable('index-invalid', 'Invalid persisted search index descriptor.');
   }
@@ -270,7 +339,11 @@ export async function openStoredVectorIndex(
     if (descriptor) {
       kind = descriptor.backend;
       const { generation, source_sha256, model, dim } = descriptor;
-      const identity = { table, generation, source_sha256, model, dim };
+      const identity: IndexIdentity = {
+        table, generation, source_sha256, model, dim,
+        ...(descriptor.embedding_key ? { embeddingKey: descriptor.embedding_key } : {}),
+        ...(descriptor.keywordOnlyRows ? { hasKeywordOnlyRows: true } : {}),
+      };
       if (kind === 'qdrant') {
         if (pinned && (!descriptor.analysis_fingerprint ||
             publishedAnalysisFingerprint(dirname(db)) !== descriptor.analysis_fingerprint)) {
@@ -338,7 +411,7 @@ export function publishedAnalysisFingerprint(outputDir: string): string | null {
   return typeof hash === 'string' && SHA256.test(hash) ? hash : null;
 }
 
-/** Canonical input for the descriptor digest, in ascending record-id order. */
+/** Canonical input for the descriptor digest. */
 export function indexDigestRow(row: object): string {
   const fields = Object.entries(row).filter(([key, value]) => key !== 'vector' && value !== undefined)
     .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
@@ -347,7 +420,11 @@ export function indexDigestRow(row: object): string {
 
 function sourceDigest(records: Record<string, unknown>[]): string {
   const source = createHash('sha256');
-  for (const row of [...records].sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0)) {
+  const ordered = [...records].sort((a, b) => {
+    if (a.id !== b.id) return String(a.id) < String(b.id) ? -1 : 1;
+    return Number(a.partStart ?? 0) - Number(b.partStart ?? 0);
+  });
+  for (const row of ordered) {
     source.update(indexDigestRow(row));
   }
   return source.digest('hex');
@@ -369,7 +446,7 @@ interface StagedTextTable { stagePath: string; count: number; sourceSha256: stri
 
 export async function publishVectorIndex(
   db: string, table: IndexTable, input: VectorRecord[] | StagedTextTable, model: string | null, analysisFingerprint: string | null,
-  emptyDimension = 0,
+  emptyDimension = 0, embeddingKey?: string,
 ): Promise<void> {
   if (process.env.OPENLORE_PINNED_INDEX === '1') {
     throw new IndexUnavailable('index-invalid', 'A pinned index reader cannot publish search data.');
@@ -381,14 +458,15 @@ export async function publishVectorIndex(
     throw new Error('Invalid staged text table');
   }
   let records = Array.isArray(input) ? input : [];
-  // One record per id: Qdrant keeps one point per id, so the count and the source
+  // One record per physical point id, so the count and the source
   // digest must describe the set every backend stores. An exact repeat is stored
   // once; two different records with one id are a producer error, refused loudly
   // rather than losing one of them.
   const byId = new Map<string, VectorRecord>();
   for (const row of records) {
-    const prior = byId.get(row.id);
-    if (!prior) byId.set(row.id, row);
+    const key = pointKey(row);
+    const prior = byId.get(key);
+    if (!prior) byId.set(key, row);
     else if (JSON.stringify(prior) !== JSON.stringify(row)) {
       throw new IndexPublicationError(new Error(`Two different search records share the id "${row.id}"; ids must be unique before publication.`));
     }
@@ -416,8 +494,8 @@ export async function publishVectorIndex(
     ...(keywordOnlyRows && dim > 0 ? { keywordOnlyRows: true } : {}),
     source_sha256: staged?.sourceSha256 ?? sourceDigest(records), model: dim > 0 ? model || null : null, dim,
     analysis_fingerprint: analysisFingerprint, distance: dim > 0 ? 'Cosine' : null,
-    // EmbeddingService truncates each input at 24,000 characters before either transport.
-    embedding_input: dim > 0 ? 'text-24000-v1' : null,
+    embedding_input: dim > 0 ? (embeddingKey ? 'text-parts-v2' : 'text-24000-v1') : null,
+    ...(dim > 0 && embeddingKey ? { embedding_key: embeddingKey } : {}),
   };
   let previous: Descriptor | null;
   try {
@@ -526,24 +604,40 @@ class LanceBackend implements VectorBackend {
     return db.openTable(this.tableName);
   }
 
-  async loadAll(): Promise<Record<string, unknown>[]> {
+  async loadAll({ includeParts = false }: { includeParts?: boolean } = {}): Promise<Record<string, unknown>[]> {
     const table = await this.openReadTable();
     const rows = await table.query().toArray();
     for (const r of rows) if (r.vector) r.vector = Array.from(r.vector as ArrayLike<number>);
     checkRows(rows, this.expected, 'lance');
-    return rows;
+    return includeParts ? rows : rows.filter(isPrimaryEmbeddingRow);
   }
 
   async searchDense(queryVector: number[], limit: number, predicate?: string | null): Promise<Record<string, unknown>[]> {
     const table = await this.openReadTable();
     const { ANN_EF_MIN, ANN_REFINE_FACTOR } = await import('./vector-index.js');
-    let query = table.query().nearestTo(queryVector).distanceType('cosine')
-      .ef(Math.max(ANN_EF_MIN, limit * ANN_REFINE_FACTOR)).refineFactor(ANN_REFINE_FACTOR);
     if (this.expected?.keywordOnlyRows) {
       predicate = predicate ? '(' + predicate + ') AND keywordOnly = false' : 'keywordOnly = false';
     }
-    if (predicate) query = query.where(predicate);
-    return query.limit(limit).toArray();
+    const search = async (window: number): Promise<Record<string, unknown>[]> => {
+      let query = table.query().nearestTo(queryVector).distanceType('cosine')
+        .ef(Math.max(ANN_EF_MIN, window * ANN_REFINE_FACTOR)).refineFactor(ANN_REFINE_FACTOR);
+      if (predicate) query = query.where(predicate);
+      return query.limit(window).toArray();
+    };
+    if (this.expected?.embedding_input !== 'text-parts-v2') return search(limit);
+    let window = limit;
+    let hits: Record<string, unknown>[];
+    for (;;) {
+      const rows = await search(window);
+      hits = distinctEmbeddingRows(rows);
+      if (hits.length >= limit || rows.length < window || !(window < this.expected.count)) break;
+      window = Math.min(this.expected.count, window * 2);
+    }
+    const selected = hits.slice(0, limit);
+    const ids = selected.filter(row => !isPrimaryEmbeddingRow(row)).map(row => "'" + String(row.id).replaceAll("'", "''") + "'");
+    const primary: Record<string, unknown>[] = ids.length ? await table.query()
+      .where(`partStart = 0 AND id IN (${ids.join(', ')})`).toArray() : [];
+    return originalEmbeddingRows(selected, new Map(primary.map(row => [row.id, row])));
   }
 
   async inspect(expected: { dim: number; count?: number } | null, signal?: AbortSignal): Promise<number> {
@@ -613,7 +707,7 @@ export class FileBackend implements VectorBackend {
     }
   }
 
-  async loadAll(): Promise<Record<string, unknown>[]> {
+  async loadAll({ includeParts = false }: { includeParts?: boolean } = {}): Promise<Record<string, unknown>[]> {
     const file = assertPathAllowed(this.file, 'read');
     if (!this.required && !existsSync(file)) return [];
     const rows: Record<string, unknown>[] = [];
@@ -637,13 +731,13 @@ export class FileBackend implements VectorBackend {
     }
     for (const r of rows) if (r.vector) r.vector = Array.from(r.vector as ArrayLike<number>);
     checkRows(rows, this.expected, 'file');
-    return rows;
+    return includeParts ? rows : rows.filter(isPrimaryEmbeddingRow);
   }
 
   async searchDense(
     queryVector: number[], limit: number, _predicate?: string | null, accepts?: DenseFilter,
   ): Promise<Record<string, unknown>[]> {
-    const rows = await this.loadAll();
+    const rows = await this.loadAll({ includeParts: true });
     const qn = Math.sqrt(queryVector.reduce((s, v) => s + v * v, 0)) || 1;
     // _distance = 1 − cosine (меньше = ближе, как у Lance/Qdrant); записи без вектора уходят в конец.
     const scored = rows.filter(r => r.vector && (!accepts || accepts(r))).map((r) => {
@@ -656,7 +750,10 @@ export class FileBackend implements VectorBackend {
       return { r, _distance: 1 - cos };
     });
     scored.sort((a, b) => a._distance - b._distance);
-    return scored.slice(0, limit).map(({ r, _distance }) => ({ ...r, _distance }));
+    const ranked = scored.map(({ r, _distance }) => ({ ...r, _distance }));
+    if (this.expected?.embedding_input !== 'text-parts-v2') return ranked.slice(0, limit);
+    const primary = new Map(rows.filter(isPrimaryEmbeddingRow).map(row => [row.id, row]));
+    return originalEmbeddingRows(distinctEmbeddingRows(ranked).slice(0, limit), primary);
   }
 
   async inspect(expected: { dim: number; count?: number } | null, signal?: AbortSignal): Promise<number> {
@@ -720,6 +817,7 @@ class QdrantBackend implements VectorBackend {
           descriptor.version, descriptor.table, descriptor.generation, descriptor.source_sha256,
           descriptor.analysis_fingerprint, descriptor.model, descriptor.dim, descriptor.distance,
           descriptor.embedding_input, descriptor.count,
+          ...(descriptor.embedding_key ? [descriptor.embedding_key] : []),
         ])).digest('hex')
       : null;
   }
@@ -806,7 +904,7 @@ class QdrantBackend implements VectorBackend {
     if (created !== true) throw new IndexUnavailable('index-invalid', 'Qdrant did not create a new search generation.', 'qdrant');
     for (let i = 0; i < records.length; i += 256) {
       const points = records.slice(i, i + 256).map(({ vector, ...payload }) => ({
-        id: QdrantBackend.pid(payload.id), vector, payload: { ...payload, [PROOF_FIELD]: this.proof, [RECORD_FIELD]: sourceDigest([payload]) },
+        id: QdrantBackend.pid(pointKey(payload)), vector, payload: { ...payload, [PROOF_FIELD]: this.proof, [RECORD_FIELD]: sourceDigest([payload]) },
       }));
       const result = await this.req('PUT', '/points?wait=true', { points });
       if (result.status !== 'completed') throw new IndexUnavailable('index-invalid', 'Qdrant did not confirm the new index batch.', 'qdrant');
@@ -833,7 +931,7 @@ class QdrantBackend implements VectorBackend {
     return row;
   }
 
-  async loadAll(): Promise<Record<string, unknown>[]> {
+  async loadAll({ includeParts = false }: { includeParts?: boolean } = {}): Promise<Record<string, unknown>[]> {
     const out: Record<string, unknown>[] = [];
     const offsets = new Set<unknown>();
     let offset: unknown;
@@ -859,7 +957,7 @@ class QdrantBackend implements VectorBackend {
       throw new IndexUnavailable('collection-binding-mismatch', 'Qdrant returned an incomplete or mismatched search generation.', 'qdrant');
     }
     restoreKeywordRows(out, this.descriptor);
-    return out;
+    return includeParts ? out : out.filter(isPrimaryEmbeddingRow);
   }
 
   async searchDense(
@@ -874,9 +972,20 @@ class QdrantBackend implements VectorBackend {
       if (!Array.isArray(results) || results.some(point => !Number.isFinite(point?.score))) {
         throw new IndexUnavailable('index-invalid', 'Qdrant returned invalid search results.', 'qdrant');
       }
-      const matches = results.map(point => ({ ...this.row(point), _distance: 1 - point.score }))
+      const matches: Record<string, unknown>[] = results.map(point => ({ ...this.row(point), _distance: 1 - point.score }))
         .filter((row: Record<string, unknown>) => !row.keywordOnly && (!accepts || accepts(row)));
-      if (matches.length >= limit || results.length < window || !(window < count) || !window) return matches.slice(0, limit);
+      const adaptive = this.descriptor?.embedding_input === 'text-parts-v2';
+      const hits = adaptive ? distinctEmbeddingRows(matches) : matches;
+      if (hits.length >= limit || results.length < window || !(window < count) || !window) {
+        const selected = hits.slice(0, limit);
+        if (!adaptive) return selected;
+        const ids = selected.filter(row => !isPrimaryEmbeddingRow(row)).map(row => QdrantBackend.pid(String(row.id)));
+        if (ids.length === 0) return selected;
+        const originals = await this.req('POST', '/points', { ids, with_payload: true, with_vector: false });
+        if (!Array.isArray(originals)) throw new IndexUnavailable('index-invalid', 'Qdrant returned invalid source records.', 'qdrant');
+        const primary = new Map(originals.map(point => this.row(point)).filter(isPrimaryEmbeddingRow).map(row => [row.id, row]));
+        return originalEmbeddingRows(selected, primary);
+      }
       window = Math.min(count, window * 2);
     }
   }

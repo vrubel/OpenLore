@@ -24,7 +24,7 @@ import { resolveOpenspecDir } from '../../utils/openspec-dir.js';
 import { makeTempDir, outputWriteRoot, removeTempDir, safeJoin } from '../../utils/path-confinement.js';
 import { mapFilesBounded, readSourceCapped } from './bounded-file-scan.js';
 import type { LLMContext } from './artifact-generator.js';
-import type { Embedder } from './embedding-service.js';
+import { embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
 import {
   backgroundSemanticAllowed,
   embedderMode,
@@ -766,20 +766,24 @@ async function buildClaimedLocalVectors(
   const fileContents = await readIndexedSources(rootPath, nodes);
   const vocabularyExpansion = config?.retrieval?.vocabularyExpansion !== false;
 
-  const recorded = new Map<string, number[]>();
+  const recorded = new Map<string, EmbeddingPart[]>();
   const recorder: Embedder = {
     modelName: local.modelName,
-    async embed(texts) {
-      const vectors = await local.embed(texts);
-      texts.forEach((text, index) => recorded.set(text, vectors[index]));
-      return vectors;
+    indexEmbeddingKey: local.indexEmbeddingKey,
+    embed: texts => local.embed(texts),
+    async embedIndexTexts(texts) {
+      const parts = await embedIndexTexts(local, texts);
+      texts.forEach((text, index) => recorded.set(text, parts[index]));
+      return parts;
     },
   };
   const replay: Embedder = {
     modelName: local.modelName,
-    embed: texts => texts.every(text => recorded.has(text))
+    indexEmbeddingKey: local.indexEmbeddingKey,
+    embed: texts => local.embed(texts),
+    embedIndexTexts: texts => texts.every(text => recorded.has(text))
       ? Promise.resolve(texts.map(text => recorded.get(text)!))
-      : local.embed(texts),
+      : embedIndexTexts(local, texts),
   };
   const policyConfig = await import('../services/config-manager.js').then(m => m.readOpenLoreConfig(rootPath));
   const embeddingPolicy = policyConfig?.filePolicies ? new FilePolicyResolver(policyConfig.filePolicies) : undefined;

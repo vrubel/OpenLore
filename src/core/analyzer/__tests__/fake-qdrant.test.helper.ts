@@ -36,6 +36,7 @@ export interface FakeCollection {
 export interface FakeBody {
   vectors?: { size: number; distance: string };
   points?: FakePoint[];
+  ids?: Array<string | number>;
   vector?: number[];
   limit?: number;
   offset?: string | number | null;
@@ -132,6 +133,13 @@ export class FakeQdrant {
           collection.points.set(String(point.id), point);
         }
         return ok({ operation_id: this.calls.length, status: 'completed' });
+      case 'POST /points':
+        return ok((body.ids ?? []).map(id => collection.points.get(String(id))).filter(point => point !== undefined)
+          .map(point => ({
+            id: point.id,
+            ...(body.with_payload ? { payload: pick(point.payload, body.with_payload) } : {}),
+            ...(body.with_vector ? { vector: point.vector } : {}),
+          })));
       case 'POST /points/count':
         return ok({ count: collection.points.size });
       case 'POST /points/scroll': {
