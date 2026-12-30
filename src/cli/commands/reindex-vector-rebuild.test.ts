@@ -21,7 +21,7 @@ import { McpWatcher } from '../../core/services/mcp-watcher.js';
 import { VectorIndex, _resetVectorIndexCachesForTesting } from '../../core/analyzer/vector-index.js';
 import { readIndexReceipt } from '../../core/analyzer/analysis-indexes.js';
 import { SpecVectorIndex } from '../../core/analyzer/spec-vector-index.js';
-import { openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
+import { hasLancedb, openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
 import { CallGraphBuilder, type FunctionNode } from '../../core/analyzer/call-graph.js';
 import { detectLanguage, extractSignatures } from '../../core/analyzer/signature-extractor.js';
 import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
@@ -215,6 +215,10 @@ describe('ordinary analysis recovery', () => {
     expect(await SpecVectorIndex.build(analysisDir, docs, EmbeddingService.fromEnv())).toMatchObject({
       embeddingFailure: expect.stringContaining('401'),
     });
+    const keyword = await openStoredVectorIndex(vectorDir(), 'specs');
+    expect(keyword.kind).toBe(hasLancedb() ? 'lance' : 'file');
+    expect(keyword.identity).toMatchObject({ dim: 0, model: null });
+    expect((await SpecVectorIndex.search(analysisDir, 'archival', null))[0]?.record.text).toContain('archival');
     expect(SpecVectorIndex.embeddingsPending(analysisDir)).toBe(true);
     await rm(docs, { recursive: true });
     await SpecVectorIndex.clearPendingEmbeddingsIfMissing(analysisDir, docs);
@@ -231,6 +235,9 @@ describe('ordinary analysis recovery', () => {
     expect((await openStoredVectorIndex(vectorDir(), 'specs')).identity.dim).toBe(DIM);
     expect(SpecVectorIndex.embeddingsPending(analysisDir)).toBe(false);
     expect(provider).toHaveBeenCalledTimes(1);
+    const semantic = await SpecVectorIndex.searchWithFreshness(analysisDir, 'archival', EmbeddingService.fromEnv());
+    expect(semantic.retrievalMode).toBe('semantic');
+    expect(semantic.results[0]?.record.text).toContain('archival');
     expect((await runReindex(['--since', base])).exitCode).toBe(0);
     expect(git(['rev-parse', 'HEAD'])).toBe(base);
   });

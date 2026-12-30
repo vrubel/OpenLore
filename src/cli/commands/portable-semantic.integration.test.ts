@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { EmbeddingService } from '../../core/analyzer/embedding-service.js';
 import { searchWithStatus } from '../../core/analyzer/index-capabilities.js';
 import { VectorIndex, _resetVectorIndexCachesForTesting } from '../../core/analyzer/vector-index.js';
-import { openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
+import { hasLancedb, openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
 import { getDefaultConfig, writeOpenLoreConfig } from '../../core/services/config-manager.js';
 import { _resetContextCacheForTesting } from '../../core/services/mcp-handlers/utils.js';
 import { analyzeCommand } from './analyze.js';
@@ -21,6 +21,10 @@ function fixtureModel(dim = 3): EmbeddingService {
       : /invoiceDiscount|rebate/.test(text) ? [0, 1, 0] : [0, 0, 1];
     return vector.slice(0, dim);
   }));
+  vi.spyOn(model, 'embedIndexTexts').mockImplementation(async texts => {
+    const vectors = await model.embed(texts);
+    return texts.map((text, i) => [{ start: 0, end: text.length, vector: vectors[i] }]);
+  });
   return model;
 }
 
@@ -43,7 +47,7 @@ it('keeps semantic rows and dense results current across relocation, edits, dele
 
   async function check(dir: string, query: string, expected: string, names: string[]) {
     const stored = await table(dir);
-    expect(['file', 'lance']).toContain(stored.kind);
+    expect(stored.kind).toBe(hasLancedb() ? 'lance' : 'file');
     expect(stored.identity).toMatchObject({ model: model.modelName, dim: 3 });
     const rows = await stored.backend.loadAll();
     expect(rows.map(row => row.name).sort()).toEqual([...names].sort());

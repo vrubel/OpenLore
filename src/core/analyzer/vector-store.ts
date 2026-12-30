@@ -631,7 +631,12 @@ class LanceBackend implements VectorBackend {
       try { await db.dropTable(this.tableName); } catch { /* таблицы не было */ }
       return;
     }
-    const table = await db.createTable(this.tableName, records, { mode: 'overwrite' });
+    // A keyword-only generation has no vector column. Arrow cannot infer a
+    // field type from only null values, even though the text rows are valid.
+    const rows = records.some(row => row.vector === null) && records.every(row => row.vector == null)
+      ? records.map(({ vector, ...row }) => row)
+      : records;
+    const table = await db.createTable(this.tableName, rows, { mode: 'overwrite' });
     if (this.tableName.startsWith('functions_') && records[0]?.vector?.length) {
       const { maybeBuildAnnIndex } = await import('./vector-index.js');
       await maybeBuildAnnIndex(table, records.length);
