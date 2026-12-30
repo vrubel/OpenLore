@@ -6,8 +6,9 @@ import {
   SpecVectorIndex,
   _resetSpecVectorIndexVerificationCacheForTesting,
 } from './spec-vector-index.js';
-import type { EmbeddingService } from './embedding-service.js';
+import { EmbeddingResponseError, type EmbeddingService } from './embedding-service.js';
 import { semanticAnswerBytes } from './derived-artifact-equivalence.js';
+import { openStoredVectorIndex } from './vector-store.js';
 
 // ============================================================================
 // FIXTURES
@@ -187,6 +188,69 @@ describe('SpecVectorIndex', () => {
   // --------------------------------------------------------------------------
 
   describe('build()', () => {
+    it.each(['same model', 'new model', 'new budget'] as const)(
+      'retries incomplete document vectors with the %s',
+      async (change) => {
+        const spec = (receipt: string) => [
+          '# Settlement',
+          '## Requirements',
+          '### Requirement: Receipt',
+          receipt,
+          '### Requirement: Archive',
+          'Keep the completed settlement record.',
+        ].join('\n\n');
+        const specsDir = await createSpecsDir(tmpDir, { settlement: spec('Previous receipt text.') });
+        const originalArchive = [0, 0, 1];
+        const refreshedArchive = [0, 1, 0];
+        const refreshedReceipt = [1, 0, 0];
+        let archive = originalArchive;
+        const submit = vi.fn(async (texts: string[]) => texts.map(text => [{
+          start: 0, end: text.length,
+          vector: text.includes('Requirement: Archive') ? archive : refreshedReceipt,
+        }]));
+        const embedder = { modelName: 'test-model', indexEmbeddingKey: 'model:original-budget',
+          embed: vi.fn(), embedIndexTexts: submit };
+        const fingerprint = 'a'.repeat(64);
+        const build = (service = embedder) => SpecVectorIndex.build(tmpDir, specsDir, service, undefined, undefined, fingerprint);
+        const readRows = async () => {
+          const index = await openStoredVectorIndex(join(tmpDir, 'vector-index'), 'specs');
+          return new Map((await index.backend.loadAll()).map(row => [row.id, row.vector]));
+        };
+
+        await build();
+        await writeFile(join(specsDir, 'settlement', 'spec.md'), spec('Current receipt text.'));
+        const refused = new EmbeddingResponseError('Embedding API error 401');
+        submit.mockRejectedValueOnce(refused);
+        expect(await build()).toMatchObject({ embeddingFailure: refused.message });
+        expect(await readRows()).toEqual(new Map([
+          ['settlement.receipt', null], ['settlement.archive', originalArchive],
+        ]));
+
+        archive = refreshedArchive;
+        const receipt = expect.stringContaining('Current receipt text.');
+        if (change === 'same model') {
+          submit.mockRejectedValueOnce(refused);
+          expect(await build()).toMatchObject({ embeddingFailure: refused.message });
+          expect(submit).toHaveBeenLastCalledWith([receipt]);
+          expect((await readRows()).get('settlement.archive')).toEqual(originalArchive);
+        }
+
+        const retryEmbedder = {
+          ...embedder,
+          modelName: change === 'new model' ? 'second-model' : embedder.modelName,
+          indexEmbeddingKey: change === 'new budget' ? 'model:new-budget' : embedder.indexEmbeddingKey,
+        };
+        expect(await build(retryEmbedder)).not.toHaveProperty('embeddingFailure');
+        expect(submit).toHaveBeenLastCalledWith(change === 'same model'
+          ? [receipt] : [receipt, expect.stringContaining('Requirement: Archive')]);
+        expect(await readRows()).toEqual(new Map([
+          ['settlement.receipt', refreshedReceipt],
+          ['settlement.archive', change === 'same model' ? originalArchive : refreshedArchive],
+        ]));
+        expect(SpecVectorIndex.embeddingsPending(tmpDir)).toBe(false);
+      },
+    );
+
     it('throws a "present but empty" error when the spec dir exists but has no specs', async () => {
       const emptyDir = join(tmpDir, 'empty-specs');
       await mkdir(emptyDir, { recursive: true });

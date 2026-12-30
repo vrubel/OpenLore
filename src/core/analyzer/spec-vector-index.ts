@@ -782,18 +782,37 @@ export class SpecVectorIndex {
     }
 
     // Every section or ADR keeps its primary text and stable logical id.
+    const loadReusable = () => readReusableEmbeddingParts(dbPath, TABLE_NAME, embedSvc.modelName, indexKey);
+    const reusable = metaState.kind === 'current' && metaState.meta.embeddingsPending === true
+      ? await loadReusable()
+      : null;
+    const partsFor = (cache: ReadonlyMap<string, EmbeddingPart[]>) =>
+      records.map(record => cache.get(embeddingInputKey(record.id, record.text)) ?? []);
+    const request = async (positions: number[]) => {
+      if (positions.length === 0) return [];
+      const parts = await embedIndexTexts(embedSvc, positions.map(i => records[i].text));
+      if (parts.length !== positions.length) {
+        throw new Error(`Embedding count mismatch: expected ${positions.length}, got ${parts.length}`);
+      }
+      return parts;
+    };
     let embeddingFailure: string | undefined;
-    let vectors: EmbeddingPart[][];
+    let vectors: EmbeddingPart[][] = reusable ? partsFor(reusable) : records.map(() => []);
     try {
-      vectors = await embedIndexTexts(embedSvc, records.map(record => record.text));
+      const missing = [...records.keys()].filter(i => vectors[i].length === 0);
+      const fresh = await request(missing);
+      const dimension = fresh.find(parts => parts.length)?.[0].vector.length;
+      // A provider can change dimensions under the same name and budget.
+      if (dimension && vectors.some(parts => parts[0] && parts[0].vector.length !== dimension)) {
+        const cached = [...records.keys()].filter(i => vectors[i].length > 0);
+        const refreshed = await request(cached);
+        for (const [i, position] of cached.entries()) vectors[position] = refreshed[i];
+      }
+      for (const [i, position] of missing.entries()) vectors[position] = fresh[i];
     } catch (error) {
       if (!(error instanceof EmbeddingResponseError)) throw error;
       embeddingFailure = error.message;
-      const cached = await readReusableEmbeddingParts(dbPath, TABLE_NAME, embedSvc.modelName, indexKey);
-      vectors = records.map(record => cached.get(embeddingInputKey(record.id, record.text)) ?? []);
-    }
-    if (vectors.length !== records.length) {
-      throw new Error(`Embedding count mismatch: expected ${records.length}, got ${vectors.length}`);
+      vectors = partsFor(reusable ?? await loadReusable());
     }
     const fullRecords = records.flatMap((record, i) => embeddingRows(record, vectors[i], indexKey !== undefined)
       .map(row => isPrimaryEmbeddingRow(row) ? row : { ...row, linkedFiles: '[]' }));
