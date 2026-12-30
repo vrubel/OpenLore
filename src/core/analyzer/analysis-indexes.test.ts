@@ -5,11 +5,11 @@ import { join, resolve } from 'node:path';
 
 const {
   vectorBuild, textBuild, specBuild, readSourceCapped, resolveEmbedder, indexCapabilityAgreement, TestLockContendedError,
-  backgroundSemanticAllowed, indexCarriesLocalVectors, localEmbed, readCurrentGeneration,
+  backgroundSemanticAllowed, indexCarriesLocalVectors, indexCarriesVectors, localEmbed, readCurrentGeneration,
 } = vi.hoisted(() => ({
   vectorBuild: vi.fn(), textBuild: vi.fn(), specBuild: vi.fn(), readSourceCapped: vi.fn(), resolveEmbedder: vi.fn(),
   indexCapabilityAgreement: vi.fn(),
-  backgroundSemanticAllowed: vi.fn(), indexCarriesLocalVectors: vi.fn(), localEmbed: vi.fn(), readCurrentGeneration: vi.fn(),
+  backgroundSemanticAllowed: vi.fn(), indexCarriesLocalVectors: vi.fn(), indexCarriesVectors: vi.fn(() => false), localEmbed: vi.fn(), readCurrentGeneration: vi.fn(),
   // Declared here, not at module scope: `vi.mock` factories are hoisted above every
   // top-level binding, so a class defined outside is still uninitialized when they run.
   TestLockContendedError: class TestLockContendedError extends Error {
@@ -28,7 +28,7 @@ vi.mock('./text-line-index.js', () => ({ TextLineIndex: { build: textBuild, exis
 vi.mock('./spec-vector-index.js', () => ({ SpecVectorIndex: { build: specBuild, exists: vi.fn(() => true) } }));
 vi.mock('./embedder.js', () => ({
   resolveEmbedder, indexCapabilityAgreement, embedderMode: () => 'keyword',
-  backgroundSemanticAllowed, indexCarriesLocalVectors, localEmbedderInstalled: () => true,
+  backgroundSemanticAllowed, indexCarriesLocalVectors, indexCarriesVectors, localEmbedderInstalled: () => true,
 }));
 vi.mock('./local-embedding-service.js', () => ({
   LocalEmbeddingService: Object.assign(vi.fn(function () { return { modelName: 'local:test-model', embed: localEmbed }; }), {
@@ -48,6 +48,7 @@ vi.mock('./bounded-file-scan.js', () => ({
 
 import { buildAnalysisIndexes, buildBackgroundLocalVectors } from './analysis-indexes.js';
 import { FileWalker } from './file-walker.js';
+import { EmbeddingService } from './embedding-service.js';
 
 // A root literal has to be resolved for the HOST platform, then composed with `join`.
 // A bare "/repo" is not a fully-qualified Windows path, and the product's path
@@ -65,6 +66,27 @@ describe('shared analysis index builder', () => {
     readSourceCapped.mockResolvedValue('export function f() {}');
     resolveEmbedder.mockResolvedValue(null);
     indexCapabilityAgreement.mockReturnValue({ agrees: true });
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('surfaces an ordinary remote 500 without replacing a published semantic index with BM25', async () => {
+    indexCarriesVectors.mockReturnValueOnce(true);
+    const send = vi.fn(async () => Response.json({ error: 'Model unavailable' }, { status: 500 }));
+    vi.stubGlobal('fetch', send);
+    const embedder = new EmbeddingService({ baseUrl: 'http://localhost/v1', model: 'test-model' });
+    resolveEmbedder.mockResolvedValueOnce(embedder);
+    vectorBuild.mockImplementationOnce(async () => embedder.embedIndexTexts(['source before publishing']));
+    await expect(buildAnalysisIndexes({
+      rootPath: ROOT, outputPath: OUTPUT, config: null,
+      llmContext: {
+        phase1_survey: { purpose: '', files: [] }, phase2_deep: { purpose: '', files: [] },
+        phase3_validation: { purpose: '', files: [] },
+        callGraph: { nodes: [{ id: 'f', name: 'f', filePath: 'src/f.ts' }], edges: [], hubFunctions: [], entryPoints: [] },
+      } as never,
+    })).rejects.toThrow('500');
+    expect(vectorBuild).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('falls back to keyword indexes and discloses resolver failure', async () => {

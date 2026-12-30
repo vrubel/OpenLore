@@ -24,12 +24,13 @@ import { resolveOpenspecDir } from '../../utils/openspec-dir.js';
 import { makeTempDir, outputWriteRoot, removeTempDir, safeJoin } from '../../utils/path-confinement.js';
 import { mapFilesBounded, readSourceCapped } from './bounded-file-scan.js';
 import type { LLMContext } from './artifact-generator.js';
-import { embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
+import { EmbeddingResponseError, embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
 import {
   backgroundSemanticAllowed,
   embedderMode,
   indexCapabilityAgreement,
   indexCarriesLocalVectors,
+  indexCarriesVectors,
   localEmbedderInstalled,
   resolveEmbedder,
 } from './embedder.js';
@@ -548,7 +549,8 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
         // IndexLockContentionIsNeverASilentDowngrade): the other process is mid-build, and
         // overwriting its output keyword-only is both wrong and silent.
         if (error instanceof VectorIndexLockContendedError) throw error;
-        if (!embedder) throw error;
+        if (!embedder || (error instanceof EmbeddingResponseError
+          && VectorIndex.exists(options.outputPath) && indexCarriesVectors(options.outputPath))) throw error;
         const reason = error instanceof IndexPublicationError
           ? `Publishing the semantic search index failed (${(error.cause as Error)?.message ?? error.message}) — building keyword (BM25) index instead.`
           : `Semantic index failed; keyword index used: ${(error as Error).message}`;
@@ -577,7 +579,7 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
     // The function-index catch-all degrades anything it is handed. Contention is the one
     // failure that must NOT be degraded: another process owns this index right now, so
     // "carry on with a keyword index" is both a lie and a write race.
-    if (error instanceof VectorIndexLockContendedError) throw error;
+    if (error instanceof VectorIndexLockContendedError || error instanceof EmbeddingResponseError) throw error;
     const reason = (error as Error).message;
     result.degraded.push({ index: 'function', reason });
     emit({ index: 'function', status: 'warning', detail: reason });
@@ -630,6 +632,8 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
     }
   } catch (error) {
     const reason = (error as Error).message;
+    if (error instanceof EmbeddingResponseError
+      && SpecVectorIndex.exists(options.outputPath) && indexCarriesVectors(options.outputPath, 'spec')) throw error;
     specSkipDetail = reason;
     const expectedEmpty = /contains no spec\.md files|No spec sections could be parsed/.test(reason);
     if (!expectedEmpty) result.degraded.push({ index: 'spec', reason });

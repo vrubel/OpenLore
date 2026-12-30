@@ -26,18 +26,33 @@ export async function embedIndexTexts(embedder: Embedder, texts: string[]): Prom
 
 const INPUT_LENGTH_CODES = new Set(['exceed_context_size_error', 'context_length_exceeded', 'input_too_long']);
 
+export class EmbeddingResponseError extends Error {}
+
 class EmbeddingInputTooLong extends Error {}
 
 function lengthRefusal(status: number, body: string, viaEmbedder = false): boolean {
+  if (status === 413) return true;
+  if (viaEmbedder ? status !== 502 : ![400, 422, 500].includes(status)) return false;
+
+  let value;
   try {
-    const value = JSON.parse(body);
-    if (viaEmbedder) return status === 502 && value?.code === 'embedding_input_too_long';
-    if (![400, 413, 422].includes(status)) return false;
-    return [value?.error?.code, value?.error?.type, value?.code, value?.type]
-      .some(code => INPUT_LENGTH_CODES.has(code));
+    value = JSON.parse(body);
   } catch {
-    return false;
+    value = body;
   }
+  if (viaEmbedder) return value?.code === 'embedding_input_too_long';
+  if ([value?.error?.code, value?.error?.type, value?.code, value?.type]
+    .some(code => INPUT_LENGTH_CODES.has(code))) return true;
+
+  // Check the provider's diagnostics, never the input echoed in other response fields.
+  const messages = [value, value?.message, value?.error, value?.error?.message, value?.detail, value?.detail?.message];
+  return messages.some(message => typeof message === 'string' && (
+    /\bmaximum context length is \d/i.test(message)
+    || /\b(?:input|prompt)(?: \([^)]*\))? (?:is )?(?:too long|(?:exceeds?|is larger than) (?:the )?(?:max(?:imum)?|allowed|model'?s)\b)/i.test(message)
+    || /\b(?:input|prompt) (?:length|size|token count) (?:exceeds?|is larger than) (?:the )?(?:max(?:imum)?|allowed|model'?s)\b/i.test(message)
+    || /\b(?:payload|request (?:entity|body)) (?:is )?too large\b/i.test(message)
+    || /^\s*too many (?:input )?tokens\b/i.test(message)
+  ));
 }
 
 import {
@@ -329,7 +344,7 @@ export class EmbeddingService implements Embedder {
       const body = await response.text().catch(() => '');
       const message = `Embedding API error ${response.status} from ${url}: ${body.slice(0, 200)}`;
       if (lengthRefusal(response.status, body)) throw new EmbeddingInputTooLong(message);
-      throw new Error(message);
+      throw new EmbeddingResponseError(message);
     }
 
     const json = (await response.json()) as {
@@ -367,7 +382,7 @@ export class EmbeddingService implements Embedder {
       const body = await response.text().catch(() => '');
       const message = `Embedder error ${response.status} from ${url}: ${body.slice(0, 200)}`;
       if (lengthRefusal(response.status, body, true)) throw new EmbeddingInputTooLong(message);
-      throw new Error(message);
+      throw new EmbeddingResponseError(message);
     }
 
     const json = (await response.json()) as { vectors?: number[][] };

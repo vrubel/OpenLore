@@ -95,6 +95,55 @@ describe('EmbeddingService', () => {
       expect(result[1].map(part => texts[1].slice(part.start, part.end)).join('')).toBe(texts[1]);
     });
 
+    it.each([false, true])('recovers a rejected batch and preserves both neighbors (internal = %s)', async (internal) => {
+      const sent: string[][] = [];
+      const texts = ['лево', '🙂 длинный текст с концом', 'право'];
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith('/token-count')) return new Response('', { status: 502 });
+        const body = JSON.parse(String(init.body));
+        const batch: string[] = internal ? body.chunks : body.input;
+        sent.push(batch);
+        if (batch.length > 2) return new Response(null, { status: 413 });
+        if (batch.some(text => Array.from(text).length > 8)) {
+          return internal
+            ? Response.json({ code: 'embedding_input_too_long' }, { status: 502 })
+            : Response.json({ error: { type: 'invalid_request_error', code: null,
+                message: "This model's maximum context length is 8 tokens. However, you requested 25 tokens." } }, { status: 400 });
+        }
+        return Response.json(internal ? { vectors: batch.map(text => [text.length]) } : makeEmbedResponse(batch));
+      }));
+      const svc = new EmbeddingService({
+        baseUrl: 'http://localhost/v1', model: 'test-model',
+        ...(internal && { embedderUrl: 'http://brain' }),
+      });
+      const result = await svc.embedIndexTexts(texts);
+      expect(sent[0]).toEqual(texts);
+      expect(sent.length).toBeLessThan(20);
+      expect(result[0]).toHaveLength(1);
+      expect(result[1].length).toBeGreaterThan(1);
+      expect(result[2]).toHaveLength(1);
+      result.forEach((parts, index) => {
+        let offset = 0;
+        for (const part of parts) {
+          expect(part.start).toBe(offset);
+          expect(part.end).toBeGreaterThan(offset);
+          offset = part.end;
+        }
+        expect(offset).toBe(texts[index].length);
+      });
+      expect(sent.flat().some(text => text.endsWith('концом') && Array.from(text).length <= 8)).toBe(true);
+    });
+
+    it('does not split an ordinary provider 500 or interpret a quoted input field', async () => {
+      const send = vi.fn(async () => Response.json({
+        error: { message: 'Model server temporarily unavailable', input: 'input is too long' },
+      }, { status: 500 }));
+      vi.stubGlobal('fetch', send);
+      const svc = new EmbeddingService({ baseUrl: 'http://localhost/v1', model: 'test-model' });
+      await expect(svc.embedIndexTexts(['one', 'two'])).rejects.toThrow('500');
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
     it('uses the internal brain-side tokenizer without sending source to a direct provider', async () => {
       const requests: Array<{ url: string; chunks: string[] }> = [];
       vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
