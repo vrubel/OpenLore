@@ -121,7 +121,7 @@ interface SpecIndexMeta {
   tableDigest: string;
   analysisFingerprint?: string | null;
   embeddingKey?: string;
-  embeddingsPending?: true;
+  embeddingsPending?: true | 'corpus-absent';
 }
 
 export interface SpecIndexFreshness {
@@ -304,9 +304,9 @@ async function writeSpecMeta(outputDir: string, meta: SpecIndexMeta): Promise<vo
 
 async function clearPendingSpecEmbeddings(outputDir: string): Promise<void> {
   const state = readSpecMeta(outputDir);
-  if (state.kind !== 'current' || !state.meta.embeddingsPending) return;
-  const { embeddingsPending: _pending, ...meta } = state.meta;
-  // The saved table and its freshness basis remain valid as previously published.
+  if (state.kind !== 'current' || state.meta.embeddingsPending !== true) return;
+  // Suspend recovery without declaring the saved vectors complete if this corpus returns.
+  const meta = { ...state.meta, embeddingsPending: 'corpus-absent' };
   await atomicWriteFile(outputWriteRoot(outputDir), specMetaPath(outputDir), JSON.stringify(meta, null, 2) + '\n');
 }
 
