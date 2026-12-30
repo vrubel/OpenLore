@@ -135,9 +135,38 @@ describe('EmbeddingService', () => {
       expect(sent.flat().some(text => text.endsWith('концом') && Array.from(text).length <= limit)).toBe(true);
     });
 
-    it('does not split an ordinary provider 500 or interpret a quoted input field', async () => {
+    it.each([
+      [500, 'input (562 tokens) is too large to process. increase the physical batch size (current batch size: 512)', false],
+      [400, 'the input length exceeds the context length', false],
+      [400, "Invalid 'input[0]': maximum input length is 8192 tokens.", false],
+      [400, "Invalid 'input': maximum request size is 300000 tokens per request.", true],
+    ])('adapts to a provider length diagnostic without a code (%i %s)', async (status, message, batchLimit) => {
+      const limit = batchLimit ? 300_000 : 8_192;
+      const long = 'я'.repeat(batchLimit ? 160_000 : 28_844) + 'distinctive tail';
+      const inputs = batchLimit ? [long, long + ' second'] : ['left', long, 'right'];
+      const send = vi.fn(async (_url: string, init: RequestInit) => {
+        const { input } = JSON.parse(String(init.body)) as { input: string[] };
+        const exceeds = batchLimit
+          ? input.reduce((size, text) => size + text.length, 0) > limit
+          : input.some(text => text.length > limit);
+        return exceeds
+          ? Response.json({ error: { message, code: null } }, { status })
+          : Response.json(makeEmbedResponse(input));
+      });
+      vi.stubGlobal('fetch', send);
+      const svc = new EmbeddingService({ baseUrl: 'http://localhost/v1', model: 'test-model' });
+      const result = await svc.embedIndexTexts(inputs);
+      expect(result.map(parts => parts.length)).toEqual(batchLimit ? [1, 1] : [1, 4, 1]);
+      expect(result.map((parts, i) => parts.map(part => inputs[i].slice(part.start, part.end)).join(''))).toEqual(inputs);
+      expect(send.mock.calls.length).toBeLessThan(20);
+    });
+
+    it.each([
+      'Model server temporarily unavailable',
+      "Engine is warming up while processing the input 'input is too long'.",
+    ])('does not split an ordinary provider 500 (%s)', async (message) => {
       const send = vi.fn(async () => Response.json({
-        error: { message: 'Model server temporarily unavailable', input: 'input is too long' },
+        error: { message, input: 'maximum context length is 8192 tokens' },
       }, { status: 500 }));
       vi.stubGlobal('fetch', send);
       const svc = new EmbeddingService({ baseUrl: 'http://localhost/v1', model: 'test-model' });

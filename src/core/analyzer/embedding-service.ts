@@ -26,6 +26,15 @@ export async function embedIndexTexts(embedder: Embedder, texts: string[]): Prom
 
 const INPUT_LENGTH_CODES = new Set(['exceed_context_size_error', 'context_length_exceeded', 'input_too_long']);
 
+const INPUT_LENGTH_MESSAGES = [
+  /^\s*(?:(?:this|the) model(?:['’]s)? )?maximum context length is \d/i,
+  /^\s*(?:invalid 'input(?:\[\d+\])?':\s*)?maximum (?:input length|request size) is \d[\d,]* tokens?\b/i,
+  /^\s*(?:the )?(?:input|prompt)(?: \(\d[\d,]* tokens?\))? (?:is )?too (?:long|large)\b/i,
+  /^\s*(?:please reduce the length of the input prompt\.\s*)?(?:the )?(?:input|prompt)(?: (?:length|size|token count)| \(\d[\d,]* tokens?\))? (?:exceeds?|is larger than) (?:the )?(?:max(?:imum)?|allowed|model['’]s|context (?:length|size))\b/i,
+  /^\s*(?:payload|request (?:entity|body)) (?:is )?too large\b/i,
+  /^\s*too many (?:input )?tokens\b/i,
+];
+
 export class EmbeddingResponseError extends Error {}
 
 class EmbeddingInputTooLong extends Error {}
@@ -46,13 +55,8 @@ function lengthRefusal(status: number, body: string, viaEmbedder = false): boole
 
   // Check the provider's diagnostics, never the input echoed in other response fields.
   const messages = [value, value?.message, value?.error, value?.error?.message, value?.detail, value?.detail?.message];
-  return messages.some(message => typeof message === 'string' && (
-    /\bmaximum context length is \d/i.test(message)
-    || /\b(?:input|prompt)(?: \([^)]*\))? (?:is )?(?:too long|(?:exceeds?|is larger than) (?:the )?(?:max(?:imum)?|allowed|model'?s)\b)/i.test(message)
-    || /\b(?:input|prompt) (?:length|size|token count) (?:exceeds?|is larger than) (?:the )?(?:max(?:imum)?|allowed|model'?s)\b/i.test(message)
-    || /\b(?:payload|request (?:entity|body)) (?:is )?too large\b/i.test(message)
-    || /^\s*too many (?:input )?tokens\b/i.test(message)
-  ));
+  return messages.some(message => typeof message === 'string'
+    && INPUT_LENGTH_MESSAGES.some(pattern => pattern.test(message)));
 }
 
 import {
