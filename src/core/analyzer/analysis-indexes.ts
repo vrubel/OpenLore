@@ -221,6 +221,8 @@ export async function buildSpecIndex(options: BuildSpecIndexOptions): Promise<'b
     if (!options.keywordOnly) embedder = await resolveEmbedder(options.config);
     return await buildSpecIndexWithEmbedder(options, embedder);
   } catch (error) {
+    if (error instanceof EmbeddingResponseError
+      && SpecVectorIndex.exists(options.outputPath) && indexCarriesVectors(options.outputPath, 'spec')) throw error;
     const message = (error as Error).message;
     options.reporter?.report({
       index: 'spec',

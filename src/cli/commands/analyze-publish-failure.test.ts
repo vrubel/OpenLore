@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FakeQdrant } from '../../core/analyzer/__tests__/fake-qdrant.test.helper.js';
 
-import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { analyzeCommand } from './analyze.js';
 
 const FAKE_CONFIG = {
@@ -71,5 +71,37 @@ describe('analyze --embed: a failed index publication is reported as a publicati
     expect(printed).not.toMatch(/Embedding failed/);
     expect(printed).toMatch(/Publishing the semantic search index failed/);
     expect(printed).toMatch(/Built keyword \(BM25\) search index/);
+  });
+
+  it('keeps the earlier semantic index when the provider returns an ordinary 500', async () => {
+    qdrant.intercept = undefined;
+    await analyzeCommand.parseAsync(['--embed'], { from: 'user' });
+
+    const output = join(root, '.openlore', 'analysis');
+    const metadata = join(output, 'vector-index-meta.json');
+    const published = await readFile(metadata, 'utf8');
+    expect(JSON.parse(published).hasEmbeddings).toBe(true);
+    const collections = [...qdrant.collections.keys()];
+    expect(collections.length).toBeGreaterThan(0);
+    const writes = qdrant.callsTo('PUT', '/points').length;
+
+    // Change the embedding provider settings while retaining the same source generation.
+    const config = { ...FAKE_CONFIG, embedding: { baseUrl: 'http://127.0.0.1/v1', model: 'new-model' } };
+    await writeFile(join(root, '.openlore', 'config.json'), JSON.stringify(config));
+    vi.stubEnv('EMBED_MODEL', 'new-model');
+    const refuse = vi.fn(async () => Response.json({ error: 'Model server temporarily unavailable' }, { status: 500 }));
+    qdrant.fallback = refuse;
+    consoleSpy.mockClear();
+
+    await analyzeCommand.parseAsync(['--embed'], { from: 'user' });
+
+    const printed = consoleSpy.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
+    expect(printed).toMatch(/Analysis is up to date/);
+    expect(printed).toMatch(/Analysis failed: Embedding API error 500/);
+    expect(process.exitCode).toBe(1);
+    expect(refuse).toHaveBeenCalledTimes(1);
+    expect(await readFile(metadata, 'utf8')).toBe(published);
+    expect(qdrant.callsTo('PUT', '/points')).toHaveLength(writes);
+    expect([...qdrant.collections.keys()]).toEqual(collections);
   });
 });

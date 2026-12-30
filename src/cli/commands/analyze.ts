@@ -85,6 +85,7 @@ import {
   updateFingerprintMetadata,
   type IndexReport,
 } from '../../core/analyzer/analysis-indexes.js';
+import { EmbeddingResponseError } from '../../core/analyzer/embedding-service.js';
 import { VectorIndexLockContendedError } from '../../core/analyzer/vector-index.js';
 import { readGenerationSnapshot, REQUIRED_ANALYSIS_ARTIFACTS } from '../../core/runtime/analysis-generation.js';
 
@@ -764,6 +765,7 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
             if (!options.embedded) logger.info('Next step', 'Ask about the code: openlore orient "<task>" (spec generation is optional: openlore generate)');
             return;
           } catch (readErr) {
+            if (readErr instanceof EmbeddingResponseError) throw readErr;
             logger.debug(`Could not read existing analysis summary: ${(readErr as Error).message}`);
           }
         } else {
