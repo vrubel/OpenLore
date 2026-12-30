@@ -50,7 +50,6 @@ const node = (filePath: string, name: string) => ({
   id: `${filePath}::${name}`, name, filePath, language: 'TypeScript', isAsync: false,
   signature: `export function ${name}()`, docstring: '', fanIn: 0, fanOut: 0, startIndex: 0, endIndex: 0,
 }) as FunctionNode;
-const svc = () => ({ modelName: 'embed-model', embed: vi.fn(async (texts: string[]) => texts.map(vector)) }) as unknown as EmbeddingService;
 
 /** a.ts holds `const User` + `type User`, b.ts holds foo. Returns the base commit. */
 async function seed(): Promise<string> {
@@ -240,21 +239,47 @@ describe('D2: a failed publication on the incremental path is a refusal, not exi
     vi.stubGlobal('fetch', qdrant.fetch);
     vi.stubEnv('QDRANT_URL', qdrant.url);
     const base = await seed();
-    await VectorIndex.build(analysisDir, [node('b.ts', 'foo')], [extractSignatures('a.ts', A_SOURCE)], new Set(), new Set(), svc());
+    const embedder = EmbeddingService.fromEnv();
+    await VectorIndex.build(analysisDir, [node('b.ts', 'foo')], [extractSignatures('a.ts', A_SOURCE)],
+      new Set(), new Set(), embedder);
     await changeB();
+    const published = await openStoredVectorIndex(vectorDir(), 'functions');
+    expect(published.kind).toBe('qdrant');
+    expect(published.identity).toMatchObject({ dim: DIM, embeddingKey: embeddingIndexKey(embedder) });
+    const publishedRows = await published.backend.loadAll();
     const before = await folder();
     const collections = [...qdrant.collections.keys()];
+    const creationCount = qdrant.callsTo('PUT', '').length;
     qdrant.intercept = call => call.method === 'PUT' && call.suffix === ''
       ? new Response('{"status":{"error":"unavailable"}}', { status: 503 })
       : undefined;
 
     const { exitCode, stderr } = await runReindex(['--since', base]);
 
-    expect(exitCode).not.toBe(0);
+    expect(exitCode).toBe(1);
+    const rejected = qdrant.callsTo('PUT', '').slice(creationCount);
+    expect(rejected).toHaveLength(1);
+    expect(collections).not.toContain(rejected[0].collection);
+    expect(rejected[0].body.vectors).toEqual({ size: DIM, distance: 'Cosine' });
+    expect(stderr).toContain('Qdrant rejected the search index request (HTTP 503)');
     expect(stderr).toMatch(RECOVERY);
     expect(behind()).toBe(true);
     expect(reindexState()).toBe(false);
     expect(await folder()).toEqual(before);
     expect([...qdrant.collections.keys()]).toEqual(collections);
+    const stillPublished = await openStoredVectorIndex(vectorDir(), 'functions');
+    expect(stillPublished.identity).toEqual(published.identity);
+    expect(await stillPublished.backend.loadAll()).toEqual(publishedRows);
+    expect(JSON.parse(await readFile(join(analysisDir, 'vector-index-behind.json'), 'utf8'))).toMatchObject({
+      reason: 'publication-failed', detail: expect.stringContaining('HTTP 503'),
+    });
+
+    qdrant.intercept = undefined;
+    const rebuilt = await rebuildSemanticIndex();
+    expect(rebuilt.identity.generation).not.toBe(published.identity.generation);
+    expect((await rebuilt.backend.loadAll()).map(row => row.id)).toContain('b.ts::baz');
+    expect((await runReindex(['--since', base])).exitCode).toBe(0);
+    expect(behind()).toBe(false);
+    expect(reindexState()).toBe(true);
   });
 });
