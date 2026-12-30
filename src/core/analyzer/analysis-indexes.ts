@@ -24,13 +24,12 @@ import { resolveOpenspecDir } from '../../utils/openspec-dir.js';
 import { makeTempDir, outputWriteRoot, removeTempDir, safeJoin } from '../../utils/path-confinement.js';
 import { mapFilesBounded, readSourceCapped } from './bounded-file-scan.js';
 import type { LLMContext } from './artifact-generator.js';
-import { EmbeddingResponseError, embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
+import { embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
 import {
   backgroundSemanticAllowed,
   embedderMode,
   indexCapabilityAgreement,
   indexCarriesLocalVectors,
-  indexCarriesVectors,
   localEmbedderInstalled,
   resolveEmbedder,
 } from './embedder.js';
@@ -49,7 +48,7 @@ const TEXT_INDEX_MAX_FILE_BYTES = 2_000_000;
 
 export interface IndexReport {
   index: 'function' | 'text' | 'spec';
-  status: 'start' | 'complete' | 'skip' | 'warning';
+  status: 'start' | 'complete' | 'skip' | 'warning' | 'degraded';
   detail?: string;
 }
 
@@ -189,28 +188,35 @@ async function buildTextIndex(
   return TextLineIndex.build(outputPath, streamFiles(), basis, { ordered });
 }
 
+function embeddingRecoveryReason(reason: string): string {
+  return `Vectors not refreshed: ${reason}. Re-run openlore analyze to refresh embeddings.`;
+}
+
 async function buildSpecIndexWithEmbedder(
   options: BuildSpecIndexOptions,
   embedder: Embedder | null,
-): Promise<'built' | 'skipped'> {
+  priorEmbeddingFailure?: string,
+): Promise<{ status: 'built' | 'skipped'; embeddingFailure?: string }> {
   const emit = (event: IndexReport): void => options.reporter?.report(event);
   emit({ index: 'spec', status: 'start' });
   const openspecRoot = resolveOpenspecDir(options.rootPath, options.config?.openspecPath ?? OPENSPEC_DIR);
   const specsDir = join(openspecRoot, OPENSPEC_SPECS_SUBDIR);
   if (!(await fileExists(specsDir))) {
     emit({ index: 'spec', status: 'skip', detail: 'No OpenSpec specs directory.' });
-    return 'skipped';
+    return { status: 'skipped' };
   }
-  await SpecVectorIndex.build(
+  const { embeddingFailure } = await SpecVectorIndex.build(
     options.outputPath,
     specsDir,
     embedder,
     join(options.outputPath, 'mapping.json'),
     join(openspecRoot, OPENSPEC_DECISIONS_SUBDIR),
     publishedAnalysisFingerprint(options.outputPath),
+    priorEmbeddingFailure,
   );
+  if (embeddingFailure) emit({ index: 'spec', status: 'degraded', detail: embeddingRecoveryReason(embeddingFailure) });
   emit({ index: 'spec', status: 'complete' });
-  return 'built';
+  return { status: 'built', embeddingFailure };
 }
 
 /** Spec-only fast path used by `analyze --reindex-specs`. */
@@ -219,10 +225,8 @@ export async function buildSpecIndex(options: BuildSpecIndexOptions): Promise<'b
   try {
     await revokeTransferProof(options.outputPath);
     if (!options.keywordOnly) embedder = await resolveEmbedder(options.config);
-    return await buildSpecIndexWithEmbedder(options, embedder);
+    return (await buildSpecIndexWithEmbedder(options, embedder)).status;
   } catch (error) {
-    if (error instanceof EmbeddingResponseError
-      && SpecVectorIndex.exists(options.outputPath) && indexCarriesVectors(options.outputPath, 'spec')) throw error;
     const message = (error as Error).message;
     options.reporter?.report({
       index: 'spec',
@@ -484,6 +488,7 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
     degraded: [],
   };
   let specSkipDetail: string | undefined;
+  let priorEmbeddingFailure: string | undefined;
   let embedder: Embedder | null = null;
   if (!options.keywordOnly) {
     try {
@@ -532,7 +537,13 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
           options.config?.filePolicies ? new FilePolicyResolver(options.config.filePolicies) : undefined,
           basis,
         );
-        result.functionIndex = 'built';
+        priorEmbeddingFailure = built.embeddingFailure;
+        result.functionIndex = priorEmbeddingFailure ? 'degraded' : 'built';
+        if (priorEmbeddingFailure) {
+          const reason = embeddingRecoveryReason(priorEmbeddingFailure);
+          result.degraded.push({ index: 'function', reason });
+          emit({ index: 'function', status: 'degraded', detail: reason });
+        }
         const vocabulary = loadRepositoryVocabulary(options.outputPath);
         const mode = built.hasEmbeddings
           ? embedderMode(embedder)
@@ -551,8 +562,7 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
         // IndexLockContentionIsNeverASilentDowngrade): the other process is mid-build, and
         // overwriting its output keyword-only is both wrong and silent.
         if (error instanceof VectorIndexLockContendedError) throw error;
-        if (!embedder || (error instanceof EmbeddingResponseError
-          && VectorIndex.exists(options.outputPath) && indexCarriesVectors(options.outputPath))) throw error;
+        if (!embedder) throw error;
         const reason = error instanceof IndexPublicationError
           ? `Publishing the semantic search index failed (${(error.cause as Error)?.message ?? error.message}) — building keyword (BM25) index instead.`
           : `Semantic index failed; keyword index used: ${(error as Error).message}`;
@@ -574,12 +584,11 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
           basis,
         );
         result.functionIndex = 'degraded';
+        emit({ index: 'function', status: 'complete', detail: '[keyword] Built keyword (BM25) search index' });
       }
-      if (result.functionIndex === 'degraded') emit({ index: 'function', status: 'complete', detail: '[keyword] Built keyword (BM25) search index' });
     }
   } catch (error) {
-    // Let the caller see contention and HTTP failures that left an existing semantic index in place.
-    if (error instanceof VectorIndexLockContendedError || error instanceof EmbeddingResponseError) throw error;
+    if (error instanceof VectorIndexLockContendedError) throw error;
     const reason = (error as Error).message;
     result.degraded.push({ index: 'function', reason });
     emit({ index: 'function', status: 'warning', detail: reason });
@@ -610,7 +619,11 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
   }
 
   try {
-    result.specIndex = await buildSpecIndexWithEmbedder(options, embedder);
+    const specBuild = await buildSpecIndexWithEmbedder(options, embedder, priorEmbeddingFailure);
+    result.specIndex = specBuild.status;
+    if (specBuild.embeddingFailure) {
+      result.degraded.push({ index: 'spec', reason: embeddingRecoveryReason(specBuild.embeddingFailure) });
+    }
     if (result.specIndex === 'skipped') specSkipDetail = 'No OpenSpec specs directory.';
     // The spec→code link index, written here so the documented happy path produces a working
     // governance face. It is a rebuildable CACHE, but `orient` only reads the cache: with none,
@@ -632,8 +645,6 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
     }
   } catch (error) {
     const reason = (error as Error).message;
-    if (error instanceof EmbeddingResponseError
-      && SpecVectorIndex.exists(options.outputPath) && indexCarriesVectors(options.outputPath, 'spec')) throw error;
     specSkipDetail = reason;
     const expectedEmpty = /contains no spec\.md files|No spec sections could be parsed/.test(reason);
     if (!expectedEmpty) result.degraded.push({ index: 'spec', reason });

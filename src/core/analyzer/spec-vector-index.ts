@@ -24,11 +24,11 @@ import { fileExists } from '../../utils/command-helpers.js';
 import { isConfinedPath, outputWriteRoot, readFileConfined } from '../../utils/path-confinement.js';
 import { readSpecFolderNames } from '../spec-sources/openspec.js';
 import { specRowProse } from './spec-row-text.js';
-import { embedIndexTexts, type Embedder } from './embedding-service.js';
+import { EmbeddingResponseError, embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
 import {
   IndexUnavailable, hasStoredVectorIndex, needsGeneration, openStoredVectorIndex, publishVectorIndex,
   publishedAnalysisFingerprint, usesStoredBackend, type VectorRecord, type StoredIndex,
-  embeddingIndexKey, embeddingRows, isPrimaryEmbeddingRow,
+  embeddingInputKey, embeddingIndexKey, embeddingRows, isPrimaryEmbeddingRow, readReusableEmbeddingParts,
 } from './vector-store.js';
 import { searchVector, type SearchStatus } from './index-capabilities.js';
 import { isPathAllowed } from '../services/mcp-handlers/root-allowlist.js';
@@ -121,6 +121,7 @@ interface SpecIndexMeta {
   tableDigest: string;
   analysisFingerprint?: string | null;
   embeddingKey?: string;
+  embeddingsPending?: true;
 }
 
 export interface SpecIndexFreshness {
@@ -581,7 +582,8 @@ export class SpecVectorIndex {
     mappingJsonPath?: string,
     decisionsDir?: string,
     analysisFingerprint: string | null = publishedAnalysisFingerprint(outputDir),
-  ): Promise<{ recordCount: number; hasEmbeddings: boolean }> {
+    priorEmbeddingFailure?: string,
+  ): Promise<{ recordCount: number; hasEmbeddings: boolean; embeddingFailure?: string }> {
     const release = await acquireSpecIndexLock(outputDir);
     try {
       return await SpecVectorIndex._buildLocked(
@@ -591,6 +593,7 @@ export class SpecVectorIndex {
         mappingJsonPath,
         decisionsDir,
         analysisFingerprint,
+        priorEmbeddingFailure,
       );
     } finally {
       await release();
@@ -604,7 +607,8 @@ export class SpecVectorIndex {
     mappingJsonPath?: string,
     decisionsDir?: string,
     analysisFingerprint: string | null = null,
-  ): Promise<{ recordCount: number; hasEmbeddings: boolean }> {
+    priorEmbeddingFailure?: string,
+  ): Promise<{ recordCount: number; hasEmbeddings: boolean; embeddingFailure?: string }> {
 
     // Load mapping index (optional)
     let mappingIndex = new Map<string, string[]>();
@@ -707,6 +711,7 @@ export class SpecVectorIndex {
     // is still readable by search(), but is intentionally rebuilt here because it
     // cannot prove which inputs produced the table.
     if (metaState.kind === 'current'
+      && !metaState.meta.embeddingsPending
       && (metaState.meta.analysisFingerprint ?? null) === analysisFingerprint
       && portable === usesStoredBackend(dbPath, TABLE_NAME)
       && metaState.meta.recordsDigest === recordsDigest
@@ -753,7 +758,20 @@ export class SpecVectorIndex {
     }
 
     // Every section or ADR keeps its primary text and stable logical id.
-    const vectors = await embedIndexTexts(embedSvc, records.map(record => record.text));
+    let embeddingFailure = priorEmbeddingFailure;
+    let vectors: EmbeddingPart[][] = [];
+    if (!embeddingFailure) {
+      try {
+        vectors = await embedIndexTexts(embedSvc, records.map(record => record.text));
+      } catch (error) {
+        if (!(error instanceof EmbeddingResponseError)) throw error;
+        embeddingFailure = error.message;
+      }
+    }
+    if (embeddingFailure) {
+      const cached = await readReusableEmbeddingParts(dbPath, TABLE_NAME, embedSvc.modelName, indexKey);
+      vectors = records.map(record => cached.get(embeddingInputKey(record.id, record.text)) ?? []);
+    }
     if (vectors.length !== records.length) {
       throw new Error(`Embedding count mismatch: expected ${records.length}, got ${vectors.length}`);
     }
@@ -774,11 +792,12 @@ export class SpecVectorIndex {
       recordCount: records.length,
       tableDigest: digestPersistedSpecRows(persistedRows),
       ...(dim && indexKey ? { embeddingKey: indexKey } : {}),
+      ...(embeddingFailure && { embeddingsPending: true }),
     };
     await writeSpecMeta(outputDir, meta);
     await SpecVectorIndex._rememberVerifiedTable(outputDir, table, meta);
 
-    return { recordCount: records.length, hasEmbeddings: dim > 0 };
+    return { recordCount: records.length, hasEmbeddings: dim > 0, ...(embeddingFailure && { embeddingFailure }) };
   }
 
   /**

@@ -12,6 +12,11 @@ import { FakeQdrant } from '../../core/analyzer/__tests__/fake-qdrant.test.helpe
 
 import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { analyzeCommand } from './analyze.js';
+import { EmbeddingService } from '../../core/analyzer/embedding-service.js';
+import { SpecVectorIndex } from '../../core/analyzer/spec-vector-index.js';
+import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
+import { VectorIndex } from '../../core/analyzer/vector-index.js';
+import { openStoredVectorIndex, publishedAnalysisFingerprint } from '../../core/analyzer/vector-store.js';
 
 const FAKE_CONFIG = {
   version: '1.0.0', projectType: 'nodejs' as const, openspecPath: './openspec',
@@ -76,35 +81,79 @@ describe('analyze --embed: a failed index publication is reported as a publicati
     expect(printed).toMatch(/Built keyword \(BM25\) search index/);
   });
 
-  it('keeps the earlier semantic index when the provider returns an ordinary 500', async () => {
+  it.each([429, 500, 401])('continues analysis after embedding HTTP %i with a current searchable index', async (status) => {
     qdrant.intercept = undefined;
-    await analyzeCommand.parseAsync(['--embed'], { from: 'user' });
+    const specs = join(root, 'openspec', 'specs', 'ledger');
+    await mkdir(specs, { recursive: true });
+    await writeFile(join(specs, 'spec.md'), '## Requirements\n### Requirement: Initial ledger\nThe ledger SHALL support oldguarantee.\n');
+    const stableSpecs = join(root, 'openspec', 'specs', 'history');
+    await mkdir(stableSpecs, { recursive: true });
+    await writeFile(join(stableSpecs, 'spec.md'), '## Requirements\n### Requirement: Stable history\nHistory SHALL retain fixedarchive.\n');
+    await writeFile(join(root, 'keep.ts'), 'export function stableAnchor() { return "stablemarker"; }\n');
+    await analyzeCommand.parseAsync(['--embed', '--force'], { from: 'user' });
+    expect(process.exitCode).toBeUndefined();
 
     const output = join(root, '.openlore', 'analysis');
-    const metadata = join(output, 'vector-index-meta.json');
-    const published = await readFile(metadata, 'utf8');
-    expect(JSON.parse(published).hasEmbeddings).toBe(true);
-    const collections = [...qdrant.collections.keys()];
-    expect(collections.length).toBeGreaterThan(0);
-    const writes = qdrant.callsTo('PUT', '/points').length;
-
-    // Change the embedding provider settings while retaining the same source generation.
-    const config = { ...FAKE_CONFIG, embedding: { baseUrl: 'http://127.0.0.1/v1', model: 'new-model' } };
-    await writeFile(join(root, '.openlore', 'config.json'), JSON.stringify(config));
-    vi.stubEnv('EMBED_MODEL', 'new-model');
-    const refuse = vi.fn(async () => Response.json({ error: 'Model server temporarily unavailable' }, { status: 500 }));
+    const db = join(output, 'vector-index');
+    const basis = publishedAnalysisFingerprint(output);
+    const descriptor = join(db, 'functions.index.json');
+    const previous = JSON.parse(await readFile(descriptor, 'utf8'));
+    expect(previous.backend).toBe('qdrant');
+    expect(previous.analysis_fingerprint).toBe(basis);
+    const healthy = qdrant.fallback;
+    const refuse = vi.fn(async () => Response.json({ error: 'Model server temporarily unavailable' }, { status }));
     qdrant.fallback = refuse;
+    await writeFile(join(root, 'a.ts'), 'export function revisedLedger() { return "newledgerphrase"; }\n');
+    await writeFile(join(specs, 'spec.md'), '## Requirements\n### Requirement: Revised ledger\nThe ledger SHALL support newguarantee.\n');
     consoleSpy.mockClear();
 
-    await analyzeCommand.parseAsync(['--embed'], { from: 'user' });
+    await analyzeCommand.parseAsync(['--embed', '--force'], { from: 'user' });
 
     const printed = consoleSpy.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
-    expect(printed).toMatch(/Analysis is up to date/);
-    expect(consoleError.mock.calls.flat().join(' ')).toMatch(/Analysis failed: Embedding API error 500/);
-    expect(process.exitCode).toBe(1);
+    expect(printed).toMatch(new RegExp(`vectors not refreshed.*${status}`, 'i'));
+    expect(printed).toMatch(/Re-run openlore analyze/i);
+    const currentBasis = publishedAnalysisFingerprint(output);
+    expect(currentBasis).not.toBe(basis);
+    expect(process.exitCode).toBeUndefined();
     expect(refuse).toHaveBeenCalledTimes(1);
-    expect(await readFile(metadata, 'utf8')).toBe(published);
-    expect(qdrant.callsTo('PUT', '/points')).toHaveLength(writes);
-    expect([...qdrant.collections.keys()]).toEqual(collections);
+    vi.stubEnv('OPENLORE_PINNED_INDEX', '1');
+
+    const changed = await VectorIndex.search(output, 'revisedLedger', null);
+    const stable = await VectorIndex.search(output, 'stableAnchor', null);
+    expect(changed[0].record.name).toBe('revisedLedger');
+    expect(stable[0].record.name).toBe('stableAnchor');
+    expect(changed[0].scoreKind).toBe('bm25');
+    expect(await VectorIndex.search(output, 'hello', null)).toHaveLength(0);
+    expect((await TextLineIndex.searchText(output, 'newledgerphrase'))[0].filePath).toBe('a.ts');
+    expect((await TextLineIndex.searchText(output, 'stablemarker'))[0].filePath).toBe('keep.ts');
+    expect(await TextLineIndex.searchText(output, 'hello world')).toHaveLength(0);
+    expect((await SpecVectorIndex.search(output, 'newguarantee', null))[0].record.title).toContain('Revised ledger');
+    expect((await SpecVectorIndex.search(output, 'fixedarchive', null))[0].record.title).toContain('Stable history');
+    expect(await SpecVectorIndex.search(output, 'oldguarantee', null)).toHaveLength(0);
+
+    const partial = await openStoredVectorIndex(db, 'functions');
+    const rows = await partial.backend.loadAll({ includeParts: true });
+    expect(rows.some(row => row.name === 'stableAnchor' && row.vector && row.keywordOnly !== true)).toBe(true);
+    expect(rows.some(row => row.name === 'revisedLedger' && (!row.vector || row.keywordOnly === true))).toBe(true);
+    expect(partial.identity.hasKeywordOnlyRows).toBe(true);
+    const documents = await openStoredVectorIndex(db, 'specs');
+    expect(documents.identity.hasKeywordOnlyRows).toBe(true);
+    expect((await documents.backend.loadAll()).some(row => String(row.text).includes('fixedarchive') && row.vector)).toBe(true);
+    expect(JSON.parse(await readFile(descriptor, 'utf8')).analysis_fingerprint).toBe(currentBasis);
+    for (const path of [join(db, 'specs.index.json'), join(output, 'text-line-index', 'text_lines.index.json')]) {
+      expect(JSON.parse(await readFile(path, 'utf8')).analysis_fingerprint).toBe(currentBasis);
+    }
+
+    qdrant.fallback = healthy;
+    vi.stubEnv('OPENLORE_PINNED_INDEX', '');
+    await analyzeCommand.parseAsync(['--embed'], { from: 'user' });
+    expect(process.exitCode).toBeUndefined();
+    vi.stubEnv('OPENLORE_PINNED_INDEX', '1');
+    const rebuilt = await openStoredVectorIndex(db, 'functions');
+    expect(rebuilt.identity.hasKeywordOnlyRows).toBeUndefined();
+    const embedder = new EmbeddingService({ baseUrl: 'http://embed.test/v1', model: 'embed-model' });
+    expect((await VectorIndex.search(output, 'revisedLedger', embedder)).some(result =>
+      result.record.name === 'revisedLedger' && result.scoreKind !== 'bm25')).toBe(true);
+    expect((await SpecVectorIndex.search(output, 'newguarantee', embedder))[0].scoreKind).not.toBe('bm25');
   });
 });

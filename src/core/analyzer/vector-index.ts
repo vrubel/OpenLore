@@ -22,7 +22,7 @@ import { isPathAllowed } from '../services/mcp-handlers/root-allowlist.js';
 import {
   IndexPublicationError, embeddingVectorsReusable, IndexUnavailable, hasStoredVectorIndex, openStoredVectorIndex, publishVectorIndex,
   publishedAnalysisFingerprint, needsGeneration, usesStoredBackend,
-  embeddingIndexKey, embeddingRows, isPrimaryEmbeddingRow,
+  cachedEmbeddingParts, embeddingInputKey, embeddingIndexKey, embeddingRows, isPrimaryEmbeddingRow, readReusableEmbeddingParts,
   type IndexIdentity, type VectorRecord,
 } from './vector-store.js';
 import { searchVector, type SearchStatus } from './index-capabilities.js';
@@ -32,7 +32,7 @@ import { join, resolve } from 'node:path';
 import { isModuleCaller } from './call-graph-types.js';
 import type { CallEdge, FunctionNode } from './call-graph.js';
 import type { FileSignatureMap } from './signature-extractor.js';
-import { embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
+import { EmbeddingResponseError, embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
 import { getSkeletonContent, isSkeletonWorthIncluding } from './code-shaper.js';
 import { isProjectedLanguage, PROJECTED_LANGUAGE_SQL } from './projected-language.js';
 import { logger } from '../../utils/logger.js';
@@ -1528,29 +1528,6 @@ function findSignatureEntry(
 // ============================================================================
 
 const BEHIND_FILE = 'vector-index-behind.json';
-const embeddingInputKey = (id: unknown, text: unknown): string => JSON.stringify([id, text]);
-
-/** Recover all vectors of a logical input. Secondary points do not duplicate the source text. */
-function cachedEmbeddingParts(rows: readonly Record<string, unknown>[]): Map<string, EmbeddingPart[]> {
-  const primary = new Map(rows.filter(isPrimaryEmbeddingRow).map(row => [row.id, row.text]));
-  const cache = new Map<string, EmbeddingPart[]>();
-  for (const row of rows) {
-    if (!row.vector) continue;
-    const text = primary.get(row.id);
-    if (typeof text !== 'string') continue;
-    const key = embeddingInputKey(row.id, text);
-    const parts = cache.get(key) ?? [];
-    parts.push({
-      start: Number(row.partStart ?? 0),
-      end: Number(row.partEnd ?? text.length),
-      vector: Array.from(row.vector as ArrayLike<number>),
-    });
-    cache.set(key, parts);
-  }
-  for (const parts of cache.values()) parts.sort((left, right) => left.start - right.start);
-  return cache;
-}
-
 function functionEmbeddingRows(record: Omit<FunctionRecord, 'vector'>, parts: EmbeddingPart[] | null, adaptive: boolean) {
   return embeddingRows(record, parts, adaptive)
     .map(row => isPrimaryEmbeddingRow(row) ? row : { ...row, signature: '', docstring: '' });
@@ -1653,6 +1630,7 @@ export class VectorIndex {
     productionFunctions: number;
     testFunctions: number;
     signatureOnlySymbols: number;
+    embeddingFailure?: string;
   }> {
     return withVectorIndexMutation(outputDir, () => VectorIndex.buildUnlocked(
       outputDir, nodes, signatures, hubIds, entryPointIds, embedSvc, fileContents, incremental,
@@ -1682,6 +1660,7 @@ export class VectorIndex {
     productionFunctions: number;
     testFunctions: number;
     signatureOnlySymbols: number;
+    embeddingFailure?: string;
   }> {
     quietNativeLoggingOnce();
 
@@ -1842,53 +1821,46 @@ export class VectorIndex {
       existingMeta.hasEmbeddings &&
       (usesStoredBackend(dbPath, TABLE_NAME) || embeddingVectorsReusable(existingMeta.model, embedSvc.modelName));
 
-    if (canReuseVectors) {
-      try {
-        const stored = await openStoredVectorIndex(dbPath, TABLE_NAME);
-        if (stored.identity.embeddingKey === indexKey && embeddingVectorsReusable(stored.identity.model, embedSvc.modelName)) {
-          cachedVectors = cachedEmbeddingParts(await stored.backend.loadAll({ includeParts: true }));
-        }
-      } catch {
-        // Existing index unreadable — fall back to full build
-        cachedVectors = new Map();
-      }
-    }
+    if (canReuseVectors) cachedVectors = await readReusableEmbeddingParts(dbPath, TABLE_NAME, embedSvc.modelName, indexKey);
 
-    // ── Split into cached vs needs-embedding ────────────────────────────────
-    const toEmbed: typeof candidates = [];
-    const toEmbedIdx: number[] = []; // index into `candidates`
-    const cachedIdx: number[] = [];
-    for (let i = 0; i < candidates.length; i++) {
-      const r = candidates[i];
-      if (embeddingPolicy && !embeddingPolicy.admitted(r.filePath, 'embed', true)) continue;
-      const cacheKey = embeddingInputKey(r.id, r.text);
-      if (cachedVectors.has(cacheKey)) {
-        cachedIdx.push(i);
-      } else {
-        toEmbed.push(r);
-        toEmbedIdx.push(i);
-      }
-    }
-
-    // Keep the counters and lexical corpus at logical-record granularity.
-    const fresh = toEmbed.length ? await embedIndexTexts(embedSvc, toEmbed.map(r => r.text)) : [];
-    if (fresh.length !== toEmbed.length) throw new Error('Embedding count mismatch for new functions.');
     const partsByRecord = new Map<number, EmbeddingPart[]>();
-    for (const idx of cachedIdx) {
-      const { id, text } = candidates[idx];
-      partsByRecord.set(idx, cachedVectors.get(embeddingInputKey(id, text))!);
-    }
-    for (const [i, idx] of toEmbedIdx.entries()) partsByRecord.set(idx, fresh[i]);
-
-    let embedded = toEmbed.length;
-    // Reuse is unsafe if the provider silently switched dimensions.
-    const newDimension = fresh.find(parts => parts.length)?.[0].vector.length;
-    if (newDimension && cachedIdx.some(idx => partsByRecord.get(idx)?.[0].vector.length !== newDimension)) {
-      const refreshed = await embedIndexTexts(embedSvc, cachedIdx.map(idx => candidates[idx].text));
-      if (refreshed.length !== cachedIdx.length) throw new Error('Embedding count mismatch while rebuilding changed vector dimensions.');
-      for (const [i, idx] of cachedIdx.entries()) partsByRecord.set(idx, refreshed[i]);
-      embedded += cachedIdx.length;
-      cachedIdx.length = 0;
+    const allowed = (record: typeof candidates[number]) => !embeddingPolicy || embeddingPolicy.admitted(record.filePath, 'embed', true);
+    const restoreCached = () => {
+      partsByRecord.clear();
+      for (const [idx, row] of candidates.entries()) {
+        const parts = cachedVectors.get(embeddingInputKey(row.id, row.text));
+        if (parts && allowed(row)) partsByRecord.set(idx, parts);
+      }
+    };
+    restoreCached();
+    const pending = [...candidates.keys()].filter(idx => allowed(candidates[idx]) && !partsByRecord.has(idx));
+    let embedded = pending.length;
+    let reused = partsByRecord.size;
+    let embeddingFailure: string | undefined;
+    try {
+      const fresh = pending.length ? await embedIndexTexts(embedSvc, pending.map(idx => candidates[idx].text)) : [];
+      if (fresh.length !== pending.length) throw new Error('Embedding count mismatch for new functions.');
+      const newDimension = fresh.find(parts => parts.length)?.[0].vector.length;
+      // Reuse is unsafe if the provider silently switched dimensions.
+      if (newDimension && [...partsByRecord.values()].some(parts => parts[0].vector.length !== newDimension)) {
+        const cached = [...partsByRecord.keys()];
+        const refreshed = await embedIndexTexts(embedSvc, cached.map(idx => candidates[idx].text));
+        if (refreshed.length !== cached.length) throw new Error('Embedding count mismatch while rebuilding changed vector dimensions.');
+        for (const [i, idx] of cached.entries()) partsByRecord.set(idx, refreshed[i]);
+        embedded += cached.length;
+        reused = 0;
+      }
+      for (const [i, idx] of pending.entries()) partsByRecord.set(idx, fresh[i]);
+    } catch (error) {
+      if (!(error instanceof EmbeddingResponseError)) throw error;
+      embeddingFailure = error.message;
+      // A forced refresh can reuse exact previous records after a provider refusal.
+      if (!canReuseVectors && VectorIndex.exists(outputDir)) {
+        cachedVectors = await readReusableEmbeddingParts(dbPath, TABLE_NAME, embedSvc.modelName, indexKey);
+      }
+      restoreCached();
+      embedded = 0;
+      reused = partsByRecord.size;
     }
     const fullRecords = candidates.flatMap((record, idx) => functionEmbeddingRows(record, partsByRecord.get(idx) ?? null, adaptive));
     const dim = fullRecords.find(record => record.vector)?.vector?.length ?? 0;
@@ -1936,12 +1908,13 @@ export class VectorIndex {
 
     return {
       embedded,
-      reused: cachedIdx.length,
+      reused,
       total: candidates.length,
       hasEmbeddings: dim > 0,
       productionFunctions,
       testFunctions,
       signatureOnlySymbols,
+      ...(embeddingFailure && { embeddingFailure }),
     };
   }
 

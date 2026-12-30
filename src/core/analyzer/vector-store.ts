@@ -158,6 +158,45 @@ export function embeddingRows<T extends { id: string; text: string }>(
 
 export const isPrimaryEmbeddingRow = (row: Record<string, unknown>): boolean => !(Number(row.partStart) > 0);
 
+export const embeddingInputKey = (id: unknown, text: unknown): string => JSON.stringify([id, text]);
+
+/** Recover all vectors of a logical input. Secondary points do not duplicate the source text. */
+export function cachedEmbeddingParts(rows: readonly Record<string, unknown>[]): Map<string, EmbeddingPart[]> {
+  const primary = new Map(rows.filter(isPrimaryEmbeddingRow).map(row => [row.id, row.text]));
+  const cache = new Map<string, EmbeddingPart[]>();
+  for (const row of rows) {
+    if (!row.vector) continue;
+    const text = primary.get(row.id);
+    if (typeof text !== 'string') continue;
+    const key = embeddingInputKey(row.id, text);
+    const parts = cache.get(key) ?? [];
+    parts.push({
+      start: Number(row.partStart ?? 0),
+      end: Number(row.partEnd ?? text.length),
+      vector: Array.from(row.vector as ArrayLike<number>),
+    });
+    cache.set(key, parts);
+  }
+  for (const parts of cache.values()) parts.sort((left, right) => left.start - right.start);
+  return cache;
+}
+
+/** Load verified vectors for a writer rebuilding the current corpus. Readers remain generation-bound. */
+export async function readReusableEmbeddingParts(
+  db: string, table: IndexTable, model: string | null | undefined, key: string | undefined,
+): Promise<Map<string, EmbeddingPart[]>> {
+  try {
+    const stored = await openStoredVectorIndex(db, table);
+    if (stored.identity.dim > 0 && stored.identity.embeddingKey === key
+      && embeddingVectorsReusable(stored.identity.model, model)) {
+      return cachedEmbeddingParts(await stored.backend.loadAll({ includeParts: true }));
+    }
+  } catch {
+    // The current corpus can still be rebuilt from authoritative text.
+  }
+  return new Map();
+}
+
 const pointKey = (row: Pick<VectorRecord, 'id' | 'partStart' | 'partEnd'>): string => isPrimaryEmbeddingRow(row)
   ? row.id
   : '\u0000' + JSON.stringify([row.id, row.partStart, row.partEnd]);

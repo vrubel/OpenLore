@@ -85,7 +85,6 @@ import {
   updateFingerprintMetadata,
   type IndexReport,
 } from '../../core/analyzer/analysis-indexes.js';
-import { EmbeddingResponseError } from '../../core/analyzer/embedding-service.js';
 import { VectorIndexLockContendedError } from '../../core/analyzer/vector-index.js';
 import { readGenerationSnapshot, REQUIRED_ANALYSIS_ARTIFACTS } from '../../core/runtime/analysis-generation.js';
 
@@ -610,7 +609,11 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
           config: openloreConfig,
           keywordOnly,
           reporter: {
-            report(event): void { console.log(event.status === 'warning' ? formatSpecIndexFailure(event.detail ?? 'unknown error', options.freshSpecDirectory === true, defaultSpecsDir(rootPath)) : `    ${event.detail ?? 'Spec index updated'}`); },
+            report(event): void {
+              if (event.status === 'degraded') console.log(`    ⚠ ${safe(event.detail ?? '')}`);
+              else if (event.status === 'warning') console.log(formatSpecIndexFailure(event.detail ?? 'unknown error', options.freshSpecDirectory === true, defaultSpecsDir(rootPath)));
+              else if (event.status !== 'start') console.log(`    ${event.detail ?? 'Spec index updated'}`);
+            },
           },
         });
         return;
@@ -765,7 +768,6 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
             if (!options.embedded) logger.info('Next step', 'Ask about the code: openlore orient "<task>" (spec generation is optional: openlore generate)');
             return;
           } catch (readErr) {
-            if (readErr instanceof EmbeddingResponseError) throw readErr;
             logger.debug(`Could not read existing analysis summary: ${(readErr as Error).message}`);
           }
         } else {
@@ -1163,7 +1165,7 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
       // ========================================================================
       // Always build an index so orient() works. With embeddings when available,
       // otherwise (or with --no-embed) a keyword-only BM25 index.
-      await runEmbedStep(
+      const indexesReady = await runEmbedStep(
         rootPath,
         outputPath,
         openloreConfig,
@@ -1183,7 +1185,8 @@ After analysis, agents query the index (openlore orient, or the MCP server). Spe
       console.log(`  Total time: ${formatDuration(totalDuration)}`);
       console.log('');
 
-      logger.success('Index ready.');
+      if (indexesReady) logger.success('Index ready.');
+      else logger.warning('Analysis completed with search index warnings.');
       logger.blank();
       if (!options.embedded) logger.info('Next step', 'Ask about the code: openlore orient "<task>" (spec generation is optional: openlore generate)');
 
@@ -1220,7 +1223,7 @@ async function runEmbedStep(
   generationId?: string,
   waitForLock = false,
   clean?: { commit?: string; reason?: string },
-): Promise<void> {
+): Promise<boolean> {
   // With no OpenSpec corpus the skip note names the sources found and looked for (task 12.1).
   // A spec root outside the writable repository cannot be indexed, but does
   // not prevent local code search. The spec builder reports that condition.
@@ -1235,7 +1238,8 @@ async function runEmbedStep(
         return;
       }
       const label = event.index === 'function' ? 'Function index' : event.index === 'text' ? 'Text line index' : 'Spec index';
-      if (event.index === 'spec' && (event.status === 'warning' || event.status === 'skip')) {
+      if (event.status === 'degraded') console.log(`    ⚠ ${label}: ${safe(event.detail ?? '')}`);
+      else if (event.index === 'spec' && (event.status === 'warning' || event.status === 'skip')) {
         console.log(formatSpecIndexFailure(event.detail ?? 'unknown error', freshSpecDirectory, defaultSpecsDir(rootPath), noCorpus));
       } else if (event.status === 'warning') console.log(`    ⚠ ${label} skipped: ${safe(event.detail ?? 'unknown error')}`);
       else if (event.status === 'skip') console.log(`    ℹ ${label} skipped${event.detail ? `: ${safe(event.detail)}` : ''}`);
@@ -1243,7 +1247,7 @@ async function runEmbedStep(
     },
   };
   try {
-    await buildAnalysisIndexes({
+    const index = await buildAnalysisIndexes({
       rootPath,
       outputPath,
       config: openloreConfig,
@@ -1258,6 +1262,7 @@ async function runEmbedStep(
       clean,
       reporter,
     });
+    return index.degraded.length === 0;
   } catch (error) {
     // Contention is fatal by design: the alternative — the historical one — was to write a
     // keyword-only index over a build already in flight and exit 0, leaving a repository
