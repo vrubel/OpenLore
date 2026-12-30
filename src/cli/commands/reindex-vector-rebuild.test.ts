@@ -21,7 +21,7 @@ import { McpWatcher } from '../../core/services/mcp-watcher.js';
 import { VectorIndex, _resetVectorIndexCachesForTesting } from '../../core/analyzer/vector-index.js';
 import { readIndexReceipt } from '../../core/analyzer/analysis-indexes.js';
 import { SpecVectorIndex } from '../../core/analyzer/spec-vector-index.js';
-import { hasLancedb, openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
+import { embeddingIndexKey, hasLancedb, openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
 import { CallGraphBuilder, type FunctionNode } from '../../core/analyzer/call-graph.js';
 import { detectLanguage, extractSignatures } from '../../core/analyzer/signature-extractor.js';
 import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
@@ -31,6 +31,12 @@ import { analyzeCommand, runAnalysis } from './analyze.js';
 
 const DIM = 4;
 const vector = (text: string) => [text.length % 5 + 1, 1, 2, 3];
+function compatibleEmbedder(model = 'embed-model'): EmbeddingService {
+  const embedder = new EmbeddingService({ model, baseUrl: 'http://embed.test/v1' });
+  vi.spyOn(embedder, 'embedIndexTexts').mockImplementation(async texts =>
+    texts.map(text => [{ start: 0, end: text.length, vector: vector(text) }]));
+  return embedder;
+}
 /** Dimension the stubbed `/embeddings` provider answers with. */
 let providerDim = DIM;
 
@@ -388,19 +394,20 @@ describe('D2: reindex on an index it cannot update semantically', () => {
 
   it('control: an index with a generation of the same model stays semantic and the command exits 0', async () => {
     const base = await seedAnalysis();
-    const svc = { modelName: 'embed-model', embed: vi.fn(async (texts: string[]) => texts.map(vector)) } as unknown as EmbeddingService;
     const foo = {
       id: 'a.ts::foo', name: 'foo', filePath: 'a.ts', language: 'TypeScript', isAsync: false,
       signature: 'export function foo()', docstring: '', fanIn: 0, fanOut: 0, startIndex: 0, endIndex: 0,
     } as FunctionNode;
-    await VectorIndex.build(analysisDir, [foo], [], new Set(), new Set(), svc);
+    await VectorIndex.build(analysisDir, [foo], [], new Set(), new Set(), compatibleEmbedder());
     await commitChange();
 
     const { exitCode } = await runReindex(['--since', base]);
 
     expect(exitCode).toBe(0);
     const stored = await openStoredVectorIndex(vectorDir(), 'functions');
-    expect(stored.identity).toMatchObject({ dim: DIM, model: 'embed-model' });
+    expect(stored.identity).toMatchObject({
+      dim: DIM, model: 'embed-model', embeddingKey: embeddingIndexKey(EmbeddingService.fromEnv()),
+    });
     const rows = await stored.backend.loadAll();
     expect(rows.map(row => row.id)).toEqual(expect.arrayContaining(['a.ts::foo', 'a.ts::baz']));
     expect(rows.every(row => (row.vector as number[]).length === DIM)).toBe(true);
@@ -421,12 +428,11 @@ describe('D2: reindex refuses up front when the semantic index cannot be kept cu
   }
 
   async function generationIndex(modelName: string): Promise<void> {
-    const svc = { modelName, embed: vi.fn(async (texts: string[]) => texts.map(vector)) } as unknown as EmbeddingService;
     const foo = {
       id: 'a.ts::foo', name: 'foo', filePath: 'a.ts', language: 'TypeScript', isAsync: false,
       signature: 'export function foo()', docstring: '', fanIn: 0, fanOut: 0, startIndex: 0, endIndex: 0,
     } as FunctionNode;
-    await VectorIndex.build(analysisDir, [foo], [], new Set(), new Set(), svc);
+    await VectorIndex.build(analysisDir, [foo], [], new Set(), new Set(), compatibleEmbedder(modelName));
   }
 
   it('ru18 semantic index, empty delta: exit 1 with the recovery command, marker and index untouched', async () => {
@@ -483,11 +489,14 @@ describe('D2: reindex refuses up front when the semantic index cannot be kept cu
   it('control: an index with a generation of the same model, empty delta: exit 0 and the marker advances', async () => {
     const base = await seedAnalysis();
     await generationIndex('embed-model');
+    const before = (await openStoredVectorIndex(vectorDir(), 'functions')).identity;
 
     const { exitCode } = await runReindex(['--since', base]);
 
     expect(exitCode).toBe(0);
     expect(marker()).toBe(true);
+    expect((await openStoredVectorIndex(vectorDir(), 'functions')).identity).toEqual(before);
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 
@@ -531,17 +540,24 @@ describe('D2: every reindex fails until the vector index has caught up with the 
 
   it('control: a full build clears it — the next reindex exits 0', async () => {
     const base = await seedAnalysis();
-    await VectorIndex.build(analysisDir, [fooNode], [], new Set(), new Set(), svc());
+    const embedder = compatibleEmbedder();
+    await VectorIndex.build(analysisDir, [fooNode], [], new Set(), new Set(), embedder);
     await commitChange();
     providerDim = 3;
-    expect((await runReindex(['--since', base])).exitCode).not.toBe(0);
+    const refusal = await runReindex(['--since', base]);
+    expect(refusal.exitCode).toBe(1);
+    expect(refusal.stderr).toContain('vectors that do not match the saved semantic index');
+    expect(marker()).toBe(false);
     providerDim = DIM;
 
     const baz = { ...fooNode, id: 'a.ts::baz', name: 'baz', signature: 'export function baz()' } as FunctionNode;
-    await VectorIndex.build(analysisDir, [fooNode, baz], [], new Set(), new Set(), svc());
+    await VectorIndex.build(analysisDir, [fooNode, baz], [], new Set(), new Set(), embedder);
 
     expect((await runReindex(['--since', base])).exitCode).toBe(0);
     expect(marker()).toBe(true);
+    const rebuilt = await openStoredVectorIndex(vectorDir(), 'functions');
+    expect(rebuilt.identity).toMatchObject({ dim: DIM, embeddingKey: embeddingIndexKey(embedder) });
+    expect((await rebuilt.backend.loadAll()).map(row => row.id).sort()).toEqual(['a.ts::baz', 'a.ts::foo']);
   });
 });
 
@@ -627,11 +643,10 @@ describe('reindex keeps keyword and semantic search in sync', () => {
     const inputs = Object.entries(files).map(([path, content]) => ({ path, content, language: detectLanguage(path) }));
     const graph = await new CallGraphBuilder().build(inputs);
     const signatures = inputs.map(f => extractSignatures(f.path, f.content));
-    const svc = { modelName: 'embed-model', embed: async (texts: string[]) => texts.map(vector) } as EmbeddingService;
     const basis = await computePortableFingerprint(root);
     await VectorIndex.build(out, [...graph.nodes.values()], signatures,
       new Set(graph.hubFunctions.map(n => n.id)), new Set(graph.entryPoints.map(n => n.id)),
-      semantic ? svc : null, new Map(Object.entries(files)), false, basis, graph.edges);
+      semantic ? compatibleEmbedder() : null, new Map(Object.entries(files)), false, basis, graph.edges);
     await TextLineIndex.build(out, inputs.map(f => ({ filePath: f.path, content: f.content })), basis);
   }
 

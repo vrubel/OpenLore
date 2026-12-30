@@ -2,14 +2,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { embedIndexTexts, type Embedder, type EmbeddingPart } from './embedding-service.js';
 
 const {
   vectorBuild, textBuild, specBuild, readSourceCapped, resolveEmbedder, indexCapabilityAgreement, TestLockContendedError,
-  backgroundSemanticAllowed, indexCarriesLocalVectors, localEmbed, readCurrentGeneration,
+  backgroundSemanticAllowed, indexCarriesLocalVectors, localEmbed, localEmbedIndexTexts, readCurrentGeneration,
 } = vi.hoisted(() => ({
   vectorBuild: vi.fn(), textBuild: vi.fn(), specBuild: vi.fn(), readSourceCapped: vi.fn(), resolveEmbedder: vi.fn(),
   indexCapabilityAgreement: vi.fn(),
-  backgroundSemanticAllowed: vi.fn(), indexCarriesLocalVectors: vi.fn(), localEmbed: vi.fn(), readCurrentGeneration: vi.fn(),
+  backgroundSemanticAllowed: vi.fn(), indexCarriesLocalVectors: vi.fn(), localEmbed: vi.fn(),
+  localEmbedIndexTexts: vi.fn(), readCurrentGeneration: vi.fn(),
   // Declared here, not at module scope: `vi.mock` factories are hoisted above every
   // top-level binding, so a class defined outside is still uninitialized when they run.
   TestLockContendedError: class TestLockContendedError extends Error {
@@ -32,11 +34,15 @@ vi.mock('./embedder.js', () => ({
   resolveEmbedder, indexCapabilityAgreement, embedderMode: () => 'keyword',
   backgroundSemanticAllowed, indexCarriesLocalVectors, localEmbedderInstalled: () => true,
 }));
-vi.mock('./local-embedding-service.js', () => ({
-  LocalEmbeddingService: Object.assign(vi.fn(function () { return { modelName: 'local:test-model', embed: localEmbed }; }), {
-    shared: vi.fn(() => ({ modelName: 'local:test-model', embed: localEmbed })),
-  }),
-}));
+vi.mock('./local-embedding-service.js', () => {
+  const fixture = () => ({
+    modelName: 'local:test-model', indexEmbeddingKey: 'test-local-parts',
+    embed: localEmbed, embedIndexTexts: localEmbedIndexTexts,
+  });
+  return {
+    LocalEmbeddingService: Object.assign(vi.fn(function () { return fixture(); }), { shared: vi.fn(fixture) }),
+  };
+});
 vi.mock('../runtime/analysis-generation.js', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   readCurrentGeneration,
@@ -347,6 +353,8 @@ describe('background local vectors (change: enable-local-semantic-search-in-back
   };
   let root: string;
   let outputPath: string;
+  let writtenParts: EmbeddingPart[][][];
+  const parts = [[{ start: 0, end: 6, vector: [0.5, 0.5] }, { start: 6, end: 8, vector: [0.75, 0.25] }]];
 
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -358,10 +366,12 @@ describe('background local vectors (change: enable-local-semantic-search-in-back
     backgroundSemanticAllowed.mockReturnValue(true);
     indexCarriesLocalVectors.mockReturnValue(false);
     localEmbed.mockImplementation(async (texts: string[]) => texts.map(() => [0.5, 0.5]));
+    localEmbedIndexTexts.mockResolvedValue(parts);
     readCurrentGeneration.mockResolvedValue({ generationId: 'generation-1' });
-    // Each build embeds its records, as the real one does.
-    vectorBuild.mockImplementation(async (_dir: string, _n: unknown, _s: unknown, _h: unknown, _e: unknown, embedder: { embed(t: string[]): Promise<number[][]> }) => {
-      await embedder.embed(['record f']);
+    writtenParts = [];
+    // The real writer indexes through the adaptive entry point.
+    vectorBuild.mockImplementation(async (_dir: string, _n: unknown, _s: unknown, _h: unknown, _e: unknown, embedder: Embedder) => {
+      writtenParts.push(await embedIndexTexts(embedder, ['record f']));
       return { hasEmbeddings: true };
     });
   });
@@ -376,8 +386,10 @@ describe('background local vectors (change: enable-local-semantic-search-in-back
     expect(vectorBuild).toHaveBeenCalledTimes(2);
     expect(vectorBuild.mock.calls[0][0]).not.toBe(outputPath);
     expect(vectorBuild.mock.calls[1][0]).toBe(outputPath);
-    // The probe and the scratch build embed; the real write replays and embeds nothing.
-    expect(localEmbed).toHaveBeenCalledTimes(2);
+    expect(writtenParts).toEqual([parts, parts]);
+    // One health probe and one adaptive batch. Publishing replays the same parts.
+    expect(localEmbed.mock.calls).toEqual([[['openlore']]]);
+    expect(localEmbedIndexTexts.mock.calls).toEqual([[['record f']]]);
   });
 
   it('writes nothing when the repository opted out', async () => {

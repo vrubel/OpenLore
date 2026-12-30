@@ -6,8 +6,8 @@
  * distinguishable outcome — a refusal, the "vectors behind" marker, reindex
  * exit 1 with the recovery command, the published index untouched — and a full
  * build (what Maestro runs on exit 1) clears it. Any failed publication on the
- * incremental path is treated the same. An index without repeats updates as
- * before.
+ * incremental path is treated the same. An old semantic generation without
+ * repeats still needs one rebuild to use the current embedding input format.
  *
  * Real git repo, EdgeStore and vector store; a real EmbeddingService from the
  * environment against a stubbed `/embeddings` endpoint; Qdrant faked.
@@ -21,11 +21,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EdgeStore } from '../../core/services/edge-store.js';
 import { VectorIndex, _resetVectorIndexCachesForTesting } from '../../core/analyzer/vector-index.js';
-import { openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
+import { embeddingIndexKey, openStoredVectorIndex } from '../../core/analyzer/vector-store.js';
 import { extractSignatures } from '../../core/analyzer/signature-extractor.js';
 import { FakeQdrant } from '../../core/analyzer/__tests__/fake-qdrant.test.helper.js';
 import type { FunctionNode } from '../../core/analyzer/call-graph.js';
-import type { EmbeddingService } from '../../core/analyzer/embedding-service.js';
+import { EmbeddingService } from '../../core/analyzer/embedding-service.js';
 import { reindexCommand } from './reindex.js';
 
 const DIM = 4;
@@ -105,6 +105,15 @@ async function folder(): Promise<Record<string, string>> {
     state[name] = name.endsWith('.json') ? await readFile(join(vectorDir(), name), 'utf8') : 'dir';
   }
   return state;
+}
+
+async function rebuildSemanticIndex() {
+  const embedder = EmbeddingService.fromEnv();
+  await VectorIndex.build(analysisDir, [node('b.ts', 'foo'), node('b.ts', 'baz')], [extractSignatures('a.ts', A_SOURCE)],
+    new Set(), new Set(), embedder);
+  const stored = await openStoredVectorIndex(vectorDir(), 'functions');
+  expect(stored.identity).toMatchObject({ dim: DIM, model: 'embed-model', embeddingKey: embeddingIndexKey(embedder) });
+  return stored;
 }
 
 async function runReindex(args: string[]): Promise<{ exitCode: number; stderr: string }> {
@@ -191,8 +200,8 @@ describe('D2: an ru19 index with a repeated id is refused, not silently left beh
     await changeB();
     expect((await runReindex(['--since', base])).exitCode).not.toBe(0);
 
-    await VectorIndex.build(analysisDir, [node('b.ts', 'foo'), node('b.ts', 'baz')], [extractSignatures('a.ts', A_SOURCE)], new Set(), new Set(), svc());
-    const ids = (await (await openStoredVectorIndex(vectorDir(), 'functions')).backend.loadAll()).map(r => r.id);
+    const rebuilt = await rebuildSemanticIndex();
+    const ids = (await rebuilt.backend.loadAll()).map(r => r.id);
     expect(new Set(ids).size).toBe(ids.length);
 
     expect((await runReindex(['--since', base])).exitCode).toBe(0);
@@ -200,15 +209,25 @@ describe('D2: an ru19 index with a repeated id is refused, not silently left beh
     expect(reindexState()).toBe(true);
   });
 
-  it('control: an ru19 index without repeats updates as before and exits 0', async () => {
+  it('control: an ru19 index without repeats requires one upgrade before incremental indexing succeeds', async () => {
     const base = await seed();
     await ru19Index(ru19Rows(DIM, false), DIM);
     await changeB();
+    const before = await folder();
 
-    const { exitCode } = await runReindex(['--since', base]);
+    const refused = await runReindex(['--since', base]);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr).toContain('different embedding input format or token budget');
+    expect(refused.stderr).toMatch(RECOVERY);
+    expect(await folder()).toEqual(before);
+    expect(reindexState()).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
 
-    expect(exitCode).toBe(0);
+    await rebuildSemanticIndex();
+    const updated = await runReindex(['--since', base]);
+    expect(updated.exitCode).toBe(0);
     expect(behind()).toBe(false);
+    expect(reindexState()).toBe(true);
     const ids = (await (await openStoredVectorIndex(vectorDir(), 'functions')).backend.loadAll()).map(r => r.id);
     expect(ids).toEqual(expect.arrayContaining(['a.ts::User', 'b.ts::foo', 'b.ts::baz']));
   });
