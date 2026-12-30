@@ -580,6 +580,17 @@ export class SpecVectorIndex {
     return state.kind === 'current' && state.meta.embeddingsPending === true;
   }
 
+  static async corpusReturned(outputDir: string, specsDir: string, decisionsDir: string): Promise<boolean> {
+    const state = readSpecMeta(outputDir);
+    if (state.kind !== 'current' || state.meta.embeddingsPending !== 'corpus-absent') return false;
+    const files = await findSpecFiles(specsDir);
+    if (!files?.length) return false;
+    for (const file of files) {
+      if ((await readSpecSections(specsDir, file)).length > 0) return true;
+    }
+    return (await parseAdrFiles(decisionsDir)).length > 0;
+  }
+
   static async clearPendingEmbeddingsIfMissing(outputDir: string, specsDir: string): Promise<void> {
     if (!SpecVectorIndex.embeddingsPending(outputDir)) return;
     const release = await acquireSpecIndexLock(outputDir);
@@ -661,23 +672,7 @@ export class SpecVectorIndex {
 
     for (const specFile of specFiles) {
       const domain = basename(dirname(specFile));
-      let markdown: string;
-      try {
-        markdown = await readFileConfined(
-          specsDir,
-          relative(specsDir, specFile),
-          SPEC_ARTIFACT_MAX_BYTES,
-          false,
-          true,
-        );
-      } catch (error) {
-        throw new Error(
-          `Cannot read authoritative spec artifact ${relative(specsDir, specFile)}: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        );
-      }
-
-      const sections = parseSpecFile(markdown);
+      const sections = await readSpecSections(specsDir, specFile);
 
       for (const sec of sections) {
         const reqKey = sec.requirementKey ?? sec.section;
@@ -783,7 +778,7 @@ export class SpecVectorIndex {
 
     // Every section or ADR keeps its primary text and stable logical id.
     const loadReusable = () => readReusableEmbeddingParts(dbPath, TABLE_NAME, embedSvc.modelName, indexKey);
-    const reusable = metaState.kind === 'current' && metaState.meta.embeddingsPending === true
+    const reusable = metaState.kind === 'current' && metaState.meta.embeddingsPending
       ? await loadReusable()
       : null;
     const partsFor = (cache: ReadonlyMap<string, EmbeddingPart[]>) =>
@@ -1280,6 +1275,20 @@ export class SpecVectorIndex {
 // ============================================================================
 // HELPERS
 // ============================================================================
+
+async function readSpecSections(specsDir: string, file: string): Promise<ParsedSection[]> {
+  const path = relative(specsDir, file);
+  let markdown: string;
+  try {
+    markdown = await readFileConfined(specsDir, path, SPEC_ARTIFACT_MAX_BYTES, false, true);
+  } catch (error) {
+    throw new Error(
+      `Cannot read authoritative spec artifact ${path}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  return parseSpecFile(markdown);
+}
 
 async function findSpecFiles(specsDir: string): Promise<string[] | null> {
   let entries: string[];

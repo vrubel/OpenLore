@@ -168,10 +168,11 @@ describe('VectorIndex', () => {
       expect(matches.find(match => match.record.name === 'authenticate')?.record.filePath).toBe('src/auth.ts');
     });
 
-    it('still refuses an index with neither graph nodes nor signatures', async () => {
-      await expect(
-        VectorIndex.build(tmpDir, [], [], new Set(), new Set(), null),
-      ).rejects.toThrow('No repository functions to index');
+    it('publishes an empty index without requesting vectors for an empty corpus', async () => {
+      const embedSvc = makeMockEmbedSvc();
+      const built = await VectorIndex.build(tmpDir, [], [], new Set(), new Set(), embedSvc);
+      expect(built).toMatchObject({ total: 0, hasEmbeddings: false, embedded: 0 });
+      expect(embedSvc.embed).not.toHaveBeenCalled();
     });
 
     it('excludes synthetic external call targets and reports the indexed population', async () => {

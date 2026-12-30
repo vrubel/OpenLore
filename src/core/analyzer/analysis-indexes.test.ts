@@ -25,7 +25,9 @@ vi.mock('./vector-index.js', () => ({
   VectorIndexLockContendedError: TestLockContendedError,
 }));
 vi.mock('./text-line-index.js', () => ({ TextLineIndex: { build: textBuild, exists: vi.fn(() => true) } }));
-vi.mock('./spec-vector-index.js', () => ({ SpecVectorIndex: { build: specBuild, exists: vi.fn(() => true) } }));
+vi.mock('./spec-vector-index.js', () => ({
+  SpecVectorIndex: { build: specBuild, exists: vi.fn(() => true), corpusReturned: vi.fn(async () => false) },
+}));
 vi.mock('./embedder.js', () => ({
   resolveEmbedder, indexCapabilityAgreement, embedderMode: () => 'keyword',
   backgroundSemanticAllowed, indexCarriesLocalVectors, localEmbedderInstalled: () => true,

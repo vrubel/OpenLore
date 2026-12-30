@@ -1537,7 +1537,7 @@ export class VectorIndexRebuildRequired extends Error {
   static readonly recovery = 'openlore analyze --embed --force';
   constructor(
     readonly reason: 'legacy-index' | 'no-embedder' | 'model-differs' | 'dimension-differs' | 'vectors-behind'
-      | 'repeated-ids' | 'publication-failed',
+      | 'repeated-ids' | 'publication-failed' | 'vectors-missing',
     readonly detail: string,
   ) {
     super(`${detail} Nothing was published for this update; rebuild the index with \`${VectorIndexRebuildRequired.recovery}\`.`);
@@ -1738,16 +1738,14 @@ export class VectorIndex {
       }
     }
 
-    if (candidates.length === 0 && (embedSvc || !VectorIndex.exists(outputDir))) {
-      throw new Error('No repository functions to index');
-    }
-
     const dbPath = dbPathFor(outputDir);
     const productionFunctions = repoNodes.filter((node) => !node.isTest).length;
     const testFunctions = repoNodes.length - productionFunctions;
     const signatureOnlySymbols = candidates.length - repoNodes.length;
 
-    if (embeddingPolicy && !candidates.some(r => embeddingPolicy.admitted(r.filePath,'embed',true))) embedSvc = null;
+    if (!candidates.length || (embeddingPolicy && !candidates.some(r => embeddingPolicy.admitted(r.filePath,'embed',true)))) {
+      embedSvc = null;
+    }
 
     // Adaptive inputs require an atomic generation, including keyword-only rows
     // when an embed policy excludes a file or a provider cannot embed one record.
@@ -2346,6 +2344,7 @@ export class VectorIndex {
    */
   static async incrementalUpdateBlocker(
     outputDir: string, embedSvc: Embedder | null | undefined, checkEmbedder = true,
+    embeddingPolicy?: FilePolicyResolver,
   ): Promise<VectorIndexRebuildRequired | null> {
     if (!VectorIndex.exists(outputDir)) return null;
     const behind = join(outputDir, BEHIND_FILE);
@@ -2354,11 +2353,19 @@ export class VectorIndex {
       return new VectorIndexRebuildRequired('vectors-behind',
         'An earlier update left the semantic index incomplete' + (earlier ? ` (${earlier})` : '') + '.');
     }
-    const { identity } = await openStoredVectorIndex(join(outputDir, DB_FOLDER), TABLE_NAME);
+    const { identity, backend } = await openStoredVectorIndex(join(outputDir, DB_FOLDER), TABLE_NAME);
     // --no-embed still checks that the stored index is readable and in sync.
     // Deletion-only and empty deltas need no model. Actual additions are checked
     // by updateFiles once the changed files have been parsed.
-    return checkEmbedder ? incrementalUpdateBlocker(identity, embedSvc, true) : null;
+    if (!checkEmbedder) return null;
+    if (embedSvc && identity.dim === 0) {
+      const rows = await backend.loadAll();
+      if (rows.some(row => isRepoFunctionRow(row) && typeof row.filePath === 'string'
+        && (!embeddingPolicy || embeddingPolicy.admitted(row.filePath, 'embed', true)))) {
+        return new VectorIndexRebuildRequired('vectors-missing', 'The function index contains searchable records but no embeddings.');
+      }
+    }
+    return incrementalUpdateBlocker(identity, embedSvc, true);
   }
 
   /** Record the refusal as a lag marker, then hand it back to be thrown. */

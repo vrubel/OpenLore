@@ -351,7 +351,11 @@ async function readReusableIndexes(options: BuildAnalysisIndexesOptions): Promis
     // hashes identically whether or not the build realized it. Compare the realized
     // capability too, or a keyword index built while the endpoint was down is reused
     // forever (spec `analyzer` IndexReuseRequiresCapabilityAgreement).
-    if (!options.keywordOnly) {
+    const openspecRoot = resolveOpenspecDir(options.rootPath, options.config?.openspecPath ?? OPENSPEC_DIR);
+    if (await SpecVectorIndex.corpusReturned(
+      options.outputPath, join(openspecRoot, OPENSPEC_SPECS_SUBDIR), join(openspecRoot, OPENSPEC_DECISIONS_SUBDIR),
+    )) return { receipt: null };
+    if (!options.keywordOnly && receipt.result.functionIndex !== 'skipped') {
       const agreement = indexCapabilityAgreement(options.config, options.outputPath);
       if (!agreement.agrees) return { receipt: null, rejection: agreement.mismatch };
     }
@@ -535,7 +539,7 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
           options.config?.filePolicies ? new FilePolicyResolver(options.config.filePolicies) : undefined,
           basis,
         );
-        result.functionIndex = built.embeddingFailure ? 'degraded' : 'built';
+        result.functionIndex = built.embeddingFailure ? 'degraded' : built.total === 0 ? 'skipped' : 'built';
         if (built.embeddingFailure) {
           const reason = embeddingRecoveryReason(built.embeddingFailure);
           result.degraded.push({ index: 'function', reason });
@@ -550,8 +554,9 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
           : '';
         emit({
           index: 'function',
-          status: 'complete',
-          detail: `[${mode}] (${describePopulation(built)})${vocabularyDetail}`,
+          status: built.total === 0 ? 'skip' : 'complete',
+          detail: built.total === 0 ? 'No repository functions to index.'
+            : `[${mode}] (${describePopulation(built)})${vocabularyDetail}`,
         });
       } catch (error) {
         // Contention is NOT a provider failure. Writing a keyword index here is what let a

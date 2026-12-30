@@ -33,17 +33,23 @@ import { sanitizeForTerminal } from '../../utils/misc.js';
 import { jsonOutput } from '../output.js';
 import { logger } from '../../utils/logger.js';
 import { fileExists, formatDuration } from '../../utils/command-helpers.js';
+import { resolveOpenspecDir } from '../../utils/openspec-dir.js';
 import {
   OPENLORE_DIR,
   OPENLORE_ANALYSIS_SUBDIR,
   ARTIFACT_LLM_CONTEXT,
+  OPENSPEC_DIR,
+  OPENSPEC_SPECS_SUBDIR,
+  OPENSPEC_DECISIONS_SUBDIR,
 } from '../../constants.js';
 import { EdgeStore } from '../../core/services/edge-store.js';
 import { FileWalker, ROOT_IGNORE_FILES } from '../../core/analyzer/file-walker.js';
 import { SpecVectorIndex } from '../../core/analyzer/spec-vector-index.js';
 import { TextLineIndex } from '../../core/analyzer/text-line-index.js';
 import { VectorIndex, VectorIndexRebuildRequired } from '../../core/analyzer/vector-index.js';
-import { configuredEmbedder } from '../../core/analyzer/index-capabilities.js';
+import { resolveEmbedder } from '../../core/analyzer/embedder.js';
+import { FilePolicyResolver } from '../../core/configuration/policy.js';
+import { readOpenLoreConfig } from '../../core/services/config-manager.js';
 import { IndexUnavailable } from '../../core/analyzer/vector-store.js';
 import { computePortableFingerprint } from '../../core/services/mcp-handlers/utils.js';
 import {
@@ -168,19 +174,30 @@ export const reindexCommand = new Command('reindex')
       // plus the lag marker an earlier refusal left. Graph and signatures are still
       // brought up to date; the reindex marker stays.
       const embed = options.embed ?? true;
-      const blocker = await VectorIndex.incrementalUpdateBlocker(
-        outputPath, embed ? await configuredEmbedder(rootPath).catch(() => null) : null, embed,
-      ) ?? (embed && SpecVectorIndex.embeddingsPending(outputPath)
+      const config = await readOpenLoreConfig(rootPath);
+      const embedder = embed ? await resolveEmbedder(config, outputPath).catch(() => null) : null;
+      const policy = config?.filePolicies ? new FilePolicyResolver(config.filePolicies) : undefined;
+      let blocker = await VectorIndex.incrementalUpdateBlocker(outputPath, embedder, embed, policy)
+        ?? (embedder && SpecVectorIndex.embeddingsPending(outputPath)
         ? new VectorIndexRebuildRequired('vectors-behind', 'An earlier update left the specification embeddings incomplete.')
         : null);
+      if (!blocker) {
+        const openspecRoot = resolveOpenspecDir(rootPath, config?.openspecPath ?? OPENSPEC_DIR);
+        if (await SpecVectorIndex.corpusReturned(
+          outputPath, join(openspecRoot, OPENSPEC_SPECS_SUBDIR), join(openspecRoot, OPENSPEC_DECISIONS_SUBDIR),
+        )) {
+          blocker = new VectorIndexRebuildRequired('vectors-missing', 'The specification corpus is available again and needs indexing.');
+        }
+      }
       // The text says what this run did to the vector index: deletions may have been
       // published before a change was refused.
-      const failVectorIndex = (cause: string, published: boolean, report: Record<string, unknown>): void => {
+      const failVectorIndex = (cause: string, published: boolean, report: Record<string, unknown>, ordinaryRecovery = false): void => {
         if (jsonOnly) process.stdout.write(jsonOutput({ ...report, vectorIndex: 'rebuild-required', vectorIndexPublished: published }, 0) + '\n');
         const outcome = published
           ? 'This run published an update of it, but cannot keep it current.'
           : 'This run did not change it.';
-        logger.error(`The semantic vector index cannot be kept current incrementally: ${cause} ${outcome} Rebuild it with \`${VectorIndexRebuildRequired.recovery}\`.`);
+        const recovery = ordinaryRecovery ? 'openlore analyze' + (embed ? '' : ' --no-embed') : VectorIndexRebuildRequired.recovery;
+        logger.error(`The semantic vector index cannot be kept current incrementally: ${cause} ${outcome} Rebuild it with \`${recovery}\`.`);
         process.exitCode = 1;
       };
 
@@ -294,7 +311,7 @@ export const reindexCommand = new Command('reindex')
       if (changed.length === 0 && deleted.length === 0 && !rebuilt.length) {
         const unread = unreachable.length ? { skipped: unreachable } : {};
         if (blocker) {
-          failVectorIndex(blocker.detail, false, { base, changed: 0, deleted: 0, ...unread });
+          failVectorIndex(blocker.detail, false, { base, changed: 0, deleted: 0, ...unread }, blocker.reason === 'vectors-missing');
           return;
         }
         if (jsonOnly) {
@@ -344,7 +361,7 @@ export const reindexCommand = new Command('reindex')
         failVectorIndex(refusal, watcher.vectorIndexPublished, {
           base, changed: applied.changed, deleted: applied.deleted,
           embed, durationMs, ...(rebuilt.length ? { rebuilt } : {}), ...(skipped.length ? { skipped } : {}),
-        });
+        }, !watcher.vectorRebuildRequired && blocker?.reason === 'vectors-missing');
         return;
       }
 

@@ -115,6 +115,127 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
+describe('ordinary analysis recovery', () => {
+  const spec = '## Requirements\n### Requirement: Ledger\nThe ledger SHALL support archival.\n';
+  const specPath = () => join(root, 'restored-openspec', 'specs', 'ledger', 'spec.md');
+  const configPath = () => join(root, '.openlore', 'config.json');
+
+  async function prepare() {
+    await seedAnalysis();
+    await writeFile(join(root, '.gitignore'), '.openlore/\n');
+    await writeFile(configPath(), JSON.stringify({
+      version: '1.0.0', projectType: 'nodejs', openspecPath: './restored-openspec',
+      analysis: { maxFiles: 100000, includePatterns: [], excludePatterns: [] },
+      generation: { provider: 'openai', model: 'unused', domains: 'auto' },
+      createdAt: '2026-12-30T00:00:00Z', lastRun: null,
+    }));
+    git(['add', '.gitignore']);
+    git(['commit', '-qm', 'ignore analysis artifacts']);
+  }
+
+  async function analyze() {
+    const cwd = process.cwd();
+    const previousExit = process.exitCode;
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      process.chdir(root);
+      process.exitCode = 0;
+      await analyzeCommand.parseAsync(['--embed'], { from: 'user' });
+      expect(Number(process.exitCode)).toBe(0);
+    } finally {
+      process.chdir(cwd);
+      log.mockRestore();
+      process.exitCode = previousExit;
+    }
+  }
+
+  it('recovers a populated zero-vector index without a lag marker at the same HEAD', async () => {
+    await prepare();
+    const base = git(['rev-parse', 'HEAD']);
+    const providerFailure = vi.spyOn(EmbeddingService.prototype, 'embedIndexTexts')
+      .mockRejectedValueOnce(new Error('Inconsistent function embedding dimensions.'));
+    try { await analyze(); } finally { providerFailure.mockRestore(); }
+    const previous = await openStoredVectorIndex(vectorDir(), 'functions');
+    expect(previous.identity.dim).toBe(0);
+    expect(await previous.backend.loadAll()).toHaveLength(1);
+    expect(existsSync(join(analysisDir, 'vector-index-behind.json'))).toBe(false);
+    expect((await readIndexReceipt(analysisDir))?.degraded).toEqual([
+      expect.objectContaining({ index: 'function', reason: expect.stringContaining('Inconsistent function embedding dimensions.') }),
+    ]);
+    expect((await runReindex(['--since', base, '--no-embed'])).exitCode).toBe(0);
+    reindexCommand.setOptionValue('embed', true);
+    const config = await readFile(configPath(), 'utf8');
+    await writeFile(configPath(), JSON.stringify({ ...JSON.parse(config), embedding: { provider: 'none' } }));
+    expect((await runReindex(['--since', base])).exitCode).toBe(0);
+    await writeFile(configPath(), config);
+    const retry = await runReindex(['--since', base]);
+    expect(retry.exitCode).toBe(1);
+    expect(retry.stderr).toContain('Rebuild it with `openlore analyze`.');
+    await analyze();
+    expect((await openStoredVectorIndex(vectorDir(), 'functions')).identity.dim).toBe(DIM);
+    expect((await readIndexReceipt(analysisDir))?.degraded).toEqual([]);
+    expect(git(['rev-parse', 'HEAD'])).toBe(base);
+  });
+
+  it('keeps keyword search without warning after the last indexable symbol disappears', async () => {
+    await prepare();
+    await analyze();
+    expect((await openStoredVectorIndex(vectorDir(), 'functions')).identity.dim).toBe(DIM);
+    git(['rm', 'a.ts']);
+    await writeFile(join(root, 'setup.py'), '# onlysetupmarker\nprint("setup")\n');
+    git(['add', 'setup.py']);
+    git(['commit', '-qm', 'retain setup only']);
+    const request = vi.mocked(fetch);
+    request.mockClear();
+    await analyze();
+    const contents = await openStoredVectorIndex(vectorDir(), 'functions');
+    expect(contents.identity.dim).toBe(0);
+    expect(await contents.backend.loadAll()).toHaveLength(0);
+    expect((await readIndexReceipt(analysisDir))?.degraded).toEqual([]);
+    expect((await TextLineIndex.searchText(analysisDir, 'onlysetupmarker'))[0].filePath).toBe('setup.py');
+    expect((await runReindex(['--since', 'HEAD'])).exitCode).toBe(0);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('recovers documents after the configured authoritative corpus returns', async () => {
+    await prepare();
+    const docs = join(root, 'restored-openspec', 'specs');
+    const domain = join(docs, 'ledger');
+    await mkdir(domain, { recursive: true });
+    await writeFile(specPath(), spec.replace('archival', 'retrieval'));
+    git(['add', 'restored-openspec']);
+    git(['commit', '-qm', 'add authoritative specifications']);
+    await analyze();
+    expect((await readIndexReceipt(analysisDir))?.degraded).toEqual([]);
+    await writeFile(specPath(), spec);
+    const originalFetch = fetch;
+    const provider = vi.fn<typeof fetch>().mockImplementation(originalFetch)
+      .mockImplementationOnce(async () => Response.json({ error: 'Credential refused' }, { status: 401 }));
+    vi.stubGlobal('fetch', provider);
+    expect(await SpecVectorIndex.build(analysisDir, docs, EmbeddingService.fromEnv())).toMatchObject({
+      embeddingFailure: expect.stringContaining('401'),
+    });
+    expect(SpecVectorIndex.embeddingsPending(analysisDir)).toBe(true);
+    await rm(docs, { recursive: true });
+    await SpecVectorIndex.clearPendingEmbeddingsIfMissing(analysisDir, docs);
+    expect(JSON.parse(await readFile(join(analysisDir, 'spec-index-meta.json'), 'utf8')).embeddingsPending).toBe('corpus-absent');
+
+    await mkdir(domain, { recursive: true });
+    await writeFile(specPath(), spec);
+    const base = git(['rev-parse', 'HEAD']);
+    const retry = await runReindex(['--since', base]);
+    expect(retry.exitCode).toBe(1);
+    expect(retry.stderr).toContain('Rebuild it with `openlore analyze`.');
+    provider.mockClear();
+    await analyze();
+    expect((await openStoredVectorIndex(vectorDir(), 'specs')).identity.dim).toBe(DIM);
+    expect(SpecVectorIndex.embeddingsPending(analysisDir)).toBe(false);
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect((await runReindex(['--since', base])).exitCode).toBe(0);
+    expect(git(['rev-parse', 'HEAD'])).toBe(base);
+  });
+});
+
 it.each(['functions', 'specs'] as const)('requests a full semantic refresh with no source changes after an embedding outage in %s', async (failedTable) => {
   await seedAnalysis();
   await writeFile(join(root, '.gitignore'), '.openlore/\n');
