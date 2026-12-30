@@ -13,6 +13,33 @@
  */
 
 import type { OpenLoreConfig } from '../../types/index.js';
+import { embedTextParts, type EmbeddingBudget, type EmbeddingPart } from './embedding-text-parts.js';
+
+export type { EmbeddingPart } from './embedding-text-parts.js';
+
+export async function embedIndexTexts(embedder: Embedder, texts: string[]): Promise<EmbeddingPart[][]> {
+  if (embedder.embedIndexTexts) return embedder.embedIndexTexts(texts);
+  const vectors = await embedder.embed(texts);
+  if (vectors.length !== texts.length) throw new Error('Embedding count does not match the input batch');
+  return texts.map((text, index) => [{ start: 0, end: text.length, vector: vectors[index] }]);
+}
+
+const INPUT_LENGTH_CODES = new Set(['exceed_context_size_error', 'context_length_exceeded', 'input_too_long']);
+
+class EmbeddingInputTooLong extends Error {}
+
+function lengthRefusal(status: number, body: string, viaEmbedder = false): boolean {
+  try {
+    const value = JSON.parse(body);
+    if (viaEmbedder) return status === 502 && value?.code === 'embedding_input_too_long';
+    if (![400, 413, 422].includes(status)) return false;
+    return [value?.error?.code, value?.error?.type, value?.code, value?.type]
+      .some(code => INPUT_LENGTH_CODES.has(code));
+  } catch {
+    return false;
+  }
+}
+
 import {
   EMBED_TLS_ENV,
   announceInsecureTls,
@@ -42,6 +69,8 @@ export interface Embedder {
    * re-constructing the embedder.
    */
   readonly modelName: string;
+  readonly indexEmbeddingKey?: string;
+  embedIndexTexts?(texts: string[]): Promise<EmbeddingPart[][]>;
 }
 
 export interface EmbeddingConfig {
@@ -55,6 +84,11 @@ export interface EmbeddingConfig {
   batchSize?: number;
   /** Disable SSL certificate verification (e.g. self-signed certs on local servers) */
   skipSslVerify?: boolean;
+  /** Optional operator-provided context window and model-specific tokenizer endpoint. */
+  maxInputTokens?: number;
+  tokenizerUrl?: string;
+  /** A tokenizer with its special tokens already included. */
+  budget?: EmbeddingBudget;
   /**
    * Distributed mode (PDLC §12, D7 axis A): when set, embeddings are computed by routing chunks to the
    * brain-zone EMBEDDER service (`POST {embedderUrl}/embed {chunks}` → `{vectors}`) instead of calling the
@@ -78,6 +112,9 @@ export class EmbeddingService implements Embedder {
   private embedderUrl: string;
   private embedderToken: string;
   private relaxTls: boolean;
+  private readonly maxInputTokens?: number;
+  private readonly tokenizerUrl?: string;
+  private readonly budget?: EmbeddingBudget;
 
   /**
    * Maximum characters per text before truncation.
@@ -94,6 +131,10 @@ export class EmbeddingService implements Embedder {
     this.embedderUrl = (config.embedderUrl ?? '').replace(/\/$/, '');
     this.embedderToken = config.embedderToken ?? '';
     this.relaxTls = config.skipSslVerify === true;
+    const maxInputTokens = config.maxInputTokens;
+    if (maxInputTokens && Number.isSafeInteger(maxInputTokens) && maxInputTokens > 0) this.maxInputTokens = maxInputTokens;
+    this.tokenizerUrl = config.tokenizerUrl?.trim() || undefined;
+    this.budget = config.budget;
     if (config.skipSslVerify) {
       announceInsecureTls('embedding.skipSslVerify');
     }
@@ -102,6 +143,76 @@ export class EmbeddingService implements Embedder {
   /** The configured embedding model name (recorded in the index metadata sidecar). */
   get modelName(): string {
     return this.model;
+  }
+
+  get indexEmbeddingKey(): string {
+    const policy = this.embedderUrl ? 'internal' : this.tokenizerUrl || this.budget ? 'tokenizer' : 'provider';
+    return JSON.stringify(['text-parts-v1', this.model, policy, this.budget?.maxInputTokens ?? this.maxInputTokens ?? null]);
+  }
+
+  /** Index complete text while keeping the one-vector query API. */
+  async embedIndexTexts(texts: string[]): Promise<EmbeddingPart[][]> {
+    if (!texts.length) return [];
+    const budget = this.budget ?? (this.embedderUrl ? await this.internalBudget() : this.directBudget());
+    return embedTextParts(texts, batch => this.callEmbeddingsApi(batch), {
+      batchSize: this.batchSize, budget,
+      isLengthFailure: error => error instanceof EmbeddingInputTooLong,
+    });
+  }
+
+  private directBudget(): EmbeddingBudget | undefined {
+    const { maxInputTokens, tokenizerUrl } = this;
+    if (!maxInputTokens || !tokenizerUrl) return undefined;
+    return {
+      maxInputTokens,
+      countTokens: async texts => {
+        const headers = { 'Content-Type': 'application/json' };
+        const counts: number[] = [];
+        for (let start = 0; start < texts.length; start += 8) {
+          counts.push(...await Promise.all(texts.slice(start, start + 8).map(async content => {
+            const response = await withRelaxedTls(() => fetch(tokenizerUrl, {
+              method: 'POST', headers, body: JSON.stringify({ content, add_special: true }),
+              redirect: 'error', signal: AbortSignal.timeout(30_000),
+            }), this.relaxTls || isInsecureTlsAllowed());
+            if (!response.ok) throw new Error('Embedding tokenizer rejected the request');
+            const { tokens } = await response.json() as { tokens?: unknown[] };
+            if (!Array.isArray(tokens)) throw new Error('Embedding tokenizer did not return tokens');
+            return tokens.length;
+          })));
+        }
+        return counts;
+      },
+    };
+  }
+
+  private async internalBudget(): Promise<EmbeddingBudget | undefined> {
+    const count = async (chunks: string[]) => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (this.embedderToken) headers['Authorization'] = `Bearer ${this.embedderToken}`;
+      const response = await withRelaxedTls(() => fetch(`${this.embedderUrl}/embed/token-count`, {
+        method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(30_000),
+        body: JSON.stringify(this.model ? { chunks, model: this.model } : { chunks }),
+      }), this.relaxTls || isInsecureTlsAllowed());
+      if (!response.ok) throw new Error('Embedding tokenizer is unavailable');
+      return await response.json() as { maxInputTokens?: number; tokenCounts?: number[] };
+    };
+    try {
+      const capability = await count([]);
+      const maxInputTokens = capability.maxInputTokens;
+      if (!maxInputTokens || !Number.isSafeInteger(maxInputTokens) || maxInputTokens < 0) return undefined;
+      return {
+        maxInputTokens,
+        countTokens: async texts => {
+          const result = await count(texts);
+          if (result.maxInputTokens !== maxInputTokens || !Array.isArray(result.tokenCounts)) {
+            throw new Error('Embedding tokenizer configuration changed');
+          }
+          return result.tokenCounts;
+        },
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -119,6 +230,7 @@ export class EmbeddingService implements Embedder {
         model: process.env.EMBED_MODEL ?? '',
         embedderUrl,
         embedderToken: process.env.EMBEDDER_TOKEN,
+        maxInputTokens: Number(process.env.EMBED_MAX_INPUT_TOKENS),
         skipSslVerify: process.env.EMBED_SKIP_SSL_VERIFY === '1' || process.env.EMBED_SKIP_SSL_VERIFY === 'true',
       });
     }
@@ -130,6 +242,8 @@ export class EmbeddingService implements Embedder {
       baseUrl,
       model,
       apiKey: process.env.EMBED_API_KEY,
+      maxInputTokens: Number(process.env.EMBED_MAX_INPUT_TOKENS),
+      tokenizerUrl: process.env.EMBED_TOKENIZER_URL,
       skipSslVerify: envTlsOptOut(EMBED_TLS_ENV),
     });
   }
@@ -178,7 +292,7 @@ export class EmbeddingService implements Embedder {
     const results: number[][] = [];
 
     for (let i = 0; i < texts.length; i += this.batchSize) {
-      const batch = texts.slice(i, i + this.batchSize);
+      const batch = texts.slice(i, i + this.batchSize).map(text => text.slice(0, EmbeddingService.MAX_CHARS_PER_TEXT));
       const vectors = await this.callEmbeddingsApi(batch);
       results.push(...vectors);
     }
@@ -187,18 +301,8 @@ export class EmbeddingService implements Embedder {
   }
 
   private async callEmbeddingsApi(texts: string[]): Promise<number[][]> {
-    // Truncate each text to stay within the model's token limit.
-    // Most embedding models (nomic-embed-text, text-embedding-3-small…) cap at
-    // 8 192 tokens. Slicing at MAX_CHARS_PER_TEXT characters is a safe
-    // approximation (1 token ≈ 4 chars on average).
-    const truncated = texts.map(t =>
-      t.length > EmbeddingService.MAX_CHARS_PER_TEXT
-        ? t.slice(0, EmbeddingService.MAX_CHARS_PER_TEXT)
-        : t
-    );
-
-    // Distributed (D7 axis A): route through the brain-zone embedder instead of the provider directly.
-    if (this.embedderUrl) return this.callEmbedderApi(truncated);
+    // Distributed (D7 axis A) routes through the brain-zone embedder.
+    if (this.embedderUrl) return this.callEmbedderApi(texts);
 
     const url = `${this.baseUrl}/embeddings`;
     const headers: Record<string, string> = {
@@ -213,7 +317,7 @@ export class EmbeddingService implements Embedder {
     const response = await withRelaxedTls(() => fetch(url, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ input: truncated, model: this.model }),
+      body: JSON.stringify({ input: texts, model: this.model }),
       // Never follow a redirect: a cross-origin hop keeps custom headers, and a 307/308
       // replays this body — the repository text being embedded. Following one would send
       // both to a host the endpoint's own response chose, defeating the loopback-only rule
@@ -223,9 +327,9 @@ export class EmbeddingService implements Embedder {
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
-      throw new Error(
-        `Embedding API error ${response.status} from ${url}: ${body.slice(0, 200)}`
-      );
+      const message = `Embedding API error ${response.status} from ${url}: ${body.slice(0, 200)}`;
+      if (lengthRefusal(response.status, body)) throw new EmbeddingInputTooLong(message);
+      throw new Error(message);
     }
 
     const json = (await response.json()) as {
@@ -261,7 +365,9 @@ export class EmbeddingService implements Embedder {
 
     if (!response.ok) {
       const body = await response.text().catch(() => '');
-      throw new Error(`Embedder error ${response.status} from ${url}: ${body.slice(0, 200)}`);
+      const message = `Embedder error ${response.status} from ${url}: ${body.slice(0, 200)}`;
+      if (lengthRefusal(response.status, body, true)) throw new EmbeddingInputTooLong(message);
+      throw new Error(message);
     }
 
     const json = (await response.json()) as { vectors?: number[][] };

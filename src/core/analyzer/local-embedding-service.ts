@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { Embedder } from './embedding-service.js';
+import { embedTextParts, type EmbeddingPart } from './embedding-text-parts.js';
 import type { EmbeddingConfig } from '../../types/index.js';
 import { logger } from '../../utils/logger.js';
 import { isUserConfiguredValue } from '../../utils/config-layers.js';
@@ -91,10 +92,15 @@ const TRANSFORMERS_PACKAGE = '@huggingface/transformers';
 interface FeatureExtractionTensor {
   tolist(): number[][];
 }
+type LocalTokenizer = ((
+  texts: string[],
+  opts: { add_special_tokens: boolean; truncation: boolean; padding: boolean; return_tensor: false }
+) => { input_ids: number[][] }) & { model_max_length?: number };
+
 type FeatureExtractor = ((
   texts: string[],
   opts: { pooling: 'mean'; normalize: boolean }
-) => Promise<FeatureExtractionTensor>) & { tokenizer?: { model_max_length?: number } };
+) => Promise<FeatureExtractionTensor>) & { tokenizer?: LocalTokenizer };
 
 /**
  * Tokens the model reads per text. all-MiniLM-L6-v2 was trained on, and its model card
@@ -184,7 +190,11 @@ export class LocalEmbeddingService implements Embedder {
         // weights: vectors from both must be interchangeable in one index.
         const extractor = await mod.pipeline('feature-extraction', this.model, { dtype: 'fp32' });
         // An own property: the library exposes this as a getter over its tokenizer config.
-        if (extractor.tokenizer) Object.defineProperty(extractor.tokenizer, 'model_max_length', { value: LOCAL_MODEL_MAX_TOKENS });
+        if (extractor.tokenizer) {
+          const advertised = extractor.tokenizer.model_max_length;
+          const max = advertised && advertised > 0 ? Math.min(advertised, LOCAL_MODEL_MAX_TOKENS) : LOCAL_MODEL_MAX_TOKENS;
+          Object.defineProperty(extractor.tokenizer, 'model_max_length', { value: max });
+        }
         return extractor;
       } catch (err) {
         // Distinguish a model-load failure (bad model id, or no network on first
@@ -206,14 +216,37 @@ export class LocalEmbeddingService implements Embedder {
     return this.extractorPromise;
   }
 
+  get indexEmbeddingKey(): string {
+    return JSON.stringify(['text-parts-v1', this.modelName, LOCAL_MODEL_MAX_TOKENS]);
+  }
+
+  async embedIndexTexts(texts: string[]): Promise<EmbeddingPart[][]> {
+    if (!texts.length) return [];
+    const tokenizer = (await this.getExtractor()).tokenizer;
+    if (!tokenizer || !tokenizer.model_max_length) throw new Error('The local embedding model has no usable tokenizer limit');
+    return embedTextParts(texts, batch => this.embedBatches(batch), {
+      batchSize: this.batchSize,
+      sendBatchSize: Math.max(PARALLEL_MIN_TEXTS, this.batchSize),
+      tokenizerRequired: true,
+      budget: {
+        maxInputTokens: tokenizer.model_max_length,
+        countTokens: async batch => tokenizer(batch, {
+          add_special_tokens: true, truncation: false, padding: false, return_tensor: false,
+        }).input_ids.map(ids => ids.length),
+      },
+      isLengthFailure: () => false,
+    });
+  }
+
   async embed(texts: string[]): Promise<number[][]> {
-    if (texts.length === 0) return [];
-    const capped = texts.map(t =>
-      t.length > LocalEmbeddingService.MAX_CHARS_PER_TEXT ? t.slice(0, LocalEmbeddingService.MAX_CHARS_PER_TEXT) : t);
+    return this.embedBatches(texts.map(text => text.slice(0, LocalEmbeddingService.MAX_CHARS_PER_TEXT)));
+  }
+
+  private async embedBatches(texts: string[]): Promise<number[][]> {
     // Batches of similar length: each batch is padded to its longest text, and in source order
     // nearly every batch held one long function, so all of it ran at full length. Sorting gave
     // about 5x on this repository's 9,041 texts with bit-identical vectors.
-    const order = capped.map((_, index) => index).sort((a, b) => capped[a].length - capped[b].length);
+    const order = texts.map((_, index) => index).sort((a, b) => texts[a].length - texts[b].length);
     const batches: number[][] = [];
     for (let i = 0; i < order.length; i += this.batchSize) batches.push(order.slice(i, i + this.batchSize));
 
@@ -222,12 +255,12 @@ export class LocalEmbeddingService implements Embedder {
       batch.forEach((index, k) => { results[index] = vectors[k]; });
     };
     const remaining = texts.length >= PARALLEL_MIN_TEXTS
-      ? await embedInWorkers(this.model, batches, capped, store)
+      ? await embedInWorkers(this.model, batches, texts, store)
       : batches;
     if (remaining.length > 0) {
       const extractor = await this.getExtractor();
       for (const batch of remaining) {
-        store(batch, (await extractor(batch.map(index => capped[index]), { pooling: 'mean', normalize: true })).tolist());
+        store(batch, (await extractor(batch.map(index => texts[index]), { pooling: 'mean', normalize: true })).tolist());
       }
     }
     return results;

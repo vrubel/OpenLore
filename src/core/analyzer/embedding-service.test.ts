@@ -37,6 +37,109 @@ describe('EmbeddingService', () => {
     vi.unstubAllEnvs();
   });
 
+  describe('embedding index parts', () => {
+    function serve(maxTokens: number) {
+      const sent: string[][] = [];
+      let tokenCalls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+        const data = JSON.parse(String(init.body));
+        if (url.endsWith('/tokenize')) {
+          tokenCalls++;
+          expect(data.add_special).toBe(true);
+          return Response.json({ tokens: Array.from(data.content + '□□') });
+        }
+        const texts: string[] = data.input;
+        sent.push(texts);
+        if (texts.some(text => text === 'unavailable')) {
+          return Response.json({ error: { code: 'model_not_ready' } }, { status: 503 });
+        }
+        if (texts.some(text => Array.from(text).length + 2 > maxTokens)) {
+          return Response.json({ error: { type: 'exceed_context_size_error' } }, { status: 400 });
+        }
+        return Response.json(makeEmbedResponse(texts));
+      }));
+      return { sent, tokenCalls: () => tokenCalls };
+    }
+
+    it.each([9, 12])('counts special tokens and changes parts with limit %i', async (maxTokens) => {
+      const { sent, tokenCalls } = serve(maxTokens);
+      const svc = new EmbeddingService({
+        baseUrl: 'http://localhost:11434/v1', model: 'test-model',
+        maxInputTokens: maxTokens, tokenizerUrl: 'http://localhost:11434/tokenize',
+      });
+      const texts = ['корот', 'ю'.repeat(maxTokens - 2), '🙂'.repeat(maxTokens - 1), 'начало' + 'р'.repeat(25100) + 'конец'];
+      const result = await svc.embedIndexTexts(texts);
+      expect(tokenCalls()).toBeGreaterThan(0);
+      expect(result.map(parts => parts.length).slice(0, 3)).toEqual([1, 1, 2]);
+      result.forEach((parts, input) => {
+        expect(parts.map(part => texts[input].slice(part.start, part.end)).join('')).toBe(texts[input]);
+        let start = 0;
+        for (const part of parts) {
+          expect(part.start).toBe(start);
+          expect(Array.from(texts[input].slice(part.start, part.end)).length + 2).toBeLessThanOrEqual(maxTokens);
+          start = part.end;
+        }
+      });
+      expect(sent.flat().some(text => text.endsWith('конец'))).toBe(true);
+    });
+
+    it('isolates a rejected record without discarding either adjacent short one', async () => {
+      const { sent } = serve(7);
+      const svc = new EmbeddingService({ baseUrl: 'http://localhost:11434/v1', model: 'test-model' });
+      const texts = ['лево', 'большой текст с концом', 'право'];
+      const result = await svc.embedIndexTexts(texts);
+      expect(sent[0]).toEqual(texts);
+      expect(result.map(parts => parts.length).slice(0, 1)).toEqual([1]);
+      expect(result[1].length).toBeGreaterThan(1);
+      expect(result[2]).toHaveLength(1);
+      expect(result[1].map(part => texts[1].slice(part.start, part.end)).join('')).toBe(texts[1]);
+    });
+
+    it('uses the internal brain-side tokenizer without sending source to a direct provider', async () => {
+      const requests: Array<{ url: string; chunks: string[] }> = [];
+      vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+        expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer fixture');
+        const { chunks }: { chunks: string[] } = JSON.parse(String(init.body));
+        requests.push({ url, chunks });
+        const tokenCounts = chunks.map(text => Array.from(text).length + 2);
+        if (url.endsWith('/token-count')) return Response.json({ maxInputTokens: 7, tokenCounts });
+        expect(tokenCounts.every(count => count <= 7)).toBe(true);
+        return Response.json({ vectors: chunks.map(text => [text.length]) });
+      }));
+      const svc = new EmbeddingService({
+        baseUrl: 'http://unused', model: 'test-model', embedderUrl: 'http://brain', embedderToken: 'fixture',
+      });
+      const texts = ['абвгде', 'кор'];
+      expect((await svc.embedIndexTexts(texts)).map(parts => parts.length)).toEqual([2, 1]);
+      expect(requests[0]).toEqual({ url: 'http://brain/embed/token-count', chunks: [] });
+      expect(requests.every(request => request.url.startsWith('http://brain/embed'))).toBe(true);
+    });
+
+    it('preserves short neighbors when one input cannot be embedded even as a single code point', async () => {
+      serve(4);
+      const svc = new EmbeddingService({
+        baseUrl: 'http://localhost:11434/v1', model: 'test-model',
+      });
+      const fetchTokens = fetch;
+      vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
+        const { input } = JSON.parse(String(init.body));
+        if (input.includes('🙂')) {
+          return Promise.resolve(Response.json({ error: { type: 'exceed_context_size_error' } }, { status: 400 }));
+        }
+        return fetchTokens(url, init);
+      }));
+      const result = await svc.embedIndexTexts(['да', '🙂', 'мы']);
+      expect(result.map(parts => parts.length)).toEqual([1, 0, 1]);
+    });
+
+    it('does not split a batch rejected for an unavailable model', async () => {
+      const { sent } = serve(30);
+      const svc = new EmbeddingService({ baseUrl: 'http://localhost:11434/v1', model: 'test-model' });
+      await expect(svc.embedIndexTexts(['ok', 'unavailable'])).rejects.toThrow('503');
+      expect(sent).toEqual([['ok', 'unavailable']]);
+    });
+  });
+
   describe('constructor + embed', () => {
     it('returns one vector per input text', async () => {
       mockFetch(makeEmbedResponse(['hello', 'world']));

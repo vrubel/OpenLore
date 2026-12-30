@@ -57,6 +57,24 @@ describe('LocalEmbeddingService.embed batching', () => {
     expect(batches).toEqual([['one query']]);
   });
 
+  it('uses the actual smaller local window and passes all parts without query truncation', async () => {
+    const batches: string[][] = [];
+    const tokenizer = Object.assign(vi.fn((texts: string[], options: object) => {
+      expect(options).toEqual({ add_special_tokens: true, truncation: false, padding: false, return_tensor: false });
+      return { input_ids: texts.map(text => Array.from(text + '□□', () => 1)) };
+    }), { model_max_length: 7 });
+    pipeline.mockResolvedValue(Object.assign(recordingExtractor(batches), { tokenizer }));
+    const service = new LocalEmbeddingService('test/model');
+    const text = 'абвгде🙂жзик';
+
+    const [parts] = await service.embedIndexTexts([text]);
+
+    expect(tokenizer.model_max_length).toBe(7);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.map(part => text.slice(part.start, part.end)).join('')).toBe(text);
+    expect(batches.flat().every(part => Array.from(part).length <= 5)).toBe(true);
+  });
+
   it('reads at most the 256 tokens the model was trained on, though the library exposes a getter', async () => {
     // As in @huggingface/transformers: the limit is a getter over the tokenizer config (512).
     class Tokenizer { get model_max_length(): number { return 512; } }
