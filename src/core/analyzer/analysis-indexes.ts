@@ -578,9 +578,7 @@ async function buildAnalysisIndexesUnlocked(options: BuildAnalysisIndexesOptions
       if (result.functionIndex === 'degraded') emit({ index: 'function', status: 'complete', detail: '[keyword] Built keyword (BM25) search index' });
     }
   } catch (error) {
-    // The function-index catch-all degrades anything it is handed. Contention is the one
-    // failure that must NOT be degraded: another process owns this index right now, so
-    // "carry on with a keyword index" is both a lie and a write race.
+    // Let the caller see contention and HTTP failures that left an existing semantic index in place.
     if (error instanceof VectorIndexLockContendedError || error instanceof EmbeddingResponseError) throw error;
     const reason = (error as Error).message;
     result.degraded.push({ index: 'function', reason });

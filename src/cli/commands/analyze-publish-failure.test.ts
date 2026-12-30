@@ -24,6 +24,7 @@ describe('analyze --embed: a failed index publication is reported as a publicati
   let root: string;
   let qdrant: FakeQdrant;
   let consoleSpy: ReturnType<typeof vi.spyOn>;
+  let consoleError: ReturnType<typeof vi.spyOn>;
   let cwdSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(async () => {
@@ -50,6 +51,7 @@ describe('analyze --embed: a failed index publication is reported as a publicati
     await writeFile(join(root, 'a.ts'), 'export function hello() { return "hello world"; }\n');
     cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(root);
     consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
     process.exitCode = undefined;
     analyzeCommand.setOptionValue('embed', true);
   });
@@ -57,6 +59,7 @@ describe('analyze --embed: a failed index publication is reported as a publicati
   afterEach(async () => {
     cwdSpy.mockRestore();
     consoleSpy.mockRestore();
+    consoleError.mockRestore();
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     process.exitCode = undefined;
@@ -97,7 +100,7 @@ describe('analyze --embed: a failed index publication is reported as a publicati
 
     const printed = consoleSpy.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
     expect(printed).toMatch(/Analysis is up to date/);
-    expect(printed).toMatch(/Analysis failed: Embedding API error 500/);
+    expect(consoleError.mock.calls.flat().join(' ')).toMatch(/Analysis failed: Embedding API error 500/);
     expect(process.exitCode).toBe(1);
     expect(refuse).toHaveBeenCalledTimes(1);
     expect(await readFile(metadata, 'utf8')).toBe(published);

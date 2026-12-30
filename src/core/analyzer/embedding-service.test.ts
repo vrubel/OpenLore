@@ -97,18 +97,19 @@ describe('EmbeddingService', () => {
 
     it.each([false, true])('recovers a rejected batch and preserves both neighbors (internal = %s)', async (internal) => {
       const sent: string[][] = [];
-      const texts = ['лево', '🙂 длинный текст с концом', 'право'];
+      const limit = 8_000;
+      const texts = ['лево', '🙂' + 'я'.repeat(25_100) + ' с концом', 'право'];
       vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
         if (url.endsWith('/token-count')) return new Response('', { status: 502 });
         const body = JSON.parse(String(init.body));
         const batch: string[] = internal ? body.chunks : body.input;
         sent.push(batch);
         if (batch.length > 2) return new Response(null, { status: 413 });
-        if (batch.some(text => Array.from(text).length > 8)) {
+        if (batch.some(text => Array.from(text).length > limit)) {
           return internal
             ? Response.json({ code: 'embedding_input_too_long' }, { status: 502 })
             : Response.json({ error: { type: 'invalid_request_error', code: null,
-                message: "This model's maximum context length is 8 tokens. However, you requested 25 tokens." } }, { status: 400 });
+                message: "This model's maximum context length is 8000 tokens. However, you requested 25110 tokens." } }, { status: 400 });
         }
         return Response.json(internal ? { vectors: batch.map(text => [text.length]) } : makeEmbedResponse(batch));
       }));
@@ -131,7 +132,7 @@ describe('EmbeddingService', () => {
         }
         expect(offset).toBe(texts[index].length);
       });
-      expect(sent.flat().some(text => text.endsWith('концом') && Array.from(text).length <= 8)).toBe(true);
+      expect(sent.flat().some(text => text.endsWith('концом') && Array.from(text).length <= limit)).toBe(true);
     });
 
     it('does not split an ordinary provider 500 or interpret a quoted input field', async () => {
